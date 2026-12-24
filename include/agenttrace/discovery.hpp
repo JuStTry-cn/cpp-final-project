@@ -1,4 +1,5 @@
 #pragma once
+#include "agenttrace/scan_control.hpp"
 #include <filesystem>
 #include "agenttrace/models.hpp"
 #include <string>
@@ -14,6 +15,8 @@ struct AgentDirectory {
 // resolved target and every suffix component must independently pass no-links.
 std::filesystem::path resolve_profile_directory(const std::filesystem::path& profile);
 std::vector<AgentDirectory> discover_local_agents(const std::filesystem::path& container,
-                                                  std::vector<Diagnostic>* diagnostics = nullptr);
+                                                  std::vector<Diagnostic>* diagnostics = nullptr,
+                                                  const std::atomic<bool>* stop_flag = nullptr,
+                                                  const ScanProgress& progress = {});
 bool skip_agent_directory(const std::filesystem::path& path);
 }

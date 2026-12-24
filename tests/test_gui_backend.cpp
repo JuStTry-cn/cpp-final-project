@@ -1,3 +1,5 @@
+#include "../apps/gui/scan_task.hpp"
+#include <future>
 #include "test_junction.hpp"
 #include "agenttrace/discovery.hpp"
 #include "../apps/gui/real_backend.hpp"
@@ -54,6 +56,73 @@ void test_gui_backend(){
         check(notice.error&&refreshed.errors==1&&notice.summary.find(u8"×18")!=std::string::npos&&notice.summary.find(u8"×11")!=std::string::npos,"rescan keeps aggregates and separate errors");
         check(notice.summary.find_first_of("\n\r")==std::string::npos,"no multiline banner after refresh");
         std::cout<<"PASS compact notices: 18 + 11 diagnostics, details, dismissal, partial success and single-line cards\n";
+    }
+    {
+        using namespace std::chrono_literals;
+        const auto home=base/"batch-profile",state=base/"batch-state";
+        const auto first=home/".claude/projects/first.jsonl",second=home/".codex/sessions/second.jsonl";
+        const std::string event=R"({"role":"user","content":"async session"})" "\n";
+        write(first,event);write(second,event);
+        RealGuiBackend backend(state,{},AgentProbeRoots{home,{},{}});
+        ScanTask task;
+        const auto wait_for_result=[&] {
+            const auto deadline=std::chrono::steady_clock::now()+10s;
+            while(std::chrono::steady_clock::now()<deadline) {
+                if(auto result=task.poll())return std::move(*result);
+                std::this_thread::sleep_for(1ms);
+            }
+            throw std::runtime_error("scan task timeout");
+        };
+        check(task.start(backend,{ScanKind::probe}),"start probe");
+        check(!wait_for_result().candidates.empty()&&backend.list_sources().empty(),"async probe remains metadata-only");
+        std::promise<void> progress_seen;auto ready=progress_seen.get_future();
+        const auto caller=std::this_thread::get_id();
+        check(task.start_job([&](GuiScanControl control,ScanOutput& output) {
+            check(std::this_thread::get_id()!=caller,"I/O must execute off the caller thread");
+            const auto publish=control.progress;
+            control.progress=[&](std::size_t i,std::size_t total,std::size_t n,std::string_view name) {
+                publish(i,total,n,name);
+                if(i==2&&n==0) {
+                    progress_seen.set_value();
+                    const auto deadline=std::chrono::steady_clock::now()+5s;
+                    while(!agenttrace::scan_stopped(control.stop_flag)&&std::chrono::steady_clock::now()<deadline)
+                        std::this_thread::sleep_for(1ms);
+                }
+            };
+            output.result=backend.scan_agent_candidates({"claude","codex"},control);
+        }),"start controlled scan");
+        check(ready.wait_for(5s)==std::future_status::ready,"progress reached second source");
+        check(!task.start(backend,{ScanKind::rescan}),"reject overlapping task");
+        for(int i=0;i<300;++i) {
+            const auto progress=task.snapshot();
+            check(progress.current==2&&progress.total==2&&progress.name=="Codex CLI"&&!task.poll(),"nonblocking progress only");
+        }
+        task.cancel();auto result=wait_for_result();
+        check(result.result.cancelled&&result.result.imported==1&&!task.active(),"cancel after first complete commit");
+        check(backend.list_sources().size()==1&&read(first)==event&&read(second)==event,"committed first only; logs untouched");
+        check(task.start(backend,{ScanKind::candidates,{},{"claude","codex"}}),"start reusable candidate scan");
+        result=wait_for_result();
+        check(result.result.ok&&!result.result.cancelled&&result.view&&result.view->results.sessions.size()==2,"candidate refresh snapshot");
+        for(const auto& request:std::vector<ScanRequest>{{ScanKind::directory,first.parent_path().u8string()},
+                  {ScanKind::import_path,second.u8string()},{ScanKind::rescan}}) {
+            check(task.start(backend,request),"start asynchronous import operation");
+            result=wait_for_result();
+            check(result.result.ok&&result.view&&result.view->logical_bytes==2*event.size(),"cache ready before UI adopts");
+        }
+        std::atomic<bool> exited{false};std::promise<void> running;auto started=running.get_future();
+        {
+            ScanTask closing;
+            closing.start_job([&](const GuiScanControl& control,ScanOutput&) {
+                running.set_value();
+                const auto deadline=std::chrono::steady_clock::now()+5s;
+                while(!agenttrace::scan_stopped(control.stop_flag)&&std::chrono::steady_clock::now()<deadline)
+                    std::this_thread::sleep_for(1ms);
+                exited=agenttrace::scan_stopped(control.stop_flag);
+            });
+            check(started.wait_for(5s)==std::future_status::ready,"background job started");
+        }
+        check(exited,"destructor cancels and joins before returning");
+        std::cout<<"PASS async scan lifecycle, stop+join, single active job, 300 nonblocking polls and cached refresh\n";
     }
     const auto theme_state=base/"theme-state";
     {

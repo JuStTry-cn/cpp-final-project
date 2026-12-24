@@ -20,6 +20,7 @@ namespace rr = agenttrace::rules;
 using J = nlohmann::json;
 std::string error_text(const std::exception& e) { return agenttrace::redact(e.what()); }
 std::string diagnostic_label(const std::string& code) {
+    if(code=="SCAN_ENTRY_BUDGET_REACHED")return u8"已达到扫描上限";
     if(code=="COMPRESSED_ZSTD_UNSUPPORTED")return u8"已跳过 Zstd 压缩日志";
     if(code=="SUMMARY_ONLY_NO_USER_MESSAGES")return u8"仅含摘要无用户消息";
     if(code=="SOURCE_OPEN_FAILED")return u8"无法打开文件";
@@ -41,6 +42,7 @@ struct ScanSummary {
     }
     void merge(const ActionResult& part,const std::string& name) {
         if(!part.ok&&!part.errors) { add({name,part.message,0,true});return; }
+        result.cancelled |= part.cancelled;
         result.imported+=part.imported;
         result.errors+=part.errors;
         result.details.push_back({{},single_line_text(name)+"  |  "+part.message,!part.ok});
@@ -48,7 +50,7 @@ struct ScanSummary {
     }
     ActionResult finish() {
         result.ok=result.errors==0;
-        result.message=u8"扫描完成：已收录 "+std::to_string(result.imported);
+        result.message=(result.cancelled?u8"已取消扫描：已收录 ":u8"扫描完成：已收录 ")+std::to_string(result.imported);
         if(result.errors)result.message+=u8" · 失败 "+std::to_string(result.errors);
         std::map<std::pair<bool,std::string>,std::size_t> groups;
         for(const auto& line:result.details)if(!line.code.empty())++groups[{!line.error,line.code}];
@@ -222,25 +224,51 @@ struct RealGuiBackend::Impl {
         if(!turns.empty()){out.preview=centered_snippet(turns.front().user_text,{},220);out.preview_turn_id=turns.front().id;out.timestamp=turns.front().timestamp;}
         return out;
     }
-    ActionResult import_one(const fs::path& raw, bool scan) {
-        ReadOptions options; const auto path = validate_source_path(raw, options);
+    ActionResult import_one(const fs::path& raw, bool scan, const GuiScanControl& control,
+                            std::size_t ordinal=1, std::size_t total=1, std::string label={}) {
+        ScanSummary summary;
+        const auto cancelled=[&]() {summary.result.cancelled=true;return summary.finish();};
+        if(scan_stopped(control.stop_flag))return cancelled();
+        if(label.empty())label=raw.filename().u8string();
+        if(label.empty())label=raw.root_path().u8string();
+        ReadOptions options;
+        options.stop_flag=control.stop_flag;
+        std::size_t visited=0;
+        options.progress=[&](std::size_t count,std::string_view){
+            visited=std::max(visited,count);
+            if(control.progress)control.progress(ordinal,total,visited,label);
+        };
+        options.progress(0,{});
+        if(scan_stopped(control.stop_flag))return cancelled();
+        const auto path = validate_source_path(raw, options);
         const bool directory = fs::is_directory(fs::symlink_status(path));
         if (scan && !directory) throw std::invalid_argument("请选择会话根目录");
         options.authorized_root = directory ? path : path.parent_path();
         auto roots = store->protected_roots(); roots.source_roots.push_back(options.authorized_root);
         validate_state_path(database, roots);
+        if(scan_stopped(control.stop_flag))return cancelled();
         if (std::none_of(authorized.begin(), authorized.end(), [&](const auto& p) { return same_path(p, options.authorized_root); })) authorized.push_back(options.authorized_root);
         if (std::none_of(rescan_paths.begin(), rescan_paths.end(), [&](const auto& p) { return same_path(p, path); })) rescan_paths.push_back(path);
-        open(roots); store->register_authorized_source_root(options.authorized_root); persist(); invalidate();
+        // Register on the existing connection: reopening would re-run full index
+        // validation/checkpointing for each root and duplicate the protection list.
+        store->register_authorized_source_root(options.authorized_root);
+        invalidate();persist();
         std::vector<SourceLocation> locations;
         std::vector<Diagnostic> discovery_diagnostics;
+        if(scan_stopped(control.stop_flag))return cancelled();
         if (directory) locations = discover_sources(path, options, &discovery_diagnostics);
-        else locations.push_back({path, AdapterRegistry::instance().detect(path).kind()});
-        ScanSummary summary;
-        for(const auto& d:discovery_diagnostics)summary.add(d);
+        else locations.push_back({path, "auto"});
+        for(const auto& d:discovery_diagnostics)if(d.message!="SCAN_CANCELLED")summary.add(d);
+        if(scan_stopped(control.stop_flag))return cancelled();
+        const auto inspected=visited;
+        options.progress=[&](std::size_t count,std::string_view){
+            if(control.progress)control.progress(ordinal,total,std::max(inspected,count),label);
+        };
         for (const auto& location : locations) {
+            if(scan_stopped(control.stop_flag))return cancelled();
             try {
                 const auto report = import_source(*store, location.path, location.kind, options);
+                if(report.cancelled)return cancelled();
                 ++summary.result.imported;
                 for (const auto& d : report.diagnostics) summary.add(d);
             } catch (const std::exception& e) {
@@ -307,8 +335,8 @@ std::vector<ProjectSummary> RealGuiBackend::list_projects() {
     }
     return out;
 }
-ActionResult RealGuiBackend::add_authorized_directory(std::string_view path) {
-    try { return impl_->import_one(fs::u8path(path), true); } catch (const std::exception& e) { return {false, error_text(e)}; }
+ActionResult RealGuiBackend::add_authorized_directory(std::string_view path,const GuiScanControl& control) {
+    try { return impl_->import_one(fs::u8path(path), true, control); } catch (const std::exception& e) { return {false, error_text(e)}; }
 }
 std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_agent_directories() {
     const auto roots=impl_->probe_roots?*impl_->probe_roots:environment_probe_roots();
@@ -351,10 +379,12 @@ std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_agent_directories() {
     }
     return out;
 }
-std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_custom_directory(std::string_view raw) {
+std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_custom_directory(std::string_view raw,const GuiScanControl& control) {
     std::vector<AgentDirectoryCandidate> out;
     std::vector<Diagnostic> issues;
-    for(const auto& found:discover_local_agents(fs::u8path(raw),&issues)) {
+    auto progress=[&](std::size_t n,std::string_view){if(control.progress)control.progress(1,1,n,u8"探测目录");};
+    for(const auto& found:discover_local_agents(fs::u8path(raw),&issues,control.stop_flag,progress)) {
+        if(scan_stopped(control.stop_flag))return {};
         // Preserve the default candidate ID and junction provenance when a custom
         // container also contains that exact real directory.
         auto prior=std::find_if(impl_->probed.begin(),impl_->probed.end(),[&](const auto& entry){
@@ -374,7 +404,7 @@ std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_custom_directory(std:
     }
     return out;
 }
-ActionResult RealGuiBackend::scan_agent_candidates(const std::vector<std::string>& ids) {
+ActionResult RealGuiBackend::scan_agent_candidates(const std::vector<std::string>& ids,const GuiScanControl& control) {
     try {
         if(ids.empty())throw std::invalid_argument("NO_AGENT_DIRECTORY_SELECTED");
         std::set<std::string> selected;
@@ -385,15 +415,17 @@ ActionResult RealGuiBackend::scan_agent_candidates(const std::vector<std::string
                 throw std::invalid_argument("AGENT_CANDIDATE_INVALID_OR_UNAVAILABLE");
         }
         ScanSummary summary;
-        for(const auto& id:ids) {
-            const auto& candidate=impl_->probed.at(id);
-            summary.merge(add_authorized_directory(candidate.path),candidate.name);
+        for(std::size_t i=0;i<ids.size();++i) {
+            if(scan_stopped(control.stop_flag)){summary.result.cancelled=true;break;}
+            const auto& candidate=impl_->probed.at(ids[i]);
+            try {summary.merge(impl_->import_one(fs::u8path(candidate.path),true,control,i+1,ids.size(),candidate.name),candidate.name);}
+            catch(const std::exception& e){summary.add({candidate.name,error_text(e),0,true});}
         }
         return summary.finish();
     }catch(const std::exception& e){return {false,error_text(e)};}
 }
-ActionResult RealGuiBackend::import_path(std::string_view path) {
-    try { return impl_->import_one(fs::u8path(path), false); } catch (const std::exception& e) { return {false, error_text(e)}; }
+ActionResult RealGuiBackend::import_path(std::string_view path,const GuiScanControl& control) {
+    try { return impl_->import_one(fs::u8path(path), false, control); } catch (const std::exception& e) { return {false, error_text(e)}; }
 }
 std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_global_rule_directories() {
     // Do not authorize the user's entire home (which also contains LOCALAPPDATA).
@@ -426,12 +458,17 @@ ActionResult RealGuiBackend::add_rule_directory(std::string_view raw, RuleScope 
         impl_->open(roots); impl_->invalidate(); impl_->persist(); return {true, u8"已授权规则目录：" + p.u8string()};
     } catch (const std::exception& e) { return {false, error_text(e)}; }
 }
-ActionResult RealGuiBackend::rebuild_index() {
+ActionResult RealGuiBackend::rebuild_index(const GuiScanControl& control) {
     try {
         const auto inputs = impl_->rescan_paths;
         if(inputs.empty())return {true,u8"暂无授权来源；请先添加目录或导入文件"};
         ScanSummary summary;
-        for(const auto& p:inputs)summary.merge(import_path(p.u8string()),agenttrace::redact(p.u8string()));
+        for(std::size_t i=0;i<inputs.size();++i) {
+            if(scan_stopped(control.stop_flag)){summary.result.cancelled=true;break;}
+            const auto name=agenttrace::redact(inputs[i].u8string());
+            try {summary.merge(impl_->import_one(inputs[i],false,control,i+1,inputs.size()),name);}
+            catch(const std::exception& e){summary.add({name,error_text(e),0,true});}
+        }
         return summary.finish();
     } catch (const std::exception& e) { return {false, error_text(e)}; }
 }

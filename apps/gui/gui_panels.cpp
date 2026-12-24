@@ -1,4 +1,6 @@
 #include "gui_panels.hpp"
+#include "scan_task.hpp"
+#include <unordered_set>
 
 #include "imgui.h"
 #include "gui_theme.hpp"
@@ -431,6 +433,7 @@ const char* ui_extra_glyphs() noexcept {
         u8"重量钥钮链错键长闭问间队附除随雅零需静非靠面顶项顺须预题验骤骨黑鼠（），：；？"
         u8"探测本机目录候选授权并扫描所选默认全部不勾选仅检查目录是否存在确认后读取会话适配器不可用取消暂无候选"
         u8"选择自定义目录探测（如）解析自联接目录探测全局规则目录授权归档未发现可用候选已添加到列表成功请勾选后授权并扫描所选"
+        u8"正在扫描已检查项取消扫描正在取消正在刷新列表已取消扫描已达到扫描上限打开探测目录准备中"
         u8"查看详情×关闭诊断信息明细已跳过压缩日志仅含摘要无用户消息扫描完成已收录失败无法打开文件等待写入完成目录变动其他类部分不可用错误提示"
         u8"深色主题浅色主题导入重扫时间线命中轮次打开位置复制整轮脱敏导出存放路径详情完整记录用户助手新增新建受管区块来源分布逻辑体积概览本地索引●·→";
 }
@@ -450,6 +453,9 @@ struct GuiPanels::Impl {
     bool offline_cache = true;
 
     CompactNotice toolbar_notice;
+    ScanTask scan;
+    std::optional<ScanRequest> pending_scan;
+    std::uintmax_t cached_bytes=0;
     bool request_details = false;
     bool request_agent_probe = false;
     std::string probe_message;
@@ -567,6 +573,7 @@ struct GuiPanels::Impl {
         try {
             sources = backend->list_sources();
             projects = backend->list_projects();
+            cached_bytes = backend->total_logical_bytes();
         } catch (const std::exception& error) {
             sources.clear();
             projects.clear();
@@ -585,9 +592,7 @@ struct GuiPanels::Impl {
     }
 
     std::size_t search_offset = 0;
-    void run_search(bool reset_page = true) {
-        if (backend == nullptr) return;
-        if (reset_page) search_offset = 0;
+    SearchFilters capture_filters() const {
         SearchFilters filters;
         filters.offset = search_offset;
         filters.query = search_query;
@@ -597,6 +602,12 @@ struct GuiPanels::Impl {
         for (int index = 0; index < agent_source_kind_count; ++index) {
             filters.allow[index] = filter_allow[index];
         }
+        return filters;
+    }
+    void run_search(bool reset_page = true) {
+        if (backend == nullptr || scan.active()) return;
+        if (reset_page) search_offset = 0;
+        const auto filters=capture_filters();
         try {
             results = backend->search(filters);
         } catch (const std::exception& error) {
@@ -1094,32 +1105,29 @@ struct GuiPanels::Impl {
         else ImGui::Spacing();
         {
             theme::FontScope font(theme::fonts.small);
-            if(primary_button(u8"探测本机 Agent")) {
-                const auto result=guarded([this](){agent_candidates=backend->probe_agent_directories();for(auto& c:agent_candidates)c.selected=false;probe_message.clear();request_agent_probe=true;return ActionResult{true,{}};});
-                if(!result.ok)notify_toolbar(false,result.message);
-            }
+            if(primary_button(u8"探测本机 Agent")) pending_scan=ScanRequest{ScanKind::probe};
             ImGui::SameLine(0,6*s);
             if(secondary_button(u8"导入"))ImGui::OpenPopup("##import_popup");
             if(ImGui::BeginPopup("##import_popup")) {
                 if(ImGui::MenuItem(u8"添加授权目录...")) {
                     const auto picked=win::pick_folder(owner_hwnd,u8"选择要授权只读访问的会话根目录");
-                    if(picked.ok){const auto result=guarded([&](){return backend->add_authorized_directory(picked.path_utf8);});if(result.ok||result.imported)reload_all();toolbar_notice.show(result);}
+                    if(picked.ok)pending_scan=ScanRequest{ScanKind::directory,picked.path_utf8};
                     else if(!picked.cancelled)notify_toolbar(false,picked.message);
                 }
                 if(ImGui::MenuItem(u8"选择 JSON 会话文件...")) {
                     const auto picked=win::pick_open_json(owner_hwnd,u8"选择要只读导入的 JSON 会话文件");
-                    if(picked.ok){const auto result=guarded([&](){return backend->import_path(picked.path_utf8);});if(result.ok||result.imported)reload_all();toolbar_notice.show(result);}
+                    if(picked.ok)pending_scan=ScanRequest{ScanKind::import_path,picked.path_utf8};
                     else if(!picked.cancelled)notify_toolbar(false,picked.message);
                 }
                 if(ImGui::MenuItem(u8"选择会话或导出目录...")) {
                     const auto picked=win::pick_folder(owner_hwnd,u8"选择要只读导入的会话或导出目录");
-                    if(picked.ok){const auto result=guarded([&](){return backend->import_path(picked.path_utf8);});if(result.ok||result.imported)reload_all();toolbar_notice.show(result);}
+                    if(picked.ok)pending_scan=ScanRequest{ScanKind::import_path,picked.path_utf8};
                     else if(!picked.cancelled)notify_toolbar(false,picked.message);
                 }
                 ImGui::EndPopup();
             }
             ImGui::SameLine(0,6*s);
-            if(secondary_button(u8"重扫")){const auto result=guarded([&](){return backend->rebuild_index();});if(result.ok||result.imported)reload_all();toolbar_notice.show(result);}
+            if(secondary_button(u8"重扫"))pending_scan=ScanRequest{ScanKind::rescan};
             ImGui::SameLine(0,6*s);
             if(secondary_button(theme::light?u8"深色":u8"浅色")) {
                 const auto result=guarded([&](){backend->set_theme_mode(theme::light?"dark":"light");return ActionResult{true,{}};});
@@ -1132,6 +1140,71 @@ struct GuiPanels::Impl {
         ImGui::Spacing();ImGui::Separator();ImGui::Spacing();
     }
 
+
+    void finish_scan(ScanOutput completed) {
+        auto& action=completed.result;
+        if (completed.kind==ScanKind::probe || completed.kind==ScanKind::custom_probe) {
+            if (action.cancelled || !action.ok) {
+                notify_toolbar(action.ok,action.cancelled?u8"已取消扫描":action.message);
+                return;
+            }
+            auto& found=completed.candidates;
+            if (completed.kind==ScanKind::probe) {
+                agent_candidates=std::move(found);
+                probe_message.clear();
+            } else {
+                std::unordered_set<std::string> ids;
+                for(const auto& item:found)ids.insert(item.id);
+                agent_candidates.erase(std::remove_if(agent_candidates.begin(),agent_candidates.end(),
+                    [&](const auto& old){return ids.count(old.id);}),agent_candidates.end());
+                probe_message=found.empty()?std::string(u8"未发现可用候选"):
+                    u8"候选目录："+std::to_string(found.size())+u8"，请勾选后授权并扫描所选";
+                agent_candidates.insert(agent_candidates.begin(),std::make_move_iterator(found.begin()),std::make_move_iterator(found.end()));
+            }
+            for(auto& item:agent_candidates)item.selected=false;
+            request_agent_probe=true;
+            return;
+        }
+        invalidate_sync_preview(false);
+        invalidate_restore_preview();
+        if (completed.view) {
+            auto& view=*completed.view;
+            sources=std::move(view.sources);projects=std::move(view.projects);
+            cached_bytes=view.logical_bytes;results=std::move(view.results);
+            selected_project=-1;search_offset=0;
+            for(std::size_t i=0;i<projects.size();++i)if(projects[i].id==view.project_id)selected_project=static_cast<int>(i);
+            // Never leave stale details from a replaced source in the right pane.
+            has_turn=false;has_file=false;turn={};file_evidence={};turn_content_buf.clear();
+            selected_turn_id.clear();selected_session_id.clear();selected_file_key.clear();selected_file_turn_id.clear();
+            trace_notice.clear();file_error.clear();
+        }
+        toolbar_notice.show(std::move(action));
+    }
+
+    void draw_scan_banner() {
+        const auto state=scan.snapshot();
+        const auto s=ui_scale();const auto origin=ImGui::GetCursorScreenPos();
+        const auto width=ImGui::GetContentRegionAvail().x, height=CompactNotice::height*s;
+        const bool cancelling=scan.stopping();
+        auto* draw=ImGui::GetWindowDrawList();
+        draw->AddRectFilled(origin,{origin.x+width,origin.y+height},palette().blue_bg,6*s);
+        const auto name=state.name.empty()?std::string(u8"准备中"):state.name;
+        const std::string label=(cancelling?u8"正在取消":state.refreshing?u8"正在刷新列表":u8"正在扫描")+
+            std::string(" (")+std::to_string(state.current)+"/"+std::to_string(state.total)+u8")："+
+            fit_text(name,width*.38f)+u8" · 已检查 "+std::to_string(state.visited)+u8" 项";
+        draw_text_elided(draw,{origin.x+10*s,origin.y+(height-ImGui::GetFontSize())*.5f},palette().blue,label,width-126*s);
+        const auto length=std::max(1.f,width-10*s)/static_cast<float>(std::max<std::size_t>(1,state.total));
+        const auto pulse=static_cast<float>(std::fmod(ImGui::GetTime()*.65,1.0));
+        const float left=origin.x+5*s+length*(state.current-1);
+        draw->AddRectFilled({origin.x+5*s,origin.y+height-3*s},{left,origin.y+height},palette().accent);
+        draw->AddRectFilled({left+length*.75f*pulse,origin.y+height-3*s},
+                            {left+length*(.75f*pulse+.25f),origin.y+height},palette().blue);
+        ImGui::SetCursorScreenPos({origin.x+width-106*s,origin.y+5*s});
+        ImGui::BeginDisabled(cancelling || state.refreshing);
+        if (ImGui::Button(u8"取消扫描",{98*s,28*s})) scan.cancel();
+        ImGui::EndDisabled();
+        ImGui::SetCursorScreenPos(origin);ImGui::Dummy({width,height});
+    }
 
     void draw_error_banner() {
         if (!toolbar_notice.visible()) return;
@@ -1218,7 +1291,7 @@ struct GuiPanels::Impl {
     void draw_left_panel() {
         const float s=ui_scale();section_title(u8"项目");ImGui::Spacing();
         std::size_t sessions=0;for(const auto& project:projects)sessions+=project.session_count;
-        const auto bytes=backend->total_logical_bytes();draw_project_row(-1,u8"全部项目",sessions,bytes);
+        draw_project_row(-1,u8"全部项目",sessions,cached_bytes);
         for(std::size_t i=0;i<projects.size();++i)draw_project_row(static_cast<int>(i),projects[i].name.c_str(),projects[i].session_count,projects[i].bytes);
         ImGui::Spacing();ImGui::Separator();ImGui::Spacing();section_title(u8"Agent 来源");ImGui::Spacing();
         for(int i=0;i<agent_source_kind_count;++i){
@@ -1233,7 +1306,7 @@ struct GuiPanels::Impl {
         if(remaining>116*s)ImGui::SetCursorPosY(ImGui::GetCursorPosY()+remaining-116*s);
         ImGui::Spacing();ImGui::Separator();ImGui::Spacing();
         {theme::FontScope font(theme::fonts.small);text_color(palette().muted,u8"逻辑体积");}
-        {theme::FontScope font(theme::fonts.heading);text_color_str(palette().ink,format_bytes(bytes));}
+        {theme::FontScope font(theme::fonts.heading);text_color_str(palette().ink,format_bytes(cached_bytes));}
         const auto bar=ImGui::GetCursorScreenPos();const auto width=ImGui::GetContentRegionAvail().x;auto* draw=ImGui::GetWindowDrawList();
         draw->AddRectFilled(bar,ImVec2(bar.x+width,bar.y+4*s),palette().elevated,2*s);
         std::uintmax_t sum=0;for(const auto& source:sources)sum+=source.bytes;
@@ -2304,20 +2377,8 @@ struct GuiPanels::Impl {
         if (secondary_button(u8"选择自定义目录探测（如 C:\\agent）")) {
             const auto picked = win::pick_folder(owner_hwnd, u8"选择自定义目录探测");
             if (picked.ok) {
-                const auto result = guarded([&]() {
-                    auto found = backend->probe_custom_directory(picked.path_utf8);
-                    // Bring this probe to the top, including paths also found via a junction.
-                    for (auto& c : found) {
-                        c.selected = false;
-                        agent_candidates.erase(std::remove_if(agent_candidates.begin(), agent_candidates.end(),
-                            [&](const auto& old) { return old.id == c.id; }), agent_candidates.end());
-                    }
-                    agent_candidates.insert(agent_candidates.begin(), found.begin(), found.end());
-                    for (auto& c : agent_candidates) c.selected = false;
-                    return ActionResult{true, found.empty() ? std::string(u8"未发现可用候选") :
-                        u8"候选目录：" + std::to_string(found.size()) + u8"，请勾选后授权并扫描所选"};
-                });
-                probe_message = result.message;
+                pending_scan=ScanRequest{ScanKind::custom_probe,picked.path_utf8};
+                ImGui::CloseCurrentPopup();
             } else if (!picked.cancelled) probe_message = picked.message;
         }
         if (!probe_message.empty()) wrapped_str(palette().sub, probe_message);
@@ -2340,8 +2401,8 @@ struct GuiPanels::Impl {
         std::vector<std::string> selected;
         for (const auto& candidate : agent_candidates) if (candidate.selected && candidate.existence == DiskExistence::exists) selected.push_back(candidate.id);
         if (primary_button(u8"授权并扫描所选", !selected.empty())) {
-            const auto result = guarded([this, &selected]() { return backend->scan_agent_candidates(selected); });
-            reload_all(); toolbar_notice.show(result); ImGui::CloseCurrentPopup();
+            pending_scan=ScanRequest{ScanKind::candidates,{},std::move(selected)};
+            ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
         if (secondary_button(u8"取消")) ImGui::CloseCurrentPopup();
@@ -2367,11 +2428,25 @@ struct GuiPanels::Impl {
             return;
         }
         ensure_loaded();
+        if(auto completed=scan.poll())finish_scan(std::move(*completed));
+        const bool busy=scan.active();
+        ImGui::BeginDisabled(busy);
         draw_top_bar();
-        draw_error_banner();
+        ImGui::EndDisabled();
+        if(busy)draw_scan_banner();else draw_error_banner();
+        ImGui::BeginDisabled(busy);
         if (active_tab == 0) draw_trace_tab();
         else draw_rulesync_tab();
-        draw_modals();
+        ImGui::EndDisabled();
+        if(!busy)draw_modals();
+        // Transfer exclusive backend access only after all widgets have finished
+        // reading this frame. Captures contain owned strings, never ImGui buffers.
+        if(pending_scan && !busy) {
+            auto request=std::move(*pending_scan);pending_scan.reset();
+            auto filters=capture_filters();filters.offset=0;
+            try {scan.start(*backend,std::move(request),std::move(filters));}
+            catch(const std::exception& error){notify_toolbar(false,error.what());}
+        }
     }
 };
 
@@ -2380,9 +2455,17 @@ GuiPanels::GuiPanels(IGuiBackend* backend) : impl_(std::make_unique<Impl>()) {
 }
 
 GuiPanels::~GuiPanels() = default;
+bool GuiPanels::scanning() const noexcept {return impl_->scan.active();}
+bool GuiPanels::stop_for_close() {
+    impl_->scan.request_shutdown();
+    (void)impl_->scan.poll();
+    return !scanning();
+}
 
 void GuiPanels::set_backend(IGuiBackend* backend) {
     if (impl_->backend == backend) return;
+    impl_->scan.shutdown();
+    impl_->pending_scan.reset();
     impl_->backend = backend;
     impl_->loaded = false;
     impl_->owner_hwnd = nullptr;

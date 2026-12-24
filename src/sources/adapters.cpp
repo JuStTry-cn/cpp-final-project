@@ -58,9 +58,10 @@ std::string context_string(const J& j,const char* key,std::string fallback={}) {
 // Counting keys and container/scalar nodes also bounds wide, tiny-value inputs.
 class InputGuard final:public nlohmann::json_sax<J> {
     struct Frame {std::string key;bool metadata=false;std::size_t metadata_bytes=0;};
+    const std::atomic<bool>* stop_;
     ParseBudget& budget_;std::vector<Frame> stack_;std::size_t nodes_=0;
     bool metadata()const{return !stack_.empty()&&(stack_.back().metadata||metadata_key(stack_.back().key));}
-    void node(){if(++nodes_>max_json_nodes)throw ParseLimit("JSON_NODE_LIMIT_EXCEEDED");}
+    void node(){if((nodes_&255)==0)check_scan_stop(stop_);if(++nodes_>max_json_nodes)throw ParseLimit("JSON_NODE_LIMIT_EXCEEDED");}
     void bytes(std::size_t n) {
         if(n>max_string_bytes)throw ParseLimit("JSON_STRING_LIMIT_EXCEEDED");
         if(metadata()&&n>max_metadata_bytes)throw ParseLimit("JSON_METADATA_LIMIT_EXCEEDED");
@@ -73,7 +74,7 @@ class InputGuard final:public nlohmann::json_sax<J> {
     bool begin(){node();if(stack_.size()>=max_json_depth)throw ParseLimit("JSON_DEPTH_LIMIT_EXCEEDED");const auto meta=metadata();stack_.push_back({{},meta,0});return true;}
     bool scalar(std::size_t n=1){node();bytes(n);return true;}
 public:
-    explicit InputGuard(ParseBudget& budget):budget_(budget){}
+    InputGuard(ParseBudget& budget,const std::atomic<bool>* stop):stop_(stop),budget_(budget){}
     bool null()override{return scalar();}
     bool boolean(bool)override{return scalar();}
     bool number_integer(number_integer_t)override{return scalar(sizeof(number_integer_t));}
@@ -92,9 +93,10 @@ public:
     }
     bool parse_error(std::size_t,const std::string&,const nlohmann::detail::exception&)override{return false;}
 };
-J bounded_json(const std::string& bytes,ParseBudget& budget) {
-    InputGuard guard(budget);
+J bounded_json(const std::string& bytes,ParseBudget& budget,const std::atomic<bool>* stop) {
+    InputGuard guard(budget,stop);
     if(!J::sax_parse(bytes,&guard))throw std::invalid_argument("JSON_DOCUMENT_INVALID");
+    check_scan_stop(stop);
     return J::parse(bytes);
 }
 std::string str(const J& j, const char* key, std::string fallback = {}) {
@@ -259,6 +261,7 @@ struct Parser {
         b.events.push_back(std::move(e));
     }
     void parse(const J& row,std::uint64_t offset,std::string pointer={}) {
+        check_scan_stop(o.stop_flag);
         if(!row.is_object()) throw std::invalid_argument("Record must be a JSON object");
         if(row.contains("operation")||nonconversation(str(row,"type")))return;
         J j=row;
@@ -396,6 +399,7 @@ void init(ImportBatch& b,const fs::path& file,std::string kind,const ReadOptions
     b.existence_roots.insert(b.existence_roots.end(),o.workspace_roots.begin(),o.workspace_roots.end());
 }
 ImportBatch jsonl(const fs::path& raw,const ReadOptions& o,std::string kind) {
+    check_scan_stop(o.stop_flag);
     auto file=allowed(raw,o);ReadOnlyFile input(file,o.allow_unc);file=input.path();
     ImportBatch b;init(b,file,std::move(kind),o);b.expected_checkpoint=o.checkpoint;b.checkpoint_cas=true;
     const auto ident=input.identity();b.assets.push_back({stable_id("asset",ident),file.u8string(),input.size()});std::uint64_t start=0;ParseBudget prior_budget;
@@ -416,15 +420,21 @@ ImportBatch jsonl(const fs::path& raw,const ReadOptions& o,std::string kind) {
     std::string line;line.reserve(std::min<std::size_t>(o.max_record_bytes,64*1024));
     bool oversized=false;std::uint64_t pos=start,line_start=start,committed=start;
     const auto block_size=std::max<std::size_t>(1,std::min<std::size_t>(o.block_bytes,1024*1024));
+    const auto current_item=file.u8string();
     while(pos<input.size()) {
+        check_scan_stop(o.stop_flag);
+        if(o.progress)o.progress(1,current_item);
+        check_scan_stop(o.stop_flag);
         const auto block=input.read(pos,static_cast<std::size_t>(std::min<std::uint64_t>(block_size,input.size()-pos)));
         for(const auto c:block) {
             ++pos;
             if(c=='\n') {
                 if(oversized)diagnose("RECORD_OVERSIZED: oversized JSONL record",line_start);
                 else if(!line.empty()&&line!="\r") {
+                    check_scan_stop(o.stop_flag);
                     const auto events=b.events.size(),sessions=b.sessions.size(),projects=b.projects.size();const auto context=parser.current;
-                    try{parser.parse(bounded_json(line,parser.budget),line_start);}
+                    try{parser.parse(bounded_json(line,parser.budget,o.stop_flag),line_start);}
+                    catch(const ScanCancelled&){throw;}
                     catch(const ParseLimit&){throw;}
                     catch(const std::bad_alloc&){throw;}
                     catch(const std::exception&){b.events.resize(events);b.sessions.resize(sessions);b.projects.resize(projects);parser.current=context;parser.reindex();diagnose("RECORD_INVALID_JSON_OR_SCHEMA",line_start);}
@@ -445,10 +455,17 @@ ImportBatch jsonl(const fs::path& raw,const ReadOptions& o,std::string kind) {
     b.unchanged=b.incremental&&committed==start;input.verify_unchanged();return b;
 }
 J read_json(const fs::path& path,const ReadOptions& o,DirectoryAsset* asset=nullptr,ParseBudget* source_budget=nullptr) {
+    check_scan_stop(o.stop_flag);
     const auto file=allowed(path,o);ReadOnlyFile input(file,o.allow_unc);
     if(input.size()>max_document_bytes)throw ParseLimit("JSON_DOCUMENT_SIZE_LIMIT_EXCEEDED");
     ParseBudget local_budget;
-    try {auto result=bounded_json(input.read(0,static_cast<std::size_t>(input.size())),source_budget?*source_budget:local_budget);input.verify_unchanged();if(asset)*asset={stable_id("asset",input.identity()),file.u8string(),input.size()};return result;}
+    std::string document;document.reserve(static_cast<std::size_t>(input.size()));
+    while(document.size()<input.size()) {
+        check_scan_stop(o.stop_flag);
+        document+=input.read(document.size(),std::min<std::uint64_t>(64*1024,input.size()-document.size()));
+    }
+    check_scan_stop(o.stop_flag);
+    try {auto result=bounded_json(document,source_budget?*source_budget:local_budget,o.stop_flag);check_scan_stop(o.stop_flag);input.verify_unchanged();if(asset)*asset={stable_id("asset",input.identity()),file.u8string(),input.size()};return result;}
     catch(const J::exception&){throw std::runtime_error("JSON_DOCUMENT_INVALID");}
 }
 bool safe_regular(const fs::path& p) {
@@ -464,13 +481,13 @@ fs::path desktop_transcript(const fs::path& dir) {
 class CliAdapter final:public ISourceAdapter {
 public:
     std::string kind()const override {return "cli_jsonl";}
-    bool accepts(const fs::path& p)const override {return safe_regular(p)&&p.extension()==".jsonl";}
+    bool accepts(const fs::path& p,const ReadOptions&)const override {return safe_regular(p)&&p.extension()==".jsonl";}
     ImportBatch read(const fs::path& p,const ReadOptions& o)const override {return jsonl(p,o,kind());}
 };
 class DesktopAdapter final:public ISourceAdapter {
 public:
     std::string kind()const override {return "desktop_session";}
-    bool accepts(const fs::path& p)const override {return safe_directory(p)&&safe_regular(desktop_transcript(p));}
+    bool accepts(const fs::path& p,const ReadOptions&)const override {return safe_directory(p)&&safe_regular(desktop_transcript(p));}
     ImportBatch read(const fs::path& p,const ReadOptions& o)const override {
         const auto dir=allowed(p,o); auto options=o;
         options.authorized_root=o.authorized_root.empty()?dir:o.authorized_root;
@@ -480,7 +497,7 @@ public:
         std::set<std::string> seen;
         std::uint64_t total=0;
         auto issue=[&](const fs::path& p,const char* code){b.diagnostics.push_back({p.u8string(),code,0,true});};
-        walk_directory(dir,[&](const fs::path& raw_path,fs::file_status status,unsigned){
+        const bool complete=walk_directory(dir,[&](const fs::path& raw_path,fs::file_status status,unsigned){
             if(skip_agent_directory(raw_path))return false;
             if(fs::is_symlink(status)){issue(raw_path,"INVENTORY_LINK_REFUSED");return false;}
             try {
@@ -498,7 +515,8 @@ public:
                 }
             } catch(const std::exception&) {issue(raw_path,"INVENTORY_ENTRY_REFUSED");}
             return false;
-        },issue);
+        },issue,o.stop_flag,o.progress,o.max_entries);
+        if(!complete)throw ParseLimit("SCAN_ENTRY_BUDGET_REACHED"); // Never replace inventory with a partial traversal.
         if(b.incremental&&b.sessions.empty())b.sessions=o.prior_sessions;
         for(auto& session:b.sessions)session.logical_bytes=total;
         return b;
@@ -507,7 +525,7 @@ public:
 class ClineAdapter final:public ISourceAdapter {
 public:
     std::string kind()const override {return "cline_task";}
-    bool accepts(const fs::path& p)const override {
+    bool accepts(const fs::path& p,const ReadOptions&)const override {
         return p.filename()=="api_conversation_history.json" || (safe_directory(p)&&safe_regular(p/"api_conversation_history.json"));
     }
     ImportBatch read(const fs::path& raw,const ReadOptions& o)const override {
@@ -522,11 +540,12 @@ public:
 class CopilotAdapter final:public ISourceAdapter {
 public:
     std::string kind()const override {return "copilot_export";}
-    bool accepts(const fs::path& p)const override {
+    bool accepts(const fs::path& p,const ReadOptions& options)const override {
         if(!safe_regular(p) || p.extension()!=".json") return false;
         // sessionId/messages is common to many native agents and is not proof
         // of a VS Code export. Ambiguous legacy exports can be imported explicitly.
-        try { const auto j=read_json(p,{});return j.is_object()&&j.contains("requests"); }
+        try { const auto j=read_json(p,options);return j.is_object()&&j.contains("requests"); }
+        catch(const ScanCancelled&){throw;}
         catch(const ParseLimit&){throw;}
         catch(...) {return false;}
     }
@@ -538,6 +557,7 @@ public:
             const auto& rows=j.at("requests");
             if(!rows.is_array()) throw std::invalid_argument("Copilot requests must be an array");
             for(std::size_t i=0;i<rows.size();++i) {
+                check_scan_stop(o.stop_flag);
                 const auto& r=rows[i];auto ptr="/requests/"+std::to_string(i);
                 parser.emit(r,0,ptr+"/message","user",text_content(r.value("message",J(""))));
                 parser.emit(r,0,ptr+"/response","assistant",text_content(r.value("response",J(""))));
@@ -569,9 +589,10 @@ std::string summary_text(const J& value,unsigned depth=0,std::size_t limit=max_s
 class DshAdapter final:public ISourceAdapter {
 public:
     std::string kind()const override{return "dsh_session";}
-    bool accepts(const fs::path& p)const override {
+    bool accepts(const fs::path& p,const ReadOptions& options)const override {
         if(!safe_regular(p)||p.extension()!=".json")return false;
-        try{const auto j=read_json(p,{});return j.contains("record")&&j["record"].is_object()&&j["record"].contains("rows")&&j["record"].contains("identity");}
+        try{const auto j=read_json(p,options);return j.contains("record")&&j["record"].is_object()&&j["record"].contains("rows")&&j["record"].contains("identity");}
+        catch(const ScanCancelled&){throw;}
         catch(const ParseLimit&){throw;}
         catch(...){return false;}
     }
@@ -649,10 +670,10 @@ class JsonConversationAdapter final:public ISourceAdapter {
 public:
     explicit JsonConversationAdapter(bool workbuddy):workbuddy_(workbuddy){}
     std::string kind()const override{return workbuddy_?"workbuddy_history":"generic_json";}
-    bool accepts(const fs::path& p)const override {
+    bool accepts(const fs::path& p,const ReadOptions& options)const override {
         if(!safe_regular(p)||p.extension()!=".json")return false;
         if(workbuddy_)return p.filename()=="expert-history.json";
-        try{return conversation_json(read_json(p,{}));}catch(const ParseLimit&){throw;}catch(...){return false;}
+        try{return conversation_json(read_json(p,options));}catch(const ScanCancelled&){throw;}catch(const ParseLimit&){throw;}catch(...){return false;}
     }
     ImportBatch read(const fs::path& raw,const ReadOptions& o)const override {
         const auto file=allowed(raw,o);ImportBatch b;init(b,file,kind(),o);
@@ -687,15 +708,19 @@ const ISourceAdapter& AdapterRegistry::get(std::string_view kind)const {
     for(const auto& a:adapters_)if(a->kind()==kind)return *a;
     throw std::invalid_argument("Unknown source adapter: "+std::string(kind));
 }
-const ISourceAdapter& AdapterRegistry::detect(const fs::path& p)const {
-    for(const auto& a:adapters_)if(a->accepts(p))return *a;
+const ISourceAdapter& AdapterRegistry::detect(const fs::path& p,const ReadOptions& options)const {
+    for(const auto& a:adapters_) {
+        check_scan_stop(options.stop_flag);
+        if(a->accepts(p,options))return *a;
+    }
     throw std::invalid_argument("No supported source at "+p.u8string());
 }
 std::vector<std::string> AdapterRegistry::kinds()const {
     std::vector<std::string> out;for(const auto& a:adapters_)out.push_back(a->kind());return out;
 }
 fs::path validate_source_path(const fs::path& path,const ReadOptions& options){return allowed(path,options);}
-std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptions& o,std::vector<Diagnostic>* diagnostics) {
+std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptions& o,std::vector<Diagnostic>* diagnostics) try {
+    check_scan_stop(o.stop_flag);
     const auto root=allowed(raw,o);std::vector<SourceLocation> out;
     const auto compressed = [&](const fs::path& path) {
         auto ext=path.extension().u8string();
@@ -707,7 +732,7 @@ std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptio
     if(safe_regular(root)){
         if(compressed(root))return out;
         ReadOnlyFile verify(root,o.allow_unc);
-        try{out.push_back({root,AdapterRegistry::instance().detect(root).kind()});}
+        try{out.push_back({root,AdapterRegistry::instance().detect(root,o).kind()});}
         catch(const std::invalid_argument&){if(diagnostics)diagnostics->push_back({root.u8string(),"NO_READABLE_CONVERSATION: unsupported or encrypted file",0});}
         return out;
     }
@@ -730,20 +755,27 @@ std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptio
             } else if(fs::is_regular_file(status)&&path.filename()!="transcript.jsonl"&&!compressed(path)&&
                       (path.extension()==".jsonl"||path.extension()==".json")) {
                 ReadOnlyFile verify(path,o.allow_unc);
-                try {out.push_back({path,AdapterRegistry::instance().detect(path).kind()});}
+                try {out.push_back({path,AdapterRegistry::instance().detect(path,o).kind()});}
                 catch(const std::invalid_argument&) {} // Non-conversation JSON is normal.
             }
-        } catch(const std::exception& e) {
+        } catch(const ScanCancelled&){throw;}
+        catch(const std::exception& e) {
             // Keep paths separate and never forward raw parser content to diagnostics.
             issue(raw_path,std::string_view(e.what())=="SOURCE_OPEN_FAILED"?"SOURCE_OPEN_FAILED":"SCAN_LINK_OR_ACCESS_REFUSED");
         }
         return false;
-    },issue);
+    },issue,o.stop_flag,o.progress,o.max_entries);
     std::sort(out.begin(),out.end(),[](const auto& a,const auto& b){return a.path.u8string()<b.path.u8string();});
     if(out.empty()&&diagnostics&&diagnostics->empty())diagnostics->push_back({root.u8string(),"NO_READABLE_CONVERSATION: no readable session files; unsupported or encrypted stores are skipped",0});
     return out;
+} catch(const ScanCancelled&) {
+    if(diagnostics)diagnostics->push_back({raw.u8string(),"SCAN_CANCELLED",0});
+    return {};
 }
-ImportReport import_source(Store& store,const fs::path& raw,std::string kind,ReadOptions o) {
+ImportReport import_source(Store& store,const fs::path& raw,std::string kind,ReadOptions o) try {
+    check_scan_stop(o.stop_flag);
+    if(o.progress)o.progress(1,raw.u8string());
+    check_scan_stop(o.stop_flag);
     const auto p=allowed(raw,o);
     if(o.authorized_root.empty())o.authorized_root=safe_directory(p)?p:p.parent_path();
     o.authorized_root=allowed(o.authorized_root,o);
@@ -753,14 +785,23 @@ ImportReport import_source(Store& store,const fs::path& raw,std::string kind,Rea
     if(kind=="cli")kind="cli_jsonl";
     if(kind=="dsh")kind="dsh_session";
     if(kind=="workbuddy")kind="workbuddy_history";
-    const auto& adapter=kind=="auto"?AdapterRegistry::instance().detect(p):AdapterRegistry::instance().get(kind);
+    const auto& adapter=kind=="auto"?AdapterRegistry::instance().detect(p,o):AdapterRegistry::instance().get(kind);
     const auto file=adapter.kind()=="desktop_session"?desktop_transcript(p):(adapter.kind()=="cline_task"&&safe_directory(p)?p/"api_conversation_history.json":p);
     if(adapter.kind()=="cli_jsonl"||adapter.kind()=="desktop_session") {
         const auto sid=source_record_id(adapter.kind(),file);
         o.checkpoint=store.checkpoint(file.u8string(),sid,source_parser_version);
         if(o.checkpoint)o.prior_sessions=store.sessions_for_source(sid);
     }
-    try{return store.ingest(adapter.read(p,o));}
+    try{
+        check_scan_stop(o.stop_flag);
+        auto batch=adapter.read(p,o);
+        check_scan_stop(o.stop_flag);
+        return store.ingest(std::move(batch),o.stop_flag);
+    }
     catch(const J::exception&){throw std::runtime_error("SOURCE_SCHEMA_INVALID");}
+} catch(const ScanCancelled&) {
+    ImportReport report;report.cancelled=true;
+    report.diagnostics.push_back({raw.u8string(),"SCAN_CANCELLED",0});
+    return report;
 }
 }

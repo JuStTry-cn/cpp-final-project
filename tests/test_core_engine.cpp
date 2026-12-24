@@ -40,6 +40,7 @@ void regression_final_review();
 void regression_agent_families();
 void regression_migrated_container();
 void regression_partial_scan();
+void regression_cancel_and_noise();
 void regression_adapter_boundaries();
 struct Temp {
     fs::path path;
@@ -204,6 +205,7 @@ void test_core_adapters() {
     regression_agent_families();
     regression_migrated_container();
     regression_partial_scan();
+    regression_cancel_and_noise();
     regression_adapter_boundaries();
     Temp temp;Store store(temp.path/"index.sqlite3");
     const auto kinds=AdapterRegistry::instance().kinds();REQUIRE(kinds.size()==7);
@@ -426,6 +428,58 @@ int run_cli(std::vector<std::string> args) {
     if(pid==0){const int sink=::open("/dev/null",O_RDWR);::dup2(sink,STDOUT_FILENO);::dup2(sink,STDERR_FILENO);::close(sink);std::vector<char*> argv;for(auto& arg:args)argv.push_back(arg.data());argv.push_back(nullptr);::execv(argv[0],argv.data());::_exit(127);}
     int status=0;if(::waitpid(pid,&status,0)!=pid)throw std::runtime_error("wait failed");return WIFEXITED(status)?WEXITSTATUS(status):99;
 #endif
+}
+void regression_cancel_and_noise() {
+    Temp temp;
+    const auto root=temp.path/"Qoder_data";
+    const std::string event=R"({"role":"user","content":"history visible"})" "\n";
+    for(const auto* dir:{"CachedData","cachedExtensionVSIXs","CachedProfilesData","WebStorage","Shared Dictionary",
+                         "SharedStorage","blob_storage","DawnCache","GrShaderCache","ShaderCache","Partitions",
+                         "VideoDecodeStats","dictionaries","Extensions","Telemetry","CrashReports","Sentry",
+                         "backups","Temp","tmp","__pycache__","User/History"}) {
+        for(int i=0;i<12;++i)write(root/dir/".codex/sessions"/(std::to_string(i)+".json"),
+            R"({"messages":[{"role":"user","content":"not a real session"}]})");
+    }
+    const auto good=root/"User/history.jsonl", next=root/"history/log.jsonl";
+    write(good,event);write(next,event+event+event);
+    const auto snapshot=source_snapshot(root);
+    std::atomic<bool> stop{true};ReadOptions o;o.stop_flag=&stop;
+    std::size_t count=0;std::vector<Diagnostic> issues;
+    o.progress=[&](std::size_t n,std::string_view){count=n;};
+    REQUIRE(discover_sources(root,o,&issues).empty()&&count==0);
+    REQUIRE(issues.size()==1&&issues.front().message=="SCAN_CANCELLED");
+    stop=false;issues.clear();
+    auto found=discover_sources(root,o,&issues);
+    REQUIRE(found.size()==2&&count<40&&issues.empty());
+    REQUIRE(discover_local_agents(root).empty());
+    o.max_entries=3;
+    (void)discover_sources(root,o,&issues);
+    REQUIRE(count==3&&issues.size()==1&&issues.front().message=="SCAN_ENTRY_BUDGET_REACHED");
+    o.max_entries=scan_entry_limit;issues.clear();
+    o.progress=[&](std::size_t n,std::string_view){count=n;if(n==2)stop=true;};
+    REQUIRE(discover_sources(root,o,&issues).empty());
+    REQUIRE(count==2&&issues.size()==1&&issues.front().message=="SCAN_CANCELLED");
+    Store store(temp.path/"state/cancel.sqlite3");
+    REQUIRE(import_source(store,good,"cli",o).cancelled&&store.stats().sessions==0);
+    stop=false;o.progress={};
+    REQUIRE(import_source(store,good,"cli",o).turns==1);
+    const auto before=store.stats();count=0;o.block_bytes=event.size();
+    o.progress=[&](std::size_t,std::string_view){ if(++count==3)stop=true; };
+    // One record already parsed in memory when the next block is cancelled.
+    auto cancelled=import_source(store,next,"cli",o);
+    REQUIRE(cancelled.cancelled&&cancelled.diagnostics.size()==1&&count==3);
+    REQUIRE(!store.checkpoint(next.u8string())&&store.stats().turns==before.turns);
+    REQUIRE(store.stats().events==before.events&&store.stats().postings==before.postings);
+    stop=false;o.progress={};REQUIRE(import_source(store,next,"cli",o).turns==3);
+    REQUIRE(store.stats().turns==4&&source_snapshot(root)==snapshot);
+    const auto checkpoint=store.checkpoint(next.u8string());REQUIRE(checkpoint);
+    write(next,event+event,true);
+    const auto appended=source_snapshot(root);count=0;
+    o.progress=[&](std::size_t,std::string_view){ if(++count==3)stop=true; };
+    REQUIRE(import_source(store,next,"cli",o).cancelled);
+    REQUIRE(store.checkpoint(next.u8string())->revision==checkpoint->revision&&store.stats().turns==4);
+    REQUIRE(source_snapshot(root)==appended);
+    std::cout<<"PASS scan stop before/during discovery, JSONL cold+append checkpoint atomicity, 264 noise files skipped, entry cap\n";
 }
 void regression_partial_scan() {
     Temp temp;

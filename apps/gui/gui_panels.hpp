@@ -27,6 +27,8 @@ public:
 
     // Draws the complete workspace into the current ImGui window.
     void draw(void* owner_hwnd = nullptr);
+    bool scanning() const noexcept;
+    bool stop_for_close();
 
 private:
     struct Impl;

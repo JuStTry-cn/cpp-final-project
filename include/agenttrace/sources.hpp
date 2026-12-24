@@ -1,4 +1,5 @@
 #pragma once
+#include "agenttrace/scan_control.hpp"
 #include "agenttrace/models.hpp"
 #include "agenttrace/discovery.hpp"
 #include <filesystem>
@@ -9,6 +10,9 @@
 namespace agenttrace {
 class Store;
 struct ReadOptions {
+    const std::atomic<bool>* stop_flag = nullptr;
+    ScanProgress progress;
+    std::size_t max_entries = scan_entry_limit; // may be lowered, never raised above the hard cap
     std::filesystem::path authorized_root;
     bool allow_unc = false;
     std::vector<std::filesystem::path> workspace_roots;
@@ -25,7 +29,7 @@ class ISourceAdapter {
 public:
     virtual ~ISourceAdapter() = default;
     virtual std::string kind() const = 0;
-    virtual bool accepts(const std::filesystem::path& path) const = 0;
+    virtual bool accepts(const std::filesystem::path& path, const ReadOptions& = {}) const = 0;
     virtual ImportBatch read(const std::filesystem::path& path, const ReadOptions& options = {}) const = 0;
 };
 class AdapterRegistry final {
@@ -33,7 +37,7 @@ public:
     static AdapterRegistry& instance();
     void add(std::unique_ptr<ISourceAdapter> adapter);
     const ISourceAdapter& get(std::string_view kind) const;
-    const ISourceAdapter& detect(const std::filesystem::path& path) const;
+    const ISourceAdapter& detect(const std::filesystem::path& path, const ReadOptions& = {}) const;
     std::vector<std::string> kinds() const;
 private:
     std::vector<std::unique_ptr<ISourceAdapter>> adapters_;

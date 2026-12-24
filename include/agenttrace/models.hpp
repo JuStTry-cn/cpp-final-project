@@ -101,7 +101,7 @@ struct ImportBatch {
 struct ImportReport {
     std::size_t sessions = 0, turns = 0, events = 0, files = 0, evidence = 0;
     std::uint64_t committed_offset = 0;
-    bool rebuilt = false, unchanged = false;
+    bool rebuilt = false, unchanged = false, cancelled = false;
     std::vector<Diagnostic> diagnostics;
 };
 std::string stable_id(std::string_view domain, std::string_view value);

@@ -1,4 +1,5 @@
 #pragma once
+#include "agenttrace/scan_control.hpp"
 #include "agenttrace/models.hpp"
 #include <filesystem>
 #include <memory>
@@ -21,7 +22,7 @@ public:
     Store(const Store&) = delete;
     Store& operator=(const Store&) = delete;
     const std::filesystem::path& path() const noexcept;
-    ImportReport ingest(ImportBatch batch);
+    ImportReport ingest(ImportBatch batch, const std::atomic<bool>* stop_flag = nullptr);
     void register_authorized_source_root(const std::filesystem::path& path);
     std::optional<StreamCheckpoint> checkpoint(std::string_view source_path, std::string_view source_id = {},
                                                 std::string_view parser_version = "agenttrace-parser-v3") const;

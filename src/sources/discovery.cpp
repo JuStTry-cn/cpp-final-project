@@ -114,13 +114,19 @@ bool skip_agent_directory(const fs::path& path) {
     static const std::set<std::string> noise = {
         "program", "runtime", "resources", "bin", "node_modules", "cache", "blobs", "package-local-cache",
         "code cache", "gpucache", "crashpad", "local storage", "session storage", "indexeddb", "network",
-        "service worker", "migration-backup", ".git", "__pycache__"};
+        "service worker", "migration-backup", ".git", "__pycache__", "cacheddata", "cachedextensionvsixs",
+        "cachedprofilesdata", "webstorage", "shared dictionary", "sharedstorage", "blob_storage", "dawncache",
+        "grshadercache", "shadercache", "partitions", "videodecodestats", "dictionaries", "extensions",
+        "telemetry", "crashreports", "sentry", "backups", "temp", "tmp"};
     const auto name = leaf(path);
-    return noise.count(name) || (name == "qoder cn" && leaf(path.parent_path()) == "qoder") ||
+    return noise.count(name) || (name == "history" && leaf(path.parent_path()) == "user") ||
+           (name == "qoder cn" && leaf(path.parent_path()) == "qoder") ||
            (name.size() >= 9 && name.rfind("dawn", 0) == 0 && name.compare(name.size()-5, 5, "cache") == 0);
 }
 
-std::vector<AgentDirectory> discover_local_agents(const fs::path& container, std::vector<Diagnostic>* diagnostics) {
+std::vector<AgentDirectory> discover_local_agents(const fs::path& container, std::vector<Diagnostic>* diagnostics,
+                                                  const std::atomic<bool>* stop_flag, const ScanProgress& progress) try {
+    check_scan_stop(stop_flag);
     local_only(container);
     const auto root = container.lexically_normal();
     validate_no_links(root);
@@ -147,19 +153,20 @@ std::vector<AgentDirectory> discover_local_agents(const fs::path& container, std
     };
     if (!match(root)) {
         // Bounded metadata walk. Never follow links found inside a custom container.
-        std::size_t visited = 0;
         auto issue = [&](const fs::path& path, const char* code) {
             if (diagnostics) diagnostics->push_back({path.u8string(),code,0,true});
         };
         walk_directory(root, [&](const fs::path& path, fs::file_status status, unsigned depth) {
-            if (++visited > 50000) throw std::runtime_error("CONTAINER_TOO_LARGE_SELECT_NARROWER_ROOT");
             if (!fs::is_directory(status) || skip_agent_directory(path)) return false;
             try { validate_no_links(path); }
             catch (const std::exception&) { issue(path,"DIRECTORY_ACCESS_REFUSED"); return false; }
             return !match(path) && depth < 5;
-        }, issue);
+        }, issue, stop_flag, progress);
     }
     std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.path < b.path; });
     return out;
+} catch (const ScanCancelled&) {
+    if (diagnostics) diagnostics->push_back({container.u8string(), "SCAN_CANCELLED", 0});
+    return {};
 }
 }

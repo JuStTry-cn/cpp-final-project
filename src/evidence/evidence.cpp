@@ -153,7 +153,7 @@ void refresh_existence(FileRecord& file,const std::vector<fs::path>& roots) {
         file.exists_now=true;file.existence_known=true;file.existence=DiskExistence::Exists;
     }catch(const std::exception&){}
 }
-void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes) {
+void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes,const std::atomic<bool>* stop_flag) {
     b.turns.clear();b.evidence.clear();
     std::map<std::string,std::size_t> current;
     std::map<std::string,std::uint64_t> ordinals;
@@ -166,6 +166,7 @@ void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes) {
         bases[s.id]=!s.cwd.empty()?fs::u8path(s.cwd):(project==b.projects.end()?fs::u8path(s.source_path).parent_path():fs::u8path(project->root));
     }
     for(std::size_t i=0;i<b.events.size();++i) {
+        check_scan_stop(stop_flag);
         auto& e=b.events[i]; const auto key=e.session_id+"\n"+e.branch;
         
         bool mirrored_input=false;
@@ -211,6 +212,7 @@ void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes) {
         }catch(const std::invalid_argument&) {}
     };
     for(std::size_t i=0;i<b.events.size();++i) {
+        check_scan_stop(stop_flag);
         const auto& e=b.events[i];
         if(e.role=="tool_call") {
             const bool write=write_tool(e.tool_name),read=read_tool(e.tool_name);

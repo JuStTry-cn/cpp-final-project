@@ -233,16 +233,25 @@ int run(HWND window, bool smoke, bool force_warp, bool demo, const std::filesyst
     ui.renderer = ImGui_ImplDX11_Init(graphics.device.Get(), graphics.context.Get());
     if (!ui.renderer || !ImGui_ImplDX11_CreateDeviceObjects() || !io.Fonts->TexID) return 13;
     if (!smoke) ShowWindow(window, SW_SHOWDEFAULT);
+    bool closing=false;
     for (;;) {
         MSG msg{};
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            if (msg.message == WM_QUIT) return smoke ? 14 : 0;
+            if (msg.message == WM_QUIT) {
+                if (!panels.scanning()) return smoke ? 14 : 0;
+                closing=true;continue;
+            }
             TranslateMessage(&msg); DispatchMessageW(&msg);
+        }
+        if (closing) {
+            if (panels.stop_for_close()) return 0;
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, 16, QS_ALLINPUT);
+            continue;
         }
         if (IsIconic(window)) { WaitMessage(); continue; }
         RECT r{}; GetClientRect(window, &r);
         if (!graphics.resize(r.right, r.bottom)) return 15;
-        const auto current_theme=backend->theme_mode();
+        const auto current_theme=panels.scanning()?applied_theme:backend->theme_mode();
         if(current_theme!=applied_theme){applied_theme=current_theme;theme::apply(applied_theme,scale);titlebar_theme(window,theme::light);}
         ImGui_ImplDX11_NewFrame(); ImGui_ImplWin32_NewFrame(); ImGui::NewFrame();
         workspace(panels, window);

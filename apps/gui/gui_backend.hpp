@@ -1,6 +1,7 @@
 #pragma once
 
 #include "agenttrace/core.hpp"
+#include "agenttrace/scan_control.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -151,11 +152,17 @@ struct NoticeLine {
     std::string code, text;
     bool error = false;
 };
+struct GuiScanControl {
+    const std::atomic<bool>* stop_flag = nullptr;
+    // Current source (one-based), total sources, entries inspected in this source, label.
+    std::function<void(std::size_t,std::size_t,std::size_t,std::string_view)> progress;
+};
 struct ActionResult {
     bool ok = false;
     std::string message;
     std::vector<NoticeLine> details{};
     std::size_t imported = 0, errors = 0;
+    bool cancelled = false;
 };
 struct CompactNotice {
     static constexpr float height = 38.0f; // logical pixels
@@ -163,6 +170,11 @@ struct CompactNotice {
     std::vector<NoticeLine> details;
     bool error = false;
     bool visible() const { return !summary.empty(); }
+    void show(ActionResult&& result) {
+        summary = single_line_text(result.message);
+        details = std::move(result.details);
+        error = !result.ok;
+    }
     void show(const ActionResult& result) {
         summary = single_line_text(result.message);
         details = result.details;
@@ -434,15 +446,15 @@ public:
     virtual ActionResult add_rule_directory(std::string_view, RuleScope) {
         return {false, u8"当前后端不支持添加规则目录"};
     }
-    virtual ActionResult add_authorized_directory(std::string_view path_utf8) = 0;
+    virtual ActionResult add_authorized_directory(std::string_view path_utf8, const GuiScanControl& = {}) = 0;
     virtual std::vector<AgentDirectoryCandidate> probe_agent_directories() { return {}; }
-    virtual std::vector<AgentDirectoryCandidate> probe_custom_directory(std::string_view) { return {}; }
+    virtual std::vector<AgentDirectoryCandidate> probe_custom_directory(std::string_view, const GuiScanControl& = {}) { return {}; }
     // Accepts only IDs from the last probe, after explicit UI confirmation.
-    virtual ActionResult scan_agent_candidates(const std::vector<std::string>&) {
+    virtual ActionResult scan_agent_candidates(const std::vector<std::string>&, const GuiScanControl& = {}) {
         return {false, u8"当前后端不支持本机目录探测"};
     }
-    virtual ActionResult import_path(std::string_view path_utf8) = 0;
-    virtual ActionResult rebuild_index() = 0;
+    virtual ActionResult import_path(std::string_view path_utf8, const GuiScanControl& = {}) = 0;
+    virtual ActionResult rebuild_index(const GuiScanControl& = {}) = 0;
     virtual SearchResults search(const SearchFilters& filters) = 0;
 
     // Tab 1: session retrieval and artifact provenance.
@@ -515,7 +527,7 @@ public:
     std::vector<AgentSourceInfo> list_sources() override { return sources_; }
     std::vector<ProjectSummary> list_projects() override { return projects_; }
 
-    ActionResult add_authorized_directory(std::string_view path_utf8) override {
+    ActionResult add_authorized_directory(std::string_view path_utf8, const GuiScanControl& = {}) override {
         ActionResult result;
         if (path_utf8.empty()) {
             result.message = u8"授权目录路径为空";
@@ -532,7 +544,7 @@ public:
         return result;
     }
 
-    ActionResult import_path(std::string_view path_utf8) override {
+    ActionResult import_path(std::string_view path_utf8, const GuiScanControl& = {}) override {
         ActionResult result;
         if (path_utf8.empty()) {
             result.message = u8"导入路径为空";
@@ -543,7 +555,7 @@ public:
         return result;
     }
 
-    ActionResult rebuild_index() override {
+    ActionResult rebuild_index(const GuiScanControl& = {}) override {
         std::size_t turns = 0;
         for (const auto& session : sessions_) turns += session.turns.size();
         ActionResult result;
