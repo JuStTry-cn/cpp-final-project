@@ -34,7 +34,7 @@ void titlebar_theme(HWND hwnd,bool light) {
     const BOOL dark=light?FALSE:TRUE;
     if(FAILED(DwmSetWindowAttribute(hwnd,20,&dark,sizeof(dark))))
         (void)DwmSetWindowAttribute(hwnd,19,&dark,sizeof(dark));
-    const COLORREF caption=light?RGB(255,255,255):RGB(19,22,28);
+    const COLORREF caption=light?RGB(255,255,255):RGB(17,20,28);
     (void)DwmSetWindowAttribute(hwnd,35,&caption,sizeof(caption));
 }
 
@@ -159,7 +159,7 @@ struct Fonts {
     ImFont* add(const wchar_t* name,float size,const ImWchar* glyphs,bool merge=false) {
         int length=0;void* data=bytes(name,length);if(!data)return nullptr;
         ImFontConfig config;config.FontDataOwnedByAtlas=false;config.FontNo=0;
-        config.OversampleH=2;config.OversampleV=1;config.MergeMode=merge;
+        config.OversampleH=2;config.OversampleV=2;config.MergeMode=merge;
         return ImGui::GetIO().Fonts->AddFontFromMemoryTTF(data,length,size,&config,glyphs);
     }
     bool load(float scale) {
@@ -174,10 +174,10 @@ struct Fonts {
         if(FAILED(SHGetFolderPathW(nullptr,CSIDL_FONTS,nullptr,SHGFP_TYPE_CURRENT,path)))return false;
         folder=path;const wchar_t* body=L"msyh.ttc";int length=0;if(!bytes(body,length))return false;
         const auto* heading=bytes(L"msyhbd.ttc",length)?L"msyhbd.ttc":body;
-        theme::fonts.body=add(body,15.5f*scale,ranges.Data);theme::fonts.heading=add(heading,18.5f*scale,ranges.Data);
-        theme::fonts.small=add(body,13.f*scale,ranges.Data);static const ImWchar ascii[]{0x20,0x7E,0};
-        theme::fonts.mono=add(L"consola.ttf",14.f*scale,ascii);
-        if(!theme::fonts.mono||!add(body,14.f*scale,ranges.Data,true))return false;
+        theme::fonts.body=add(body,17.5f*scale,ranges.Data);theme::fonts.heading=add(heading,22.f*scale,ranges.Data);
+        theme::fonts.small=add(body,15.f*scale,ranges.Data);static const ImWchar ascii[]{0x20,0x7E,0};
+        theme::fonts.mono=add(L"consola.ttf",16.f*scale,ascii);
+        if(!theme::fonts.mono||!add(body,16.f*scale,ranges.Data,true))return false;
         if(!theme::fonts.body||!theme::fonts.heading||!theme::fonts.small||!atlas.Build())return false;
         const auto text=agenttrace::to_utf16(std::string(agenttrace::gui::ui_extra_glyphs())+agenttrace::gui::real_backend_glyphs()+u8"● · →");
         for(auto* font:{theme::fonts.body,theme::fonts.heading,theme::fonts.small,theme::fonts.mono})
@@ -331,8 +331,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (!wc.hIcon || !RegisterClassW(&wc)) return 3;
     const auto scale = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY));
     HWND window = CreateWindowExW(0, window_class, L"AgentTrace", WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, std::min(int(1560 * scale), GetSystemMetrics(SM_CXSCREEN)),
-        std::min(int(960 * scale), GetSystemMetrics(SM_CYSCREEN)-40), nullptr, nullptr, instance, nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, std::min(int(1760 * scale), GetSystemMetrics(SM_CXSCREEN)),
+        std::min(int(1000 * scale), GetSystemMetrics(SM_CYSCREEN)-40), nullptr, nullptr, instance, nullptr);
     if (!window) return 4;
     int result = 18;
     std::string detail;
