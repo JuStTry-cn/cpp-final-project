@@ -429,6 +429,7 @@ const char* ui_extra_glyphs() noexcept {
         u8"词译试话询该详误说请诺读调责败贴资赖走起跑跨路车转轮软载辑输边过运近返进连述追退选逐通逻遵部配采"
         u8"重量钥钮链错键长闭问间队附除随雅零需静非靠面顶项顺须预题验骤骨黑鼠（），：；？"
         u8"探测本机目录候选授权并扫描所选默认全部不勾选仅检查目录是否存在确认后读取会话适配器不可用取消暂无候选"
+        u8"选择自定义目录探测（如）解析自联接目录探测全局规则目录授权归档未发现可用候选已添加到列表成功请勾选后授权并扫描所选"
         u8"深色主题浅色主题导入重扫时间线命中轮次打开位置复制整轮脱敏导出存放路径详情完整记录用户助手新增新建受管区块来源分布逻辑体积概览本地索引●·→";
 }
 
@@ -449,7 +450,8 @@ struct GuiPanels::Impl {
     std::string toolbar_notice;
     bool toolbar_notice_error = false;
     bool request_agent_probe = false;
-    std::vector<AgentDirectoryCandidate> agent_candidates;
+    std::string probe_message;
+    std::vector<AgentDirectoryCandidate> agent_candidates, global_profiles;
 
     // --- Tab 1 state -------------------------------------------------------
     std::vector<AgentSourceInfo> sources;
@@ -1091,7 +1093,7 @@ struct GuiPanels::Impl {
         {
             theme::FontScope font(theme::fonts.small);
             if(primary_button(u8"探测本机 Agent")) {
-                const auto result=guarded([this](){agent_candidates=backend->probe_agent_directories();for(auto& c:agent_candidates)c.selected=false;request_agent_probe=true;return ActionResult{true,{}};});
+                const auto result=guarded([this](){agent_candidates=backend->probe_agent_directories();for(auto& c:agent_candidates)c.selected=false;probe_message.clear();request_agent_probe=true;return ActionResult{true,{}};});
                 if(!result.ok)notify_toolbar(false,result.message);
             }
             ImGui::SameLine(0,6*s);
@@ -1777,8 +1779,30 @@ struct GuiPanels::Impl {
 
         section_title(u8"规则目标文件");
         ImGui::SameLine();
-        if (ImGui::SmallButton(u8"授权规则目录")) ImGui::OpenPopup("##authorize_rule_root");
+        if (ImGui::SmallButton(u8"授权规则目录")) {
+            global_profiles.clear();
+            ImGui::OpenPopup("##authorize_rule_root");
+        }
         if (ImGui::BeginPopup("##authorize_rule_root")) {
+            if (ImGui::Button(u8"探测全局规则目录")) {
+                const auto result = guarded([&]() {
+                    global_profiles = backend->probe_global_rule_directories();
+                    return ActionResult{!global_profiles.empty(), u8"未发现可用候选"};
+                });
+                if (!result.ok) notify_toolbar(false, result.message);
+            }
+            for (const auto& profile : global_profiles) {
+                ImGui::PushID(profile.id.c_str());
+                text_color_str(palette().sub, profile.path);
+                if (!profile.diagnostic.empty()) text_color_str(palette().amber, profile.diagnostic);
+                if (ImGui::MenuItem((u8"授权 " + profile.name).c_str())) {
+                    const auto result = guarded([&]() { return backend->add_rule_directory(profile.path, RuleScope::global); });
+                    if (result.ok) reload_rule_data(true);
+                    notify_toolbar(result.ok, result.message);
+                }
+                ImGui::PopID();
+            }
+            ImGui::Separator();
             for (const auto scope : {RuleScope::project, RuleScope::global}) {
                 if (ImGui::MenuItem(scope == RuleScope::project ? u8"添加项目规则目录..." : u8"添加全局规则目录...")) {
                     const auto picked = win::pick_folder(owner_hwnd, u8"选择允许写入规则文件的目录");
@@ -2248,6 +2272,26 @@ struct GuiPanels::Impl {
         ImGui::SetNextWindowSizeConstraints(ImVec2(680.0f*s, 0), ImVec2(920.0f*s, 1000.0f*s));
         if (!ImGui::BeginPopupModal(modal_id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
         wrapped_text(palette().sub, u8"默认全部不勾选。仅检查目录是否存在，确认授权后读取会话。");
+        if (secondary_button(u8"选择自定义目录探测（如 C:\\agent）")) {
+            const auto picked = win::pick_folder(owner_hwnd, u8"选择自定义目录探测");
+            if (picked.ok) {
+                const auto result = guarded([&]() {
+                    auto found = backend->probe_custom_directory(picked.path_utf8);
+                    // Bring this probe to the top, including paths also found via a junction.
+                    for (auto& c : found) {
+                        c.selected = false;
+                        agent_candidates.erase(std::remove_if(agent_candidates.begin(), agent_candidates.end(),
+                            [&](const auto& old) { return old.id == c.id; }), agent_candidates.end());
+                    }
+                    agent_candidates.insert(agent_candidates.begin(), found.begin(), found.end());
+                    for (auto& c : agent_candidates) c.selected = false;
+                    return ActionResult{true, found.empty() ? std::string(u8"未发现可用候选") :
+                        u8"候选目录：" + std::to_string(found.size()) + u8"，请勾选后授权并扫描所选"};
+                });
+                probe_message = result.message;
+            } else if (!picked.cancelled) probe_message = picked.message;
+        }
+        if (!probe_message.empty()) wrapped_str(palette().sub, probe_message);
         ImGui::BeginChild("##agent_candidates", ImVec2(760.0f*s, 400.0f*s), true);
         for (auto& candidate : agent_candidates) {
             ImGui::PushID(candidate.id.c_str());

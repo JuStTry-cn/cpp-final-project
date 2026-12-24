@@ -396,11 +396,13 @@ public:
     virtual std::uintmax_t total_logical_bytes() {
         std::uintmax_t total = 0; for (const auto& source : list_sources()) total += source.bytes; return total;
     }
+    virtual std::vector<AgentDirectoryCandidate> probe_global_rule_directories() { return {}; }
     virtual ActionResult add_rule_directory(std::string_view, RuleScope) {
         return {false, u8"当前后端不支持添加规则目录"};
     }
     virtual ActionResult add_authorized_directory(std::string_view path_utf8) = 0;
     virtual std::vector<AgentDirectoryCandidate> probe_agent_directories() { return {}; }
+    virtual std::vector<AgentDirectoryCandidate> probe_custom_directory(std::string_view) { return {}; }
     // Accepts only IDs from the last probe, after explicit UI confirmation.
     virtual ActionResult scan_agent_candidates(const std::vector<std::string>&) {
         return {false, u8"当前后端不支持本机目录探测"};

@@ -1,4 +1,5 @@
 #include "agenttrace/sources.hpp"
+#include "agenttrace/discovery.hpp"
 #include "agenttrace/store.hpp"
 #include "agenttrace/core.hpp"
 #include "agenttrace/evidence.hpp"
@@ -384,11 +385,11 @@ void init(ImportBatch& b,const fs::path& file,std::string kind,const ReadOptions
     b.source.agent=b.source.kind=="cline_task"?"Cline":(b.source.kind=="copilot_export"?"GitHub Copilot":b.source.kind);
     if(b.source.kind=="cli_jsonl"||b.source.kind=="generic_json")for(const auto& component:file) {
         auto name=component.u8string();std::transform(name.begin(),name.end(),name.begin(),[](unsigned char c){return char(c>='A'&&c<='Z'?c+32:c);});
-        if(name==".claude")b.source.agent="Claude Code";
-        else if(name==".codex")b.source.agent="Codex CLI";
-        else if(name==".codebuddy")b.source.agent="CodeBuddy";
-        else if(name==".workbuddy"||name=="workbuddy")b.source.agent="WorkBuddy";
-        else if(name==".qoder"||name=="qoder-cn"||name=="com.qodercn.app.stable")b.source.agent="Qoder";
+        if(name==".claude"||name=="claude-home")b.source.agent="Claude Code";
+        else if(name==".codex"||name=="codex-home")b.source.agent="Codex CLI";
+        else if(name==".codebuddy"||name=="codebuddy-home")b.source.agent="CodeBuddy";
+        else if(name==".workbuddy"||name=="workbuddy-home"||name=="workbuddy")b.source.agent="WorkBuddy";
+        else if(name==".qoder"||name=="qoder-home"||name=="qoder-cn"||name=="com.qodercn.app.stable")b.source.agent="Qoder";
     }
     b.source.imported=imported;b.existence_roots.push_back(fs::u8path(b.source.root));
     b.existence_roots.insert(b.existence_roots.end(),o.workspace_roots.begin(),o.workspace_roots.end());
@@ -478,6 +479,7 @@ public:
         std::set<std::string> seen;
         std::uint64_t total=0;
         for(auto it=fs::recursive_directory_iterator(dir,fs::directory_options::skip_permission_denied);it!=fs::recursive_directory_iterator();++it) {
+            if(skip_agent_directory(it->path())) {it.disable_recursion_pending();continue;}
             const auto status=it->symlink_status();
             if(fs::is_symlink(status)){it.disable_recursion_pending();b.diagnostics.push_back({it->path().u8string(),"INVENTORY_LINK_REFUSED",0});continue;}
             try {
@@ -694,7 +696,15 @@ std::vector<std::string> AdapterRegistry::kinds()const {
 fs::path validate_source_path(const fs::path& path,const ReadOptions& options){return allowed(path,options);}
 std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptions& o,std::vector<Diagnostic>* diagnostics) {
     const auto root=allowed(raw,o);std::vector<SourceLocation> out;
+    const auto compressed = [&](const fs::path& path) {
+        auto ext=path.extension().u8string();
+        for(auto& c:ext)if(c>='A'&&c<='Z')c+='a'-'A';
+        if(ext!=".zstd"&&ext!=".zst")return false;
+        if(diagnostics)diagnostics->push_back({path.u8string(),"COMPRESSED_ZSTD_UNSUPPORTED",0});
+        return true;
+    };
     if(safe_regular(root)){
+        if(compressed(root))return out;
         ReadOnlyFile verify(root,o.allow_unc);
         try{out.push_back({root,AdapterRegistry::instance().detect(root).kind()});}
         catch(const std::invalid_argument&){if(diagnostics)diagnostics->push_back({root.u8string(),"NO_READABLE_CONVERSATION: unsupported or encrypted file",0});}
@@ -702,14 +712,23 @@ std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptio
     }
     if(AdapterRegistry::instance().get("desktop_session").accepts(root)){out.push_back({root,"desktop_session"});return out;}
     for(auto it=fs::recursive_directory_iterator(root,fs::directory_options::skip_permission_denied);it!=fs::recursive_directory_iterator();++it) {
+        if(skip_agent_directory(it->path())) {it.disable_recursion_pending();continue;}
+        // Reject a linked root at entry; isolate refused descendants so unrelated
+        // local sessions in a large container remain available.
+        fs::path path;
+        try { path=allowed(it->path(),o); }
+        catch(const std::exception&) {
+            it.disable_recursion_pending();
+            if(diagnostics)diagnostics->push_back({it->path().u8string(),"SCAN_LINK_OR_ACCESS_REFUSED",0});
+            continue;
+        }
         const auto status=it->symlink_status();
-        if(fs::is_symlink(status))throw std::invalid_argument("SCAN_LINK_REFUSED");
-        const auto path=allowed(it->path(),o);
+        if(fs::is_symlink(status)){it.disable_recursion_pending();continue;}
         if(fs::is_directory(status)) {
             if(AdapterRegistry::instance().get("desktop_session").accepts(path)){out.push_back({path,"desktop_session"});it.disable_recursion_pending();}
             continue;
         }
-        if(!fs::is_regular_file(status)||path.filename()=="transcript.jsonl")continue;
+        if(!fs::is_regular_file(status)||path.filename()=="transcript.jsonl"||compressed(path))continue;
         if(path.extension()!=".jsonl"&&path.extension()!=".json")continue;
         try{ReadOnlyFile verify(path,o.allow_unc);out.push_back({path,AdapterRegistry::instance().detect(path).kind()});}
         catch(const std::invalid_argument&){}

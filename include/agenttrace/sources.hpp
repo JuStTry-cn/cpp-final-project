@@ -1,5 +1,6 @@
 #pragma once
 #include "agenttrace/models.hpp"
+#include "agenttrace/discovery.hpp"
 #include <filesystem>
 #include <memory>
 #include <optional>

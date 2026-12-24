@@ -2,6 +2,7 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 #include "agenttrace/rules.hpp"
+#include "agenttrace/discovery.hpp"
 #include "agenttrace/core.hpp"
 #include "agenttrace/paths.hpp"
 #include <nlohmann/json.hpp>
@@ -9,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <fstream>
+#include <map>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -688,9 +690,22 @@ std::vector<RuleFile> discover_rules(const DiscoveryOptions& options, const std:
         const auto root = absolute_path(raw_root); no_links(root); (void)resolved_path(root);
         std::vector<std::pair<fs::path, bool>> candidates = {
             {"AGENTS.md", true}, {"CLAUDE.md", true}, {"GEMINI.md", true}, {"CODEBUDDY.md", true}, {"WORKBUDDY.md", true}, {".github/copilot-instructions.md", true}};
-        if (authorized(root, options.global_roots))
-            for (const auto* rel : {".codex/AGENTS.md", ".gemini/GEMINI.md", ".claude/CLAUDE.md", ".codebuddy/CODEBUDDY.md"})
-                candidates.emplace_back(rel, true);
+        // Only fixed profile aliases can resolve at discovery. A plan must still
+        // select the concrete non-link file; neither the alias nor a linked file is writable.
+        std::map<fs::path, fs::path> relocated;
+        if (authorized(root, options.global_roots)) {
+            for (const fs::path rel : {".codex/AGENTS.md", ".gemini/GEMINI.md", ".claude/CLAUDE.md",
+                                       ".codebuddy/CODEBUDDY.md", ".workbuddy/WORKBUDDY.md"}) {
+                const auto alias = root / rel.parent_path();
+                fs::path profile;
+                try { profile = resolve_profile_directory(alias); }
+                catch (const std::exception&) { continue; } // Unsupported alias is never selectable.
+                if (rel.parent_path() == ".workbuddy" && !fs::exists(profile)) continue;
+                const auto real = profile / rel.filename();
+                if (profile != alias) relocated.emplace(real, alias);
+                candidates.emplace_back(real, true);
+            }
+        }
         std::set<fs::path> selected_cline;
         for (const auto& rel : options.selected_clinerules) {
             if (rel.is_absolute() || rel.lexically_normal() != rel || rel.parent_path() != ".clinerules" || rel.extension() != ".md")
@@ -745,6 +760,7 @@ std::vector<RuleFile> discover_rules(const DiscoveryOptions& options, const std:
                 const auto update = update_managed_block(s.bytes, canonical);
                 file.status = update.bytes == s.bytes ? DriftStatus::InSync : DriftStatus::Drifted; file.diagnostic = update.diagnostic;
             }
+            if (relocated.count(path)) file.diagnostic = u8"解析自联接目录：" + path_text(relocated.at(path)) + " | " + file.diagnostic;
             result.push_back(std::move(file));
         }
     }

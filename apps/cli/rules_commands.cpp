@@ -117,7 +117,7 @@ int run_rules_cli(const std::vector<std::string>& args) {
         }
         if(!o.text.empty())fragments.push_back({"inline",o.text,static_cast<int>(fragments.size())});
         if(o.action=="discover") {
-            for(const auto& file:rr::discover_rules(d,fragments))std::cout<<"target="<<file.path.u8string()<<"\texists="<<file.exists<<"\twritable="<<file.writable<<"\tmanaged="<<file.managed<<"\t"<<rr::to_string(file.status)<<"\n";
+            for(const auto& file:rr::discover_rules(d,fragments))std::cout<<"target="<<file.path.u8string()<<"\texists="<<file.exists<<"\twritable="<<file.writable<<"\tmanaged="<<file.managed<<"\t"<<rr::to_string(file.status)<<"\t"<<file.diagnostic<<"\n";
         } else {d.selected_target_paths=o.targets;preview(rr::make_sync_plan(d,fragments),cache,protected_roots);}
         return 0;
     }

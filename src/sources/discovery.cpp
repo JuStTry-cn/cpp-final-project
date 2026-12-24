@@ -1,0 +1,165 @@
+#include "agenttrace/discovery.hpp"
+#include "agenttrace/models.hpp"
+#include <algorithm>
+#include <set>
+#include <stdexcept>
+#ifdef _WIN32
+#include <windows.h>
+#include <winioctl.h>
+#include <cstring>
+#endif
+
+namespace agenttrace {
+namespace {
+namespace fs = std::filesystem;
+std::string leaf(const fs::path& path) {
+    auto name = path.filename().u8string();
+    for (auto& c : name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    return name;
+}
+void local_only(const fs::path& p) {
+    const auto text = p.u8string();
+    if (!p.is_absolute() || text.find('\0') != text.npos || text.rfind("//", 0) == 0 || text.rfind("\\\\", 0) == 0)
+        throw std::invalid_argument("PROFILE_LOCAL_ABSOLUTE_REQUIRED");
+#ifdef _WIN32
+    if (normalize_path(text).domain != PathDomain::windows_drive || GetDriveTypeW(p.root_path().c_str()) != DRIVE_FIXED)
+        throw std::invalid_argument("PROFILE_FIXED_DRIVE_REQUIRED");
+#endif
+}
+#ifdef _WIN32
+struct DirectoryHandle {
+    HANDLE value;
+    explicit DirectoryHandle(const fs::path& p) : value(CreateFileW(p.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr)) {
+        if (value == INVALID_HANDLE_VALUE) throw std::runtime_error("PROFILE_DIRECTORY_OPEN_FAILED");
+    }
+    DirectoryHandle(const DirectoryHandle&) = delete;
+    DirectoryHandle& operator=(const DirectoryHandle&) = delete;
+    ~DirectoryHandle() { CloseHandle(value); }
+};
+fs::path junction_target(const fs::path& alias) {
+    // Inspect the substitute name without following the reparse point first:
+    // opening an untrusted UNC target even to ask for its final name can use SMB.
+    DirectoryHandle link(alias);
+    unsigned char data[MAXIMUM_REPARSE_DATA_BUFFER_SIZE]{};
+    DWORD size = 0;
+    struct Mount { DWORD tag; WORD length, reserved, offset, bytes, print_offset, print_bytes; } header{};
+    if (!DeviceIoControl(link.value, FSCTL_GET_REPARSE_POINT, nullptr, 0, data, sizeof(data), &size, nullptr)
+        || size < sizeof(header)) throw std::runtime_error("PROFILE_REPARSE_READ_FAILED");
+    std::memcpy(&header, data, sizeof(header));
+    if (header.tag != IO_REPARSE_TAG_MOUNT_POINT || header.length + 8u != size || header.offset % 2 ||
+        header.bytes % 2 || sizeof(header) + header.offset + header.bytes > size)
+        throw std::invalid_argument("PROFILE_NOT_A_DIRECTORY_JUNCTION");
+    std::wstring substitute(header.bytes / sizeof(wchar_t), 0);
+    std::memcpy(substitute.data(), data + sizeof(header) + header.offset, header.bytes);
+    if (substitute.rfind(L"\\??\\", 0) != 0) throw std::invalid_argument("PROFILE_DEVICE_TARGET_REFUSED");
+    const fs::path target(substitute.substr(4));
+    local_only(target);
+    if (target != target.lexically_normal()) throw std::invalid_argument("PROFILE_TARGET_NOT_NORMALIZED");
+    validate_no_links(target);
+    DirectoryHandle resolved(target);
+    std::wstring name(32768, 0);
+    const auto count = GetFinalPathNameByHandleW(resolved.value, name.data(), static_cast<DWORD>(name.size()),
+                                                  FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (!count || count >= name.size() || name.rfind(L"\\\\?\\", 0) != 0)
+        throw std::runtime_error("PROFILE_FINAL_PATH_FAILED");
+    name.resize(count);
+    const fs::path real(name.substr(4));
+    local_only(real);
+    if (!path_within(real, target) || !path_within(target, real)) throw std::runtime_error("PROFILE_TARGET_CHANGED");
+    return real;
+}
+#else
+fs::path junction_target(const fs::path& alias) {
+    auto target = fs::read_symlink(alias);
+    if (target.is_relative()) target = alias.parent_path() / target;
+    local_only(target);
+    target = target.lexically_normal();
+    validate_no_links(target);
+    return fs::canonical(target);
+}
+#endif
+}
+
+fs::path resolve_profile_directory(const fs::path& profile) {
+    local_only(profile);
+    const auto p = profile.lexically_normal();
+    validate_no_links(p.parent_path(), true);
+#ifdef _WIN32
+    const auto attrs = GetFileAttributesW(p.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        const auto error = GetLastError();
+        if (error == ERROR_PATH_NOT_FOUND || error == ERROR_FILE_NOT_FOUND) return p;
+        throw std::runtime_error("PROFILE_ATTRIBUTES_UNAVAILABLE");
+    }
+    const bool link = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+    std::error_code ec;
+    auto status = fs::symlink_status(p, ec);
+    if (ec == std::errc::no_such_file_or_directory || (!ec && !fs::exists(status))) return p;
+    if (ec) throw std::system_error(ec, "PROFILE_INSPECTION_FAILED");
+    const bool link = fs::is_symlink(status);
+#endif
+    const auto target = link ? junction_target(p) : p;
+    local_only(target);
+    validate_no_links(target);
+    if (target == target.root_path() || !fs::is_directory(fs::symlink_status(target)))
+        throw std::invalid_argument("PROFILE_DIRECTORY_REQUIRED");
+    return target;
+}
+
+bool skip_agent_directory(const fs::path& path) {
+    static const std::set<std::string> noise = {
+        "program", "runtime", "resources", "bin", "node_modules", "cache", "blobs", "package-local-cache",
+        "code cache", "gpucache", "crashpad", "local storage", "session storage", "indexeddb", "network",
+        "service worker", "migration-backup", ".git", "__pycache__"};
+    const auto name = leaf(path);
+    return noise.count(name) || (name == "qoder cn" && leaf(path.parent_path()) == "qoder") ||
+           (name.size() >= 9 && name.rfind("dawn", 0) == 0 && name.compare(name.size()-5, 5, "cache") == 0);
+}
+
+std::vector<AgentDirectory> discover_local_agents(const fs::path& container) {
+    local_only(container);
+    const auto root = container.lexically_normal();
+    validate_no_links(root);
+    if (!fs::is_directory(fs::symlink_status(root))) throw std::invalid_argument("CONTAINER_DIRECTORY_REQUIRED");
+    std::vector<AgentDirectory> out;
+    const auto match = [&](const fs::path& dir) {
+        const auto name = leaf(dir), parent = leaf(dir.parent_path());
+        const auto grand = dir.parent_path().parent_path();
+        const auto add = [&](const char* title, const char* kind) { out.push_back({dir, title, kind}); return true; };
+        if ((name == "sessions" || name == "archived_sessions") && (parent == "codex-home" || parent == ".codex"))
+            return add(name == "sessions" ? "Codex CLI" : "Codex CLI (archive)", "cli_jsonl");
+        if (name == "sessions" && parent == "session_projcache" && leaf(grand) == "storages" &&
+            (leaf(grand.parent_path()) == "dsh-home" || leaf(grand.parent_path()) == ".dsh"))
+            return add("DeepSeek Harness", "dsh_session");
+        if (name == "workbuddy-home" || name == ".workbuddy") return add("WorkBuddy", "workbuddy_history / generic_json / cli_jsonl");
+        if (name == "brain" && leaf(grand) == "agy-sessions") return add("Antigravity / Orca", "desktop_session");
+        if (name == "projects" && (parent == ".claude" || parent == "claude-home")) return add("Claude Code", "cli_jsonl");
+        if (name == "projects" && (parent == ".codebuddy" || parent == "codebuddy-home")) return add("CodeBuddy", "cli_jsonl");
+        if (name == "tasks" && (parent == "saoudrizwan.claude-dev" || parent == "cline" || parent == "cline-home"))
+            return add("Cline", "cline_task");
+        if (name == ".qoder" || name == "qoder-home" || name == "qoder-cn" || name == "com.qodercn.app.stable")
+            return add("Qoder", "generic_json / cli_jsonl");
+        return false;
+    };
+    if (!match(root)) {
+        // Bounded metadata walk. Never follow links found inside a custom container.
+        std::size_t visited = 0;
+        for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied);
+             it != fs::recursive_directory_iterator(); ++it) {
+            if (++visited > 50000) throw std::runtime_error("CONTAINER_TOO_LARGE_SELECT_NARROWER_ROOT");
+            if (it.depth() >= 5) it.disable_recursion_pending();
+            std::error_code ec;
+            const auto status = it->symlink_status(ec);
+            if (ec || !fs::is_directory(status) || skip_agent_directory(it->path())) { it.disable_recursion_pending(); continue; }
+            try { validate_no_links(it->path()); }
+            catch (const std::exception&) { it.disable_recursion_pending(); continue; }
+            if (match(it->path())) it.disable_recursion_pending();
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.path < b.path; });
+    return out;
+}
+}

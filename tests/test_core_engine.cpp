@@ -1,3 +1,4 @@
+#include "test_junction.hpp"
 #include "agenttrace/core.hpp"
 #include "agenttrace/sources.hpp"
 #include "agenttrace/store.hpp"
@@ -35,6 +36,7 @@ template<class F>void rejects(F f){try{f();}catch(const std::exception&){return;
 void regression_adapters(); void regression_search(); void regression_evidence(); void regression_stream(); void regression_export(); void regression_security();
 void regression_final_review();
 void regression_agent_families();
+void regression_migrated_container();
 void regression_adapter_boundaries();
 struct Temp {
     fs::path path;
@@ -196,6 +198,7 @@ void regression_agent_families() {
 void test_core_adapters() {
     regression_adapters();
     regression_agent_families();
+    regression_migrated_container();
     regression_adapter_boundaries();
     Temp temp;Store store(temp.path/"index.sqlite3");
     const auto kinds=AdapterRegistry::instance().kinds();REQUIRE(kinds.size()==7);
@@ -419,25 +422,58 @@ int run_cli(std::vector<std::string> args) {
     int status=0;if(::waitpid(pid,&status,0)!=pid)throw std::runtime_error("wait failed");return WIFEXITED(status)?WEXITSTATUS(status):99;
 #endif
 }
-#ifdef _WIN32
-struct TestJunction {
-    fs::path path;bool created=false;
-    TestJunction(const fs::path& link,const fs::path& target):path(link) {
-        if(!CreateDirectoryW(path.c_str(),nullptr))return;
-        const HANDLE handle=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr);
-        if(handle==INVALID_HANDLE_VALUE){RemoveDirectoryW(path.c_str());return;}
-        const auto print=fs::absolute(target).native(),substitute=L"\\??\\"+print;
-        struct Header {DWORD tag;WORD length,reserved,substitute_offset,substitute_length,print_offset,print_length;};
-        std::vector<unsigned char> bytes(sizeof(Header)+(substitute.size()+print.size()+2)*sizeof(wchar_t),0);
-        auto* header=reinterpret_cast<Header*>(bytes.data());header->tag=IO_REPARSE_TAG_MOUNT_POINT;header->length=static_cast<WORD>(bytes.size()-8);
-        header->substitute_length=static_cast<WORD>(substitute.size()*sizeof(wchar_t));header->print_offset=header->substitute_length+sizeof(wchar_t);header->print_length=static_cast<WORD>(print.size()*sizeof(wchar_t));
-        auto* buffer=reinterpret_cast<wchar_t*>(bytes.data()+sizeof(Header));std::copy(substitute.begin(),substitute.end(),buffer);std::copy(print.begin(),print.end(),buffer+substitute.size()+1);
-        DWORD returned=0;created=DeviceIoControl(handle,FSCTL_SET_REPARSE_POINT,bytes.data(),static_cast<DWORD>(bytes.size()),nullptr,0,&returned,nullptr)!=0;CloseHandle(handle);
-        if(!created)RemoveDirectoryW(path.c_str());
+void regression_migrated_container() {
+    Temp temp;
+    const auto root=temp.path/fs::u8path(u8"agent 合成"), db=temp.path/"state/index.sqlite3";
+    const auto codex=root/"chatgpt/data/codex-home", dsh=root/"deepseek harness/data/dsh-home";
+    const auto buddy=root/"workbuddy/data/workbuddy-home";
+    const auto archive=codex/"archived_sessions", sessions=codex/"sessions";
+    const auto summaries=dsh/"storages/session_projcache/sessions";
+    const auto brain=root/"orca/agy-sessions/abc/brain";
+    const auto compressed=dsh/"sessions/ws/session.v4.jsonl.zstd";
+    const std::string user=R"({"role":"user","content":"synthetic scan"})" "\n";
+    write(sessions/"2026/12/24/rollout-demo.jsonl",user);
+    write(archive/"rollout-old.jsonl",user);
+    write(summaries/"session-demo.json",R"({"record":{"identity":{"id":"dsh-moved"},"rows":{"goal":{"val":"summary"}}}})");
+    write(compressed,"not a readable transcript");
+    write(buddy/"app/data/expert-history.json",R"({"sessions":{"work-demo":{"messages":[{"role":"user","content":"expert"}]}}})");
+    write(brain/"moved/.system_generated/logs/transcript.jsonl",user);
+    write(root/"program/resources/fake.json",R"({"messages":[{"role":"user","content":"noise"}]})");
+    for(const auto& dir:{"program","runtime/bin","cache","Cache","resources","bin","node_modules","blobs","package-local-cache",
+            "Code Cache","GPUCache","DawnGraphiteCache","DawnWebGPUCache","Crashpad","Local Storage","Session Storage",
+            "Network","IndexedDB","Service Worker","migration-backup"})write(root/dir/"codex-home/sessions/noise.jsonl",user);
+    write(root/"workbuddy/migration-backup/workbuddy-home/backup.jsonl",user);
+    write(root/"Qoder/Qoder CN/examples/history.jsonl",user); // Application installation, not history.
+    std::set<fs::path> expected={sessions,archive,summaries,buddy,brain};
+    for(const auto& name:{".claude/projects","codebuddy-home/projects","Code/User/globalStorage/saoudrizwan.claude-dev/tasks",".qoder"}) {
+        fs::create_directories(root/name);expected.insert(root/name);
     }
-    ~TestJunction(){if(created)RemoveDirectoryW(path.c_str());}
-};
-#endif
+    fs::create_directories(root/"1/2/3/4/5/codex-home/sessions");
+    const auto before=source_snapshot(root);
+    const auto found=discover_local_agents(root);
+    REQUIRE(found.size()==expected.size());
+    for(const auto& item:found)REQUIRE(expected.erase(item.path)==1);
+    REQUIRE(expected.empty());
+    std::vector<Diagnostic> diagnostics;
+    const auto sources=discover_sources(root,{},&diagnostics);
+    REQUIRE(sources.size()==5);
+    REQUIRE(diagnostics.size()==1&&diagnostics.front().message=="COMPRESSED_ZSTD_UNSUPPORTED");
+    REQUIRE(fs::u8path(diagnostics.front().source_path)==compressed);
+    REQUIRE(run_cli({"scan",root.u8string(),"--db",db.u8string()})==0);
+    Store index(db);
+    REQUIRE(index.stats().sources==5&&index.stats().sessions==5);
+    REQUIRE(native(index,"work-demo").agent=="WorkBuddy");
+    REQUIRE(native(index,"dsh-moved").agent.find("DeepSeek")!=std::string::npos);
+    REQUIRE(query(index,"synthetic").size()==3);
+    REQUIRE(source_snapshot(root)==before);
+    const auto outside=temp.path/"outside";write(outside/"codex-home/sessions/denied.jsonl",user);
+    TestJunction nested(root/"untrusted",outside);REQUIRE(nested.created);
+    REQUIRE(discover_local_agents(root).size()==found.size());
+    REQUIRE(discover_sources(root).size()==5);
+    rejects([&]{discover_local_agents(nested.path);});
+    rejects([&]{discover_local_agents(fs::u8path("//unapproved.invalid/share"));});
+    std::cout<<"PASS migrated container: 9 directories, CLI 5 sessions, noise excluded, COMPRESSED_ZSTD_UNSUPPORTED\n";
+}
 void regression_adapter_boundaries() {
     using J=nlohmann::json;
     Temp temp;const auto source=temp.path/"bounded-sources";fs::create_directory(source);

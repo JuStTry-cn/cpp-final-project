@@ -1,3 +1,5 @@
+#include "test_junction.hpp"
+#include "agenttrace/discovery.hpp"
 #include "../apps/gui/real_backend.hpp"
 #include "agenttrace/store.hpp"
 #include "agenttrace/core.hpp"
@@ -194,6 +196,64 @@ void test_gui_backend(){
     {
         const auto roots=agenttrace::Store::inspect_protected_roots(failed_state/"index.sqlite3");
         check(std::any_of(roots.source_roots.begin(),roots.source_roots.end(),[&](const auto& r){return agenttrace::path_within(failed_source,r)&&agenttrace::path_within(r,failed_source);}),"failed GUI import still persists source guard");
+    }
+    // Resolve only metadata of a known profile alias; the UI can authorize only
+    // its displayed, link-free target. No real profile lookup in this test.
+    {
+        const auto profile=base/"migrated-profile",container=base/"migrated-agent";
+        const auto codex=container/"chatgpt/data/codex-home", dsh=container/"deepseek harness/data/dsh-home";
+        const auto work=container/"workbuddy/data/workbuddy-home", state_dir=base/"migrated-state";
+        const auto live=codex/"sessions", archive=codex/"archived_sessions";
+        const auto log_path=live/"2026/12/24/rollout-demo.jsonl";
+        const std::string demo=R"({"role":"user","content":"migrated test"})" "\n";
+        fs::create_directories(profile);write(log_path,demo);write(archive/"old.jsonl",demo);
+        write(codex/"AGENTS.md","handwritten\n");write(dsh/"storages/session_projcache/sessions/session-demo.json",R"({"record":{"identity":{},"rows":{"goal":{"val":"summary"}}}})");
+        write(work/"app/data/expert-history.json",R"({"sessions":{"test":{"messages":[{"role":"user","content":"expert"}]}}})");
+        write(container/"runtime/bin/.codex/sessions/wrong.jsonl",demo);
+        TestJunction alias(profile/".codex",codex),alias_dsh(profile/".dsh",dsh),alias_work(profile/".workbuddy",work);
+        check(alias.created&&alias_dsh.created&&alias_work.created,"real synthetic profile junctions");
+        RealGuiBackend gui(state_dir,{},AgentProbeRoots{profile,{},{}});
+        auto list=gui.probe_agent_directories();
+        const auto same=[](const fs::path& a,const fs::path& b){return agenttrace::path_within(a,b)&&agenttrace::path_within(b,a);};
+        for(const auto& [id,dir]:std::map<std::string,fs::path>{{"codex",live},{"codex-archive",archive},{"workbuddy",work},{"dsh",dsh/"storages/session_projcache/sessions"}}) {
+            const auto it=std::find_if(list.begin(),list.end(),[&](const auto& c){return c.id==id;});
+            check(it!=list.end()&&!it->selected&&it->existence==DiskExistence::exists,"resolved candidate available and unchecked");
+            check(same(fs::u8path(it->path),dir)&&it->diagnostic.find(u8"解析自联接目录")!=std::string::npos,"show resolved local path and provenance");
+        }
+        const auto custom=gui.probe_custom_directory(container.u8string());
+        check(custom.size()==4&&std::none_of(custom.begin(),custom.end(),[](const auto& c){return c.selected;}),"deduplicated custom real directories, all unchecked");
+        check(gui.list_sources().empty()&&agenttrace::Store::inspect_protected_roots(state_dir/"index.sqlite3").source_roots.empty(),"probes do not grant authorization");
+        check(!gui.add_authorized_directory(alias.path.u8string()).ok,"direct junction scans still refused");
+        auto scan=gui.scan_agent_candidates({"codex"});if(!scan.ok)throw std::runtime_error(scan.message);
+        check(gui.list_sources().size()==1&&same(fs::u8path(gui.list_sources().front().root_path),live),"authorize real sessions only");
+        check(read(log_path)==demo,"read-only target unchanged");
+        RealGuiBackend local(profile/"AppData/Local/AgentTrace",{},AgentProbeRoots{profile,{},{}});
+        const auto rules_found=local.probe_global_rule_directories();
+        const auto dir=std::find_if(rules_found.begin(),rules_found.end(),[](const auto& item){return item.name==".codex";});
+        check(dir!=rules_found.end()&&same(fs::u8path(dir->path),codex)&&!dir->diagnostic.empty(),"global menu resolves to narrow real profile");
+        check(local.list_rule_targets().empty(),"rule probe does not grant permissions");
+        check(!local.add_rule_directory(alias.path.u8string(),RuleScope::global).ok,"raw rule junction refused");
+        check(local.add_rule_directory(dir->path,RuleScope::global).ok,"authorize only concrete profile outside state");
+        check(gui.add_rule_directory(profile.u8string(),RuleScope::global).ok,"explicit global profile");
+        const auto targets=gui.list_rule_targets();
+        const auto target=std::find_if(targets.begin(),targets.end(),[&](const auto& t){return same(fs::u8path(t.path),codex/"AGENTS.md");});
+        check(target!=targets.end()&&target->editable&&!target->selected&&target->managed_block_note.find(u8"解析自联接目录")!=std::string::npos,"rule discovery resolves alias only");
+        check(gui.set_rule_target_selected(target->id,true).ok,"select resolved rule");
+        auto plan=gui.preview_rule_sync({target->id},gui.list_rule_snippets());
+        check(plan.ok&&plan.changed_files==1&&read(codex/"AGENTS.md")=="handwritten\n","rule preview did not write");
+        check(!gui.apply_rule_sync("wrong").ok&&gui.apply_rule_sync(plan.plan_token).ok,"only exact token authorizes real rule update");
+        check(read(codex/"AGENTS.md").find("AGENTTRACE:BEGIN")!=std::string::npos&&read(log_path)==demo,"only real selected rule changed");
+        agenttrace::rules::DiscoveryOptions rejected;rejected.global_roots={profile};
+        rejected.selected_target_paths=std::vector<fs::path>{alias.path/"AGENTS.md"};
+        bool refused=false;
+        try { refused=!agenttrace::rules::make_sync_plan(rejected,{}).valid; }catch(const std::exception&){refused=true;}
+        check(refused,"alias path must never become a sync target");
+        RealGuiBackend other(base/"custom-state",{},AgentProbeRoots{});
+        const auto more=other.probe_custom_directory(container.u8string());
+        check(more.size()==4&&other.list_sources().empty(),"custom-only probe does not import");
+        std::vector<std::string> selected;for(const auto& item:more)selected.push_back(item.id);
+        check(other.scan_agent_candidates(selected).ok&&other.list_sources().size()==4,"authorize custom-only selection");
+        std::cout<<"PASS migrated profile: real junctions, explicit target authorization and RuleSync token\n";
     }
     // Only injected synthetic profiles are probed; never touch the real user profile.
     const auto probe_state=base/"probe-state",home=base/"synthetic-home",roaming=base/"synthetic-roaming";

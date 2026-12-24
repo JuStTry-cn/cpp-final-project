@@ -24,8 +24,10 @@ public:
     std::uintmax_t total_logical_bytes() override;
     ActionResult add_authorized_directory(std::string_view) override;
     std::vector<AgentDirectoryCandidate> probe_agent_directories() override;
+    std::vector<AgentDirectoryCandidate> probe_custom_directory(std::string_view) override;
     ActionResult scan_agent_candidates(const std::vector<std::string>&) override;
     ActionResult import_path(std::string_view) override;
+    std::vector<AgentDirectoryCandidate> probe_global_rule_directories() override;
     ActionResult add_rule_directory(std::string_view, RuleScope) override;
     ActionResult rebuild_index() override;
     SearchResults search(const SearchFilters&) override;

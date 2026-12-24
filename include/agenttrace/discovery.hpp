@@ -1,0 +1,17 @@
+#pragma once
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace agenttrace {
+struct AgentDirectory {
+    std::filesystem::path path;
+    std::string name, adapter_kind;
+};
+// Metadata only. These functions do not read conversations or confer access.
+// Only a known profile directory itself may be a local junction. Its parents,
+// resolved target and every suffix component must independently pass no-links.
+std::filesystem::path resolve_profile_directory(const std::filesystem::path& profile);
+std::vector<AgentDirectory> discover_local_agents(const std::filesystem::path& container);
+bool skip_agent_directory(const std::filesystem::path& path);
+}

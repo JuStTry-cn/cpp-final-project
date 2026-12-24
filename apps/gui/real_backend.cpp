@@ -267,24 +267,33 @@ ActionResult RealGuiBackend::add_authorized_directory(std::string_view path) {
 std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_agent_directories() {
     const auto roots=impl_->probe_roots?*impl_->probe_roots:environment_probe_roots();
     impl_->probed.clear();std::vector<AgentDirectoryCandidate> out;
-    const auto add=[&](const char* id,const char* name,const fs::path& path,const char* kind) {
+    const auto add=[&](const char* id,const char* name,const fs::path& profile,const char* kind,
+                       const fs::path& suffix=fs::path{},bool optional=false) {
         AgentDirectoryCandidate c;c.id=id;c.name=name;c.adapter_kind=kind;
-        if(path.empty())c.diagnostic="PROFILE_LOCATION_UNAVAILABLE";
-        else try {
-            c.path=fs::absolute(path).lexically_normal().u8string();validate_no_links(fs::u8path(c.path),true);
-            std::error_code ec;const auto status=fs::symlink_status(fs::u8path(c.path),ec);
+        const auto original=suffix.empty()?profile:profile/suffix;
+        c.path=original.u8string();
+        try {
+            // Resolve only the named profile alias. Never follow a nested link in sessions.
+            const auto real=resolve_profile_directory(profile);
+            const auto path=suffix.empty()?real:real/suffix;
+            validate_no_links(path,true);
+            c.path=path.u8string();
+            if(!same_path(real,profile))c.diagnostic=u8"解析自联接目录："+original.u8string();
+            std::error_code ec;const auto status=fs::symlink_status(path,ec);
             if(ec==std::errc::no_such_file_or_directory||(!ec&&!fs::exists(status)))c.existence=DiskExistence::missing;
             else if(!ec&&fs::is_directory(status))c.existence=DiskExistence::exists;
             else c.diagnostic="DIRECTORY_UNAVAILABLE_OR_NOT_DIRECTORY";
         }catch(const std::exception& e){c.diagnostic=error_text(e);}
+        if(optional&&c.existence!=DiskExistence::exists)return;
         impl_->probed.emplace(c.id,c);out.push_back(std::move(c));
     };
     if(!roots.home.empty()) {
-        add("claude","Claude Code",roots.home/".claude/projects","cli_jsonl");
-        add("codex","Codex CLI",roots.home/".codex/sessions","cli_jsonl");
-        add("codebuddy","CodeBuddy",roots.home/".codebuddy/projects","cli_jsonl");
+        add("claude","Claude Code",roots.home/".claude","cli_jsonl","projects");
+        add("codex","Codex CLI",roots.home/".codex","cli_jsonl","sessions");
+        add("codex-archive","Codex CLI (archive)",roots.home/".codex","cli_jsonl","archived_sessions",true);
+        add("codebuddy","CodeBuddy",roots.home/".codebuddy","cli_jsonl","projects");
         add("workbuddy","WorkBuddy",roots.home/".workbuddy","workbuddy_history / generic_json / cli_jsonl");
-        add("dsh","DeepSeek Harness",roots.home/".dsh/storages/session_projcache/sessions","dsh_session");
+        add("dsh","DeepSeek Harness",roots.home/".dsh","dsh_session","storages/session_projcache/sessions");
         add("qoder","Qoder",roots.home/".qoder","generic_json / cli_jsonl");
     }
     if(!roots.roaming_appdata.empty()) {
@@ -293,6 +302,22 @@ std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_agent_directories() {
         add("workbuddy-appdata","WorkBuddy (AppData)",roots.roaming_appdata/"WorkBuddy","workbuddy_history / generic_json / cli_jsonl");
         add("qoder-appdata","Qoder CN",roots.roaming_appdata/"com.qodercn.app.stable","generic_json / cli_jsonl");
         add("qoder-cn","Qoder CN (history)",roots.roaming_appdata/"qoder-cn","generic_json / cli_jsonl");
+    }
+    return out;
+}
+std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_custom_directory(std::string_view raw) {
+    std::vector<AgentDirectoryCandidate> out;
+    for(const auto& found:discover_local_agents(fs::u8path(raw))) {
+        // Preserve the default candidate ID and junction provenance when a custom
+        // container also contains that exact real directory.
+        auto prior=std::find_if(impl_->probed.begin(),impl_->probed.end(),[&](const auto& entry){
+            return entry.second.existence==DiskExistence::exists && same_path(fs::u8path(entry.second.path),found.path);
+        });
+        if(prior!=impl_->probed.end()){out.push_back(prior->second);continue;}
+        AgentDirectoryCandidate item;
+        item.path=found.path.u8string();item.id=stable_id("custom-agent",item.path);
+        item.name=found.name;item.adapter_kind=found.adapter_kind;item.existence=DiskExistence::exists;
+        impl_->probed.emplace(item.id,item);out.push_back(std::move(item));
     }
     return out;
 }
@@ -317,9 +342,30 @@ ActionResult RealGuiBackend::scan_agent_candidates(const std::vector<std::string
 ActionResult RealGuiBackend::import_path(std::string_view path) {
     try { return impl_->import_one(fs::u8path(path), false); } catch (const std::exception& e) { return {false, error_text(e)}; }
 }
+std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_global_rule_directories() {
+    // Do not authorize the user's entire home (which also contains LOCALAPPDATA).
+    // Only the selected concrete profile is added later through add_rule_directory.
+    const auto home=(impl_->probe_roots?*impl_->probe_roots:environment_probe_roots()).home;
+    std::vector<AgentDirectoryCandidate> result;
+    if(home.empty())return result;
+    for(const auto* name:{".codex",".claude",".gemini",".codebuddy",".workbuddy"}) {
+        try {
+            const auto alias=home/name;
+            const auto profile=resolve_profile_directory(alias);
+            if(!fs::is_directory(fs::symlink_status(profile)))continue;
+            AgentDirectoryCandidate item;
+            item.name=name;item.id=stable_id("global-profile",alias.u8string());item.path=profile.u8string();
+            item.existence=DiskExistence::exists;
+            if(!same_path(alias,profile))item.diagnostic=u8"解析自联接目录："+alias.u8string();
+            result.push_back(std::move(item));
+        } catch(const std::exception&) { continue; } // A blocked alias is never an authorization.
+    }
+    return result;
+}
 ActionResult RealGuiBackend::add_rule_directory(std::string_view raw, RuleScope scope) {
     try {
-        const auto p = fs::absolute(fs::u8path(raw)).lexically_normal(); validate_no_links(p);
+        const auto p = fs::absolute(fs::u8path(raw)).lexically_normal();
+        validate_no_links(p);
         if (!fs::is_directory(p) || path_within(p, impl_->state)) throw std::invalid_argument("RULE_ROOT_INVALID");
         for (const auto& root : impl_->source_roots()) if (path_within(p, root)) throw std::invalid_argument("RULE_ROOT_IN_READ_ONLY_SOURCE");
         auto roots = impl_->store->protected_roots(); roots.rule_roots.push_back(p); validate_state_path(impl_->database, roots);
@@ -579,6 +625,10 @@ std::vector<RuleTarget> RealGuiBackend::list_rule_targets() {
              (target.editable?RuleDriftStatus::drifted:RuleDriftStatus::unsupported));
         target.format_label=target.editable?"Markdown / Managed Block":u8"只读或标记损坏";
         target.managed_block_note=file.diagnostic;
+        if(file.diagnostic.rfind(u8"解析自联接目录",0)==0) {
+            target.format_label+=u8" / 解析自联接目录";
+            target.scope=RuleScope::global;
+        }
         for(const auto& root:impl_->rule_roots)if(path_within(file.path,root.first))target.scope=root.second;
         target.selected=target.editable&&impl_->selections[target.id];out.push_back(std::move(target));
     }
