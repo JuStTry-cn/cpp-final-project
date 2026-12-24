@@ -1,0 +1,2 @@
+{"sessionId":"copilot-synthetic","customTitle":"课程矩阵检索","requests":[{"message":{"text":"矩阵乘法的维数如何确定？"},"response":[{"kind":"markdownContent","value":"检查维数，并分析显存消耗。"}]},{"message":{"text":"导出含密钥的模拟内容。"},"response":[{"kind":"markdownContent","value":"sk-syntheticSECRET123 Bearer syntheticToken123 api_key=syntheticKey123"}]}]}
+

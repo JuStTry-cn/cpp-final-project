@@ -1,0 +1,2 @@
+Synthetic intermediate data. Directory ownership is not a write proof.
+

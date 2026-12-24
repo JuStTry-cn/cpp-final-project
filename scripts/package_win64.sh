@@ -15,7 +15,7 @@ for exe in "$stage/AgentTrace.exe" "$stage/agenttrace_cli.exe" "$build/agenttrac
   [[ -n $imports ]]
   for dll in $imports; do
     case "$dll" in
-      kernel32.dll|msvcrt.dll|shell32.dll|user32.dll|gdi32.dll|imm32.dll|d3d11.dll|d3dcompiler_47.dll|dxgi.dll|dwmapi.dll|ole32.dll|comdlg32.dll) echo "  $dll" ;;
+      kernel32.dll|msvcrt.dll|shell32.dll|user32.dll|gdi32.dll|imm32.dll|d3d11.dll|d3dcompiler_47.dll|dxgi.dll|dwmapi.dll|ole32.dll|comdlg32.dll|advapi32.dll) echo "  $dll" ;;
       *) echo "Unexpected import: $dll" >&2; exit 1 ;;
     esac
   done

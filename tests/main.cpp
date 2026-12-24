@@ -6,6 +6,15 @@
 #include <string>
 #include <type_traits>
 
+void test_core_adapters();
+void test_core_search();
+void test_core_evidence();
+void test_core_stream();
+void test_core_export();
+void test_core_persistence();
+void test_gui_backend();
+void run_rules_tests();
+
 namespace {
 using namespace agenttrace;
 #define CHECK(expr) do { if (!(expr)) throw std::runtime_error(#expr); } while (false)
@@ -76,12 +85,17 @@ int main(int argc, char** argv) {
 #endif
     struct Suite { const char* name; void (*run)(); };
     const Suite suites[] = {{"sha256", test_sha256}, {"unicode", test_unicode},
-                            {"paths", test_paths}, {"sqlite", test_sqlite}};
+                            {"paths", test_paths}, {"sqlite", test_sqlite},
+                            {"core_adapters", test_core_adapters}, {"core_search", test_core_search},
+                            {"core_evidence", test_core_evidence}, {"core_stream", test_core_stream},
+                            {"core_export", test_core_export}, {"core_persistence", test_core_persistence},
+                            {"rules", run_rules_tests}};
     int passed = 0;
     for (const auto& suite : suites) {
         if (!filter.empty() && filter != suite.name) continue;
         try {
             suite.run();
+            if (std::string_view(suite.name) == "core_persistence") test_gui_backend();
             std::cout << "PASS " << suite.name << '\n';
             ++passed;
         } catch (const std::exception& e) {

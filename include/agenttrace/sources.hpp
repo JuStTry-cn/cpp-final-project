@@ -1,0 +1,45 @@
+#pragma once
+#include "agenttrace/models.hpp"
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <vector>
+
+namespace agenttrace {
+class Store;
+struct ReadOptions {
+    std::filesystem::path authorized_root;
+    bool allow_unc = false;
+    std::vector<std::filesystem::path> workspace_roots;
+    std::size_t block_bytes = 64 * 1024;
+    std::size_t max_record_bytes = 4 * 1024 * 1024;
+    std::size_t max_tool_index_bytes = 64 * 1024;
+    std::optional<StreamCheckpoint> checkpoint;
+    std::vector<SessionRecord> prior_sessions; // Streaming context; never inferred from unrelated logs.
+};
+inline constexpr const char* source_parser_version = "agenttrace-parser-v2";
+// Validate the root and every component before any filesystem dereference.
+std::filesystem::path validate_source_path(const std::filesystem::path&, const ReadOptions& = {});
+class ISourceAdapter {
+public:
+    virtual ~ISourceAdapter() = default;
+    virtual std::string kind() const = 0;
+    virtual bool accepts(const std::filesystem::path& path) const = 0;
+    virtual ImportBatch read(const std::filesystem::path& path, const ReadOptions& options = {}) const = 0;
+};
+class AdapterRegistry final {
+public:
+    static AdapterRegistry& instance();
+    void add(std::unique_ptr<ISourceAdapter> adapter);
+    const ISourceAdapter& get(std::string_view kind) const;
+    const ISourceAdapter& detect(const std::filesystem::path& path) const;
+    std::vector<std::string> kinds() const;
+private:
+    std::vector<std::unique_ptr<ISourceAdapter>> adapters_;
+};
+struct SourceLocation { std::filesystem::path path; std::string kind; };
+std::vector<SourceLocation> discover_sources(const std::filesystem::path& root, const ReadOptions& options = {});
+ImportReport import_source(Store& store, const std::filesystem::path& path,
+                           std::string kind = "auto", ReadOptions options = {});
+}
+

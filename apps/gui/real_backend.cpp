@@ -1,0 +1,590 @@
+#include "real_backend.hpp"
+#include "agenttrace/store.hpp"
+#include "agenttrace/sources.hpp"
+#include "agenttrace/search.hpp"
+#include "agenttrace/exporter.hpp"
+#include "agenttrace/rules.hpp"
+#include <nlohmann/json.hpp>
+#include <chrono>
+#include <map>
+#include <random>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+namespace agenttrace::gui {
+namespace {
+namespace fs = std::filesystem;
+namespace rr = agenttrace::rules;
+using J = nlohmann::json;
+std::string error_text(const std::exception& e) { return agenttrace::redact(e.what()); }
+std::string uid(std::string_view prefix) {
+    static std::uint64_t counter = 0;
+    return stable_id(prefix, std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ":" + std::to_string(++counter));
+}
+AgentSourceKind source_kind(const std::string& kind) {
+    if (kind == "desktop_session") return AgentSourceKind::desktop_ide;
+    if (kind == "cline_task") return AgentSourceKind::vscode_plugin;
+    if (kind == "cli_jsonl") return AgentSourceKind::cli;
+    return AgentSourceKind::manual_import;
+}
+DiskExistence disk_state(agenttrace::DiskExistence state) {
+    if (state == agenttrace::DiskExistence::Exists) return DiskExistence::exists;
+    if (state == agenttrace::DiskExistence::Missing) return DiskExistence::missing;
+    return DiskExistence::unknown;
+}
+EvidenceStatus evidence_status(EvidenceState state) {
+    switch (state) {
+    case EvidenceState::WriteSucceeded: return EvidenceStatus::write_success;
+    case EvidenceState::WriteFailed: return EvidenceStatus::write_failed;
+    case EvidenceState::Read: return EvidenceStatus::read_only;
+    case EvidenceState::Mentioned: return EvidenceStatus::mention_only;
+    case EvidenceState::UnknownResult: return EvidenceStatus::unknown;
+    }
+    return EvidenceStatus::unknown;
+}
+std::string joined(const std::vector<std::string>& values) {
+    std::string text; for (const auto& value : values) { if (!text.empty()) text += "\n"; text += value; } return text;
+}
+bool same_path(const fs::path& a, const fs::path& b) { return path_within(a, b) && path_within(b, a); }
+RuleDiffPreview diff_view(const rr::FileChange& f) {
+    RuleDiffPreview view; view.available = true; view.target_id = stable_id("rule", f.path.u8string());
+    view.target_name = f.path.filename().u8string(); view.target_path = f.path.u8string();
+    view.before_sha256 = f.before_sha256; view.after_sha256 = f.after_sha256; view.managed_block_note = f.diagnostic;
+    for (const auto& h : f.hunks) {
+        DiffLine heading; heading.kind = DiffLineKind::meta;
+        heading.text = "@@ -" + std::to_string(h.old_start) + "," + std::to_string(h.old_count) +
+            " +" + std::to_string(h.new_start) + "," + std::to_string(h.new_count) + " @@"; view.lines.push_back(heading);
+        for (const auto& line : h.lines) {
+            DiffLine out; out.kind = line.kind == rr::DiffKind::Insert ? DiffLineKind::added :
+                (line.kind == rr::DiffKind::Delete ? DiffLineKind::removed : DiffLineKind::context);
+            if (line.old_line) out.old_line_no = std::to_string(line.old_line);
+            if (line.new_line) out.new_line_no = std::to_string(line.new_line);
+            out.text = line.text; view.lines.push_back(std::move(out));
+            if (line.kind == rr::DiffKind::Insert) ++view.added_lines;
+            if (line.kind == rr::DiffKind::Delete) ++view.removed_lines;
+        }
+    }
+    return view;
+}
+}
+struct RealGuiBackend::Impl {
+    fs::path state, database;
+    std::unique_ptr<Store> store;
+    std::vector<fs::path> authorized;
+    std::vector<fs::path> rescan_paths; // Exact user-selected inputs, never broaden file imports into directory scans.
+    std::vector<std::pair<fs::path, RuleScope>> rule_roots;
+    std::vector<RuleSnippet> snippets;
+    std::map<std::string, bool> selections;
+    std::map<std::string, agenttrace::ExportPreview> exports;
+    std::map<std::string, rr::SyncPlan> plans, restores;
+    RuleSyncStatus status;
+    std::vector<fs::path> source_roots() const { return store->protected_roots().source_roots; }
+    void invalidate() { plans.clear(); restores.clear(); status.stage = RuleSyncStage::idle; }
+    void persist() {
+        J j = {{"schema", 1}, {"authorized", J::array()}, {"inputs", J::array()}, {"rule_roots", J::array()}, {"snippets", J::array()},
+               {"last_batch_id", status.last_batch_id}};
+        for (const auto& p : authorized) j["authorized"].push_back(p.u8string());
+        for (const auto& p : rescan_paths) j["inputs"].push_back(p.u8string());
+        for (const auto& item : rule_roots) j["rule_roots"].push_back({{"path", item.first.u8string()}, {"global", item.second == RuleScope::global}});
+        for (const auto& s : snippets) j["snippets"].push_back({{"id", s.id}, {"title", s.title}, {"body", s.body}, {"enabled", s.enabled}});
+        rr::save_state_document(state, "ui-settings.json", j.dump(2) + "\n", source_roots());
+    }
+    ProtectedRoots effective(ProtectedRoots roots = {}) const {
+        roots.database = database; roots.state_roots.push_back(state);
+        roots.source_roots.insert(roots.source_roots.end(), authorized.begin(), authorized.end());
+        for (const auto& item : rule_roots) roots.rule_roots.push_back(item.first);
+        return roots;
+    }
+    void open(ProtectedRoots roots = {}) {
+        roots = effective(std::move(roots)); validate_state_path(database, roots);
+        auto next = std::make_unique<Store>(database, roots); store = std::move(next);
+    }
+    rr::RuleSync engine() const { return rr::RuleSync(state / "rules", source_roots()); }
+    rr::DiscoveryOptions discovery() const {
+        rr::DiscoveryOptions o; o.read_only_roots = source_roots();
+        for (const auto& item : rule_roots) (item.second == RuleScope::global ? o.global_roots : o.project_roots).push_back(item.first);
+        return o;
+    }
+    std::vector<rr::RuleFragment> fragments(const std::vector<RuleSnippet>& values) const {
+        std::vector<rr::RuleFragment> out;
+        for (std::size_t i = 0; i < values.size(); ++i) if (values[i].enabled) out.push_back({values[i].id, values[i].body, static_cast<int>(i)});
+        (void)rr::compose_rules(out); return out;
+    }
+    ManualTag tag(std::string_view key) const {
+        ManualTag result = ManualTag::none;
+        for (const auto& t : store->tags(key)) {
+            if (t.tag == "final") return ManualTag::final_deliverable;
+            if (t.tag == "intermediate") result = ManualTag::intermediate;
+        }
+        return result;
+    }
+    std::map<std::string, SourceRecord> sources() const {
+        std::map<std::string, SourceRecord> out; for (auto& s : store->sources()) out.emplace(s.id, std::move(s)); return out;
+    }
+    std::map<std::string, ProjectRecord> projects() const {
+        std::map<std::string, ProjectRecord> out; for (auto& p : store->projects()) out.emplace(p.id, std::move(p)); return out;
+    }
+    struct QueryView {
+        std::map<std::string,SourceRecord> sources;
+        std::map<std::string,ProjectRecord> projects;
+        std::map<std::string,SessionRecord> sessions;
+        std::vector<FileRecord> files;
+        std::map<std::string,std::vector<std::string>> memberships;
+        std::map<std::string,std::vector<agenttrace::FileEvidence>> evidence;
+        std::map<std::string,ManualTag> tags;
+        std::map<std::string,SessionSummary> counts;
+    };
+    QueryView query_view() const {
+        QueryView view;view.sources=sources();view.projects=projects();
+        for(auto& s:store->sessions())view.sessions.emplace(s.id,std::move(s));
+        view.files=store->files();view.memberships=store->file_sessions();
+        for(const auto& [key,ids]:view.memberships) { (void)key;for(const auto& id:ids)++view.counts[id].artifact_count; }
+        for(auto& e:store->all_file_evidence()) {
+            auto& count=view.counts[e.session_id];
+            if(e.state==EvidenceState::WriteSucceeded)++count.write_success;
+            if(e.state==EvidenceState::WriteFailed)++count.write_failed;
+            if(e.state==EvidenceState::Read)++count.read_only;
+            if(e.state==EvidenceState::Mentioned)++count.mention_only;
+            view.evidence[e.file_key].push_back(std::move(e));
+        }
+        for(const auto& t:store->tags()) {
+            if(t.tag=="final")view.tags[t.file_key]=ManualTag::final_deliverable;
+            else if(t.tag=="intermediate"&&view.tags[t.file_key]!=ManualTag::final_deliverable)view.tags[t.file_key]=ManualTag::intermediate;
+        }
+        return view;
+    }
+    SessionSummary summary(const SessionRecord& s,const QueryView& view) const {
+        SessionSummary out;if(view.counts.count(s.id))out=view.counts.at(s.id);
+        out.id=s.id;out.project_id=s.project_id;out.project_name=view.projects.count(s.project_id)?view.projects.at(s.project_id).name:s.project_id;
+        out.title=s.title;out.agent_name=s.agent;out.source_kind=view.sources.count(s.source_id)?source_kind(view.sources.at(s.source_id).kind):AgentSourceKind::manual_import;
+        const auto turns=store->turns(s.id);out.turn_count=turns.size();
+        if(!turns.empty()){out.preview=centered_snippet(turns.front().user_text,{},220);out.preview_turn_id=turns.front().id;out.timestamp=turns.front().timestamp;}
+        return out;
+    }
+    ActionResult import_one(const fs::path& raw, bool scan) {
+        ReadOptions options; const auto path = validate_source_path(raw, options);
+        const bool directory = fs::is_directory(fs::symlink_status(path));
+        if (scan && !directory) throw std::invalid_argument("请选择会话根目录");
+        options.authorized_root = directory ? path : path.parent_path();
+        auto roots = store->protected_roots(); roots.source_roots.push_back(options.authorized_root);
+        validate_state_path(database, roots);
+        if (std::none_of(authorized.begin(), authorized.end(), [&](const auto& p) { return same_path(p, options.authorized_root); })) authorized.push_back(options.authorized_root);
+        if (std::none_of(rescan_paths.begin(), rescan_paths.end(), [&](const auto& p) { return same_path(p, path); })) rescan_paths.push_back(path);
+        open(roots); store->register_authorized_source_root(options.authorized_root); persist(); invalidate();
+        std::vector<SourceLocation> locations;
+        if (directory) locations = discover_sources(path, options);
+        else locations.push_back({path, AdapterRegistry::instance().detect(path).kind()});
+        std::size_t count = 0, errors = 0; std::string diagnostics;
+        for (const auto& location : locations) {
+            try {
+                const auto report = import_source(*store, location.path, location.kind, options); ++count;
+                for (const auto& d : report.diagnostics) diagnostics += "\n" + d.message;
+            } catch (const std::exception& e) { ++errors; diagnostics += "\n" + error_text(e); }
+        }
+        return {errors == 0, u8"只读扫描完成：来源 " + std::to_string(count) + u8"，失败 " + std::to_string(errors) + diagnostics};
+    }
+};
+RealGuiBackend::RealGuiBackend(fs::path state, ProtectedRoots roots) : impl_(std::make_unique<Impl>()) {
+    impl_->state = fs::absolute(state.empty() ? default_data_directory() : state).lexically_normal();
+    impl_->database = impl_->state / "index.sqlite3"; roots.state_roots.push_back(impl_->state);
+    validate_state_path(impl_->database, roots); rr::ensure_private_state_directory(impl_->state);
+    const auto config = impl_->state / "ui-settings.json"; validate_no_links(config, true);
+    if (fs::exists(fs::symlink_status(config))) {
+        const auto j = J::parse(rr::read_state_document(impl_->state, "ui-settings.json"));
+        if (j.at("schema") != 1) throw std::runtime_error("UI_SETTINGS_SCHEMA_MISMATCH");
+        for (const auto& p : j.at("authorized")) { auto root = fs::u8path(p.get<std::string>()); validate_no_links(root, true); impl_->authorized.push_back(root); }
+        if (j.contains("inputs")) for (const auto& p : j.at("inputs")) {
+            auto input = fs::u8path(p.get<std::string>()); validate_no_links(input, true);
+            if (std::none_of(impl_->authorized.begin(), impl_->authorized.end(), [&](const auto& root) { return path_within(input, root); }))
+                throw std::invalid_argument("RESCAN_INPUT_OUTSIDE_AUTHORIZATION");
+            impl_->rescan_paths.push_back(input);
+        }
+        for (const auto& r : j.at("rule_roots")) { auto root = fs::u8path(r.at("path").get<std::string>()); validate_no_links(root, true); impl_->rule_roots.emplace_back(root, r.at("global").get<bool>() ? RuleScope::global : RuleScope::project); }
+        for (const auto& s : j.at("snippets")) impl_->snippets.push_back({s.at("id"), s.at("title"), s.at("body"), s.at("enabled")});
+        impl_->status.last_batch_id = j.value("last_batch_id", std::string());
+    } else impl_->snippets = {{"cpp17", u8"工程规范", "Use C++17. Preserve user-authored content outside managed blocks.\n", true},
+                             {"offline", u8"本地隐私", "Keep source logs read-only. Work offline unless the user authorizes access.\n", true}};
+    (void)impl_->fragments(impl_->snippets); impl_->open(std::move(roots));
+    impl_->status.can_rollback = !impl_->status.last_batch_id.empty();
+}
+RealGuiBackend::~RealGuiBackend() = default;
+const fs::path& RealGuiBackend::state_directory() const noexcept { return impl_->state; }
+std::string RealGuiBackend::backend_label() const { return u8"本地真实索引 / SQLite WAL"; }
+bool RealGuiBackend::read_only_guard() const { return true; }
+bool RealGuiBackend::offline_mode() const { return true; }
+std::uintmax_t RealGuiBackend::total_logical_bytes() { return impl_->store->stats().logical_bytes; }
+std::vector<AgentSourceInfo> RealGuiBackend::list_sources() {
+    std::vector<AgentSourceInfo> out;
+    for (const auto& source : impl_->store->sources()) {
+        std::uint64_t bytes = 0; for (const auto& s : impl_->store->sessions_for_source(source.id)) bytes = std::max(bytes, s.logical_bytes);
+        out.push_back({source_kind(source.kind), source.agent + (source.imported ? u8"（导入）" : ""), source.root, bytes});
+    }
+    return out;
+}
+std::vector<ProjectSummary> RealGuiBackend::list_projects() {
+    std::vector<ProjectSummary> out;
+    for (const auto& p : impl_->store->projects()) {
+        ProjectSummary view; view.id = p.id; view.name = p.name; view.root_path = p.root;
+        std::map<std::string, std::uint64_t> per_source;
+        for (const auto& s : impl_->store->sessions(p.id)) { ++view.session_count; per_source[s.source_id] = std::max(per_source[s.source_id], s.logical_bytes); }
+        for (const auto& b : per_source) view.bytes += b.second;
+        out.push_back(std::move(view));
+    }
+    return out;
+}
+ActionResult RealGuiBackend::add_authorized_directory(std::string_view path) {
+    try { return impl_->import_one(fs::u8path(path), true); } catch (const std::exception& e) { return {false, error_text(e)}; }
+}
+ActionResult RealGuiBackend::import_path(std::string_view path) {
+    try { return impl_->import_one(fs::u8path(path), false); } catch (const std::exception& e) { return {false, error_text(e)}; }
+}
+ActionResult RealGuiBackend::add_rule_directory(std::string_view raw, RuleScope scope) {
+    try {
+        const auto p = fs::absolute(fs::u8path(raw)).lexically_normal(); validate_no_links(p);
+        if (!fs::is_directory(p) || path_within(p, impl_->state)) throw std::invalid_argument("RULE_ROOT_INVALID");
+        for (const auto& root : impl_->source_roots()) if (path_within(p, root)) throw std::invalid_argument("RULE_ROOT_IN_READ_ONLY_SOURCE");
+        auto roots = impl_->store->protected_roots(); roots.rule_roots.push_back(p); validate_state_path(impl_->database, roots);
+        if (std::none_of(impl_->rule_roots.begin(), impl_->rule_roots.end(), [&](const auto& item) { return same_path(item.first, p); })) impl_->rule_roots.emplace_back(p, scope);
+        impl_->open(roots); impl_->invalidate(); impl_->persist(); return {true, u8"已授权规则目录：" + p.u8string()};
+    } catch (const std::exception& e) { return {false, error_text(e)}; }
+}
+ActionResult RealGuiBackend::rebuild_index() {
+    try {
+        std::string message; bool success = true; const auto inputs = impl_->rescan_paths;
+        for (const auto& p : inputs) { const auto r = impl_->import_one(p, false); success &= r.ok; if (!message.empty()) message += "\n"; message += r.message; }
+        return {success, message.empty() ? u8"暂无授权来源；请先添加目录或导入文件" : message};
+    } catch (const std::exception& e) { return {false, error_text(e)}; }
+}
+SearchResults RealGuiBackend::search(const SearchFilters& filters) {
+    SearchResults out;
+    try {
+        if (!filters.limit || filters.limit > 200 || filters.offset > 1000000) throw std::invalid_argument("INVALID_PAGE");
+        const bool all = std::all_of(std::begin(filters.allow), std::end(filters.allow), [](bool b) { return b; });
+        if (std::none_of(std::begin(filters.allow), std::end(filters.allow), [](bool b) { return b; }))
+            throw std::invalid_argument(u8"请至少选择一个来源");
+        const auto snapshot=impl_->query_view();
+        const auto& sources=snapshot.sources;const auto& projects=snapshot.projects;const auto& sessions=snapshot.sessions;
+        std::set<std::string> shown_sessions;
+        if (!filters.query.empty()) {
+            agenttrace::SearchQuery query; query.text = filters.query; query.project_id = filters.project_id;
+            query.limit = filters.limit + 1; query.offset = filters.offset;
+            std::vector<SearchHit> hits;
+            if (all) hits = impl_->store->search(query);
+            else {
+                query.offset = 0; query.limit = filters.offset + filters.limit + 1;
+                for (const auto& kind : {"desktop_session", "cline_task", "cli_jsonl", "copilot_export"}) {
+                    if (!filters.allow[agent_source_index(source_kind(kind))]) continue;
+                    query.source = kind; auto page = impl_->store->search(query);
+                    hits.insert(hits.end(), page.begin(), page.end());
+                }
+                std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) { return std::tie(a.session_id,a.ordinal,a.turn_id) < std::tie(b.session_id,b.ordinal,b.turn_id); });
+                if (filters.offset >= hits.size()) hits.clear();
+                else hits.erase(hits.begin(), hits.begin() + static_cast<std::ptrdiff_t>(filters.offset));
+            }
+            out.has_more = hits.size() > filters.limit;
+            if (hits.size() > filters.limit) hits.resize(filters.limit);
+            for (const auto& hit : hits) {
+                const auto& s = sessions.at(hit.session_id);
+                if (shown_sessions.insert(s.id).second) out.sessions.push_back(impl_->summary(s,snapshot));
+                KeywordHit view; view.turn_id=hit.turn_id; view.session_id=s.id; view.session_title=s.title;
+                view.project_id=s.project_id; view.project_name=projects.count(s.project_id)?projects.at(s.project_id).name:s.project_id;
+                view.source_kind=source_kind(hit.source); view.agent_name=s.agent; view.turn_index=hit.ordinal;
+                view.snippet=hit.snippet; view.match_count=1;
+                if (const auto detail=impl_->store->get_turn_detail(hit.turn_id)) view.timestamp=detail->turn.timestamp;
+                out.keyword_hits.push_back(std::move(view));
+            }
+        } else {
+            std::size_t index=0;
+            for (const auto& [id,s] : sessions) {
+                const auto source=sources.find(s.source_id);
+                if (!filters.project_id.empty()&&s.project_id!=filters.project_id) continue;
+                if (source==sources.end()||!filters.allow[agent_source_index(source_kind(source->second.kind))]) continue;
+                if (index++<filters.offset) continue;
+                if (out.sessions.size()>=filters.limit) { out.has_more=true; break; }
+                shown_sessions.insert(id); out.sessions.push_back(impl_->summary(s,snapshot));
+            }
+        }
+        const auto needle=normalize_search_text(filters.query);
+        for (const auto& file:snapshot.files) {
+            static const std::vector<agenttrace::FileEvidence> empty;
+            const auto found=snapshot.evidence.find(file.key);const auto& trace=found==snapshot.evidence.end()?empty:found->second;
+            bool visible=false, matches=filters.query.empty();
+            FileProvenanceSummary view; view.file_key=file.key; view.path=file.normalized_path;
+            view.display_name=fs::u8path(file.normalized_path).filename().u8string(); view.existence=disk_state(file.existence);
+            if(snapshot.tags.count(file.key))view.tag=snapshot.tags.at(file.key);
+            std::set<std::string> agents;
+            for (const auto& e:trace) {
+                const auto session=sessions.find(e.session_id); if(session==sessions.end()) continue;
+                const auto source=sources.find(session->second.source_id); if(source==sources.end()) continue;
+                if (!filters.project_id.empty()&&session->second.project_id!=filters.project_id) continue;
+                if (!filters.allow[agent_source_index(source_kind(source->second.kind))]) continue;
+                visible=true; matches|=shown_sessions.count(e.session_id)!=0;
+                view.project_id=session->second.project_id; view.project_name=projects.count(view.project_id)?projects.at(view.project_id).name:view.project_id;
+                if(view.sample_turn_id.empty()) view.sample_turn_id=e.turn_id;
+                agents.insert(session->second.agent); ++view.event_count;
+                if(e.state==EvidenceState::WriteSucceeded)++view.write_success;
+                if(e.state==EvidenceState::WriteFailed)++view.write_failed;
+                if(e.state==EvidenceState::Read)++view.read_only;
+                if(e.state==EvidenceState::Mentioned)++view.mention_only;
+            }
+            if(trace.empty()) {
+                const auto members=snapshot.memberships.find(file.key);
+                if(members!=snapshot.memberships.end())for(const auto& id:members->second)if(shown_sessions.count(id)) {
+                    const auto& member=sessions.at(id);visible=true;view.project_id=member.project_id;
+                    view.project_name=projects.count(member.project_id)?projects.at(member.project_id).name:member.project_id;
+                    break;
+                }
+            }
+            if(!needle.empty())matches|=normalize_search_text(file.normalized_path).find(needle)!=std::string::npos;
+            view.agent_count=agents.size();
+            if(visible&&matches&&out.files.size()<filters.limit)out.files.push_back(std::move(view));
+        }
+        out.notice=u8"本页会话 "+std::to_string(out.sessions.size())+u8" / 命中轮次 "+std::to_string(out.keyword_hits.size())+
+            u8"；全局唯一逻辑字节 "+std::to_string(total_logical_bytes());
+    } catch(const NeedsScopeError&) {
+        out.ok=false;out.error=u8"单字查询请先选择项目或限制 Agent 来源";out.notice=out.error;
+    } catch(const std::exception& e) {out.ok=false;out.error=error_text(e);out.notice=out.error;}
+    return out;
+}
+TurnDetail RealGuiBackend::load_turn(std::string_view id) {
+    TurnDetail view;
+    try {
+        const auto detail=impl_->store->get_turn_detail(id);
+        if(!detail)throw std::invalid_argument(u8"未找到轮次");
+        const auto session=impl_->store->session(detail->turn.session_id);
+        if(!session)throw std::invalid_argument("SESSION_MISSING");
+        const auto sources=impl_->sources();const auto projects=impl_->projects();
+        view.turn_id=detail->turn.id;view.session_id=session->id;view.session_title=session->title;
+        view.project_id=session->project_id;view.project_name=projects.count(session->project_id)?projects.at(session->project_id).name:session->project_id;view.agent_name=session->agent;
+        view.source_kind=sources.count(session->source_id)?source_kind(sources.at(session->source_id).kind):AgentSourceKind::manual_import;
+        view.turn_index=detail->turn.ordinal;view.timestamp=detail->turn.timestamp;
+        view.conversation_log_path=detail->source_paths.empty()?session->source_path:detail->source_paths.front();
+        for(const auto& e:detail->events) {
+            view.content+="["+e.role+(e.tool_name.empty()?"":" / "+e.tool_name)+"]\n"+e.text;
+            if(!e.arguments.empty())view.content+="\n"+e.arguments;
+            view.content+="\nSource: "+e.source_path+":"+std::to_string(e.source_offset)+e.json_pointer+"\n\n";
+        }
+        for(const auto& f:impl_->store->files(session->id)) {
+            bool candidate=impl_->tag(f.key)==ManualTag::final_deliverable;
+            for(const auto& e:impl_->store->trace(f.key))if(e.turn_id==id&&e.candidate_deliverable)candidate=true;
+            if(candidate)view.candidate_artifacts.push_back({f.key,f.normalized_path,fs::u8path(f.normalized_path).filename().u8string(),disk_state(f.existence),impl_->tag(f.key)});
+            if(impl_->tag(f.key)==ManualTag::intermediate||f.normalized_path.find("/scratch/")!=std::string::npos||f.normalized_path.find("\\scratch\\")!=std::string::npos)
+                view.intermediate_paths.push_back(f.normalized_path);
+        }
+    } catch(const std::exception& e) {view.ok=false;view.error=error_text(e);}
+    return view;
+}
+FileEvidence RealGuiBackend::load_file_evidence(std::string_view key,std::string_view context) {
+    FileEvidence view;view.file_key=std::string(key);view.turn_id=std::string(context);
+    try {
+        bool found=false;
+        for(const auto& f:impl_->store->files())if(f.key==key) {
+            found=true;view.path=f.normalized_path;view.display_name=fs::u8path(f.normalized_path).filename().u8string();
+            view.existence=disk_state(f.existence);view.disk_state=disk_existence_label(view.existence);break;
+        }
+        if(!found)throw std::invalid_argument(u8"未找到文件记录");
+        view.tag=impl_->tag(key);const auto sources=impl_->sources();
+        for(const auto& e:impl_->store->trace(key)) {
+            EvidenceEvent event;event.file_key=e.file_key;event.turn_id=e.turn_id;event.status=evidence_status(e.state);
+            if(const auto s=impl_->store->session(e.session_id)) {
+                event.agent_name=s->agent;view.project_id=s->project_id;
+                if(sources.count(s->source_id))event.source_kind=source_kind(sources.at(s->source_id).kind);
+            }
+            if(const auto detail=impl_->store->get_turn_detail(e.turn_id))for(const auto& raw:detail->events)if(raw.id==e.event_id) {
+                event.timestamp=raw.timestamp;event.tool_name=raw.tool_name;
+            }
+            event.summary=e.reason+(e.candidate_deliverable?" [CandidateDeliverable]":"")+
+                "\n"+e.source_path+":"+std::to_string(e.source_offset)+e.json_pointer+"; call_id="+e.call_id;
+            view.timeline.push_back(std::move(event));
+        }
+    } catch(const std::exception& e) {view.ok=false;view.error=error_text(e);}
+    return view;
+}
+ActionResult RealGuiBackend::set_file_tag(std::string_view key,ManualTag tag) {
+    try {
+        if(tag!=ManualTag::intermediate&&tag!=ManualTag::final_deliverable)throw std::invalid_argument("INVALID_MANUAL_TAG");
+        impl_->store->tag(key,tag==ManualTag::intermediate?"intermediate":"final");return {true,u8"已保存人工标签"};
+    } catch(const std::exception& e) {return {false,error_text(e)};}
+}
+ActionResult RealGuiBackend::clear_file_tag(std::string_view key) {
+    try {impl_->store->clear_file_tag(key);return {true,u8"已清除人工标签"};}catch(const std::exception& e){return {false,error_text(e)};}
+}
+MarkdownExportPreview RealGuiBackend::preview_markdown(std::string_view id) {
+    MarkdownExportPreview view;view.turn_id=std::string(id);
+    try {
+        const auto detail=impl_->store->get_turn_detail(id);if(!detail)throw std::invalid_argument("TURN_MISSING");
+        auto snapshot=agenttrace::export_markdown(*impl_->store,{detail->turn.session_id,{detail->turn.ordinal}});
+        view.ok=true;view.preview_id=uid("export");view.markdown_text=snapshot.markdown;view.redacted_items=snapshot.redactions;
+        view.suggested_filename="AgentTrace-turn-"+std::to_string(detail->turn.ordinal)+".md";
+        view.message=u8"脱敏预览已固定；保存将使用同一快照";
+        if(impl_->exports.size()>=32)impl_->exports.erase(impl_->exports.begin());
+        impl_->exports.emplace(view.preview_id,std::move(snapshot));
+    }catch(const std::exception& e){view.error=error_text(e);view.message=view.error;}
+    return view;
+}
+ActionResult RealGuiBackend::export_markdown(std::string_view id,std::string_view path) {
+    try {
+        const auto found=impl_->exports.find(std::string(id));
+        if(found==impl_->exports.end())throw std::invalid_argument("EXPORT_PREVIEW_EXPIRED");
+        // The exact immutable object used by the preview is passed to the safe writer.
+        save_export(found->second,std::string(path),impl_->store->protected_roots());
+        return {true,u8"已保存脱敏预览快照"};
+    }catch(const std::exception& e){return {false,error_text(e)};}
+}
+std::vector<RuleSnippet> RealGuiBackend::list_rule_snippets() {return impl_->snippets;}
+ActionResult RealGuiBackend::save_rule_snippet(const RuleSnippet& snippet) {
+    try {
+        if(snippet.title.empty()||snippet.id.size()>200||snippet.body.size()>1024*1024)throw std::invalid_argument("INVALID_SNIPPET");
+        auto next=impl_->snippets;
+        auto found=std::find_if(next.begin(),next.end(),[&](const auto& s){return s.id==snippet.id;});
+        if(snippet.id.empty()) {
+            if(next.size()>=100)throw std::invalid_argument("TOO_MANY_SNIPPETS");
+            RuleSnippet created=snippet;std::random_device random;
+            for(unsigned attempt=0;attempt<32;++attempt) {
+                created.id=stable_id("snippet",uid("create")+":"+std::to_string(random())+":"+std::to_string(random()));
+                if(std::none_of(next.begin(),next.end(),[&](const auto& s){return s.id==created.id;}))break;
+                created.id.clear();
+            }
+            if(created.id.empty())throw std::runtime_error("SNIPPET_ID_COLLISION");
+            next.push_back(std::move(created));
+        } else {
+            if(found==next.end())throw std::invalid_argument("SNIPPET_UPDATE_MISSING");
+            *found=snippet;
+        }
+        (void)impl_->fragments(next);
+        auto old=impl_->snippets;impl_->snippets=std::move(next);
+        try {impl_->persist();}catch(...){impl_->snippets=std::move(old);throw;}
+        impl_->invalidate();return {true,u8"已保存规则片段"};
+    }catch(const std::exception& e){return {false,error_text(e)};}
+}
+ActionResult RealGuiBackend::delete_rule_snippet(std::string_view id) {
+    try {
+        auto next=impl_->snippets;
+        const auto found=std::find_if(next.begin(),next.end(),[&](const auto& s){return s.id==id;});
+        if(found==next.end())throw std::invalid_argument("SNIPPET_MISSING");
+        next.erase(found);auto old=impl_->snippets;impl_->snippets=std::move(next);
+        try {impl_->persist();}catch(...){impl_->snippets=std::move(old);throw;}
+        impl_->invalidate();return {true,u8"已删除规则片段"};
+    }catch(const std::exception& e){return {false,error_text(e)};}
+}
+ActionResult RealGuiBackend::set_rule_snippet_enabled(std::string_view id,bool enabled) {
+    for(auto snippet:impl_->snippets)if(snippet.id==id){snippet.enabled=enabled;return save_rule_snippet(snippet);}
+    return {false,"SNIPPET_MISSING"};
+}
+std::vector<RuleTarget> RealGuiBackend::list_rule_targets() {
+    const auto fragments=impl_->fragments(impl_->snippets);auto options=impl_->discovery();
+    for(const auto& root:impl_->rule_roots) {
+        const auto directory=root.first/".clinerules";validate_no_links(directory,true);
+        if(fs::is_directory(fs::symlink_status(directory)))for(const auto& entry:fs::directory_iterator(directory))
+            if(entry.path().extension()==".md") {
+                const auto relative=fs::path(".clinerules")/entry.path().filename();
+                if(std::find(options.selected_clinerules.begin(),options.selected_clinerules.end(),relative)==options.selected_clinerules.end())
+                    options.selected_clinerules.push_back(relative);
+            }
+    }
+    std::vector<RuleTarget> out;
+    for(const auto& file:rr::discover_rules(options,fragments)) {
+        RuleTarget target;target.id=stable_id("rule",file.path.u8string());target.path=file.path.u8string();
+        target.display_name=file.path.filename().u8string();target.project_name=file.path.parent_path().filename().u8string();
+        target.editable=file.writable&&file.status!=rr::DriftStatus::MalformedMarker;
+        target.drift=file.status==rr::DriftStatus::InSync?RuleDriftStatus::in_sync:
+            (file.status==rr::DriftStatus::Missing?RuleDriftStatus::missing:
+             (target.editable?RuleDriftStatus::drifted:RuleDriftStatus::unsupported));
+        target.format_label=target.editable?"Markdown / Managed Block":u8"只读或标记损坏";
+        target.managed_block_note=file.diagnostic;
+        for(const auto& root:impl_->rule_roots)if(path_within(file.path,root.first))target.scope=root.second;
+        target.selected=target.editable&&impl_->selections[target.id];out.push_back(std::move(target));
+    }
+    return out;
+}
+ActionResult RealGuiBackend::set_rule_target_selected(std::string_view id,bool selected) {
+    try {
+        const auto targets=list_rule_targets();
+        const auto found=std::find_if(targets.begin(),targets.end(),[&](const auto& target){return target.id==id;});
+        if(found==targets.end()||!found->editable)throw std::invalid_argument("TARGET_NOT_AUTHORIZED");
+        impl_->selections[std::string(id)]=selected;impl_->invalidate();return {true,u8"目标选择已更新；旧预览失效"};
+    }catch(const std::exception& e){return {false,error_text(e)};}
+}
+RuleSyncPreview RealGuiBackend::preview_rule_sync(const std::vector<std::string>& ids,const std::vector<RuleSnippet>& snippets) {
+    RuleSyncPreview out;
+    try {
+        if(snippets.size()!=impl_->snippets.size())throw std::invalid_argument("SNIPPET_SNAPSHOT_STALE");
+        for(std::size_t i=0;i<snippets.size();++i) {
+            const auto& a=snippets[i];const auto& b=impl_->snippets[i];
+            if(a.id!=b.id||a.title!=b.title||a.body!=b.body||a.enabled!=b.enabled)throw std::invalid_argument("SNIPPET_SNAPSHOT_STALE");
+        }
+        const auto targets=list_rule_targets();std::set<std::string> checked,requested(ids.begin(),ids.end());
+        for(const auto& target:targets)if(target.selected&&target.editable)checked.insert(target.id);
+        if(requested.empty()||requested.size()!=ids.size()||requested!=checked)throw std::invalid_argument("SELECTED_TARGET_SET_CHANGED");
+        auto options=impl_->discovery();options.selected_target_paths=std::vector<fs::path>{};
+        for(const auto& target:targets)if(requested.count(target.id)) {
+            const auto path=fs::u8path(target.path);options.selected_target_paths->push_back(path);
+            if(path.parent_path().filename()==".clinerules")options.selected_clinerules.push_back(fs::path(".clinerules")/path.filename());
+        }
+        auto plan=rr::make_sync_plan(options,impl_->fragments(snippets));
+        if(!plan.valid)throw std::runtime_error(joined(plan.diagnostics));
+        out.ok=true;out.plan_token=plan.plan_token;out.target_ids=ids;out.changed_files=plan.files.size();
+        for(const auto& target:targets)if(requested.count(target.id)) {
+            const auto found=std::find_if(plan.files.begin(),plan.files.end(),[&](const auto& f){return same_path(f.path,fs::u8path(target.path));});
+            RuleDiffPreview file;
+            if(found!=plan.files.end())file=diff_view(*found);
+            else {file.available=true;file.up_to_date=true;file.target_id=target.id;file.target_path=target.path;file.target_name=target.display_name;file.message=u8"已同步，无需写入";}
+            out.added_lines+=file.added_lines;out.removed_lines+=file.removed_lines;out.files.push_back(std::move(file));
+        }
+        out.message=u8"已固定勾选目标与内容；等待确认";
+        impl_->plans.clear();impl_->plans.emplace(out.plan_token,std::move(plan));
+        impl_->status.stage=RuleSyncStage::preview_ready;impl_->status.message=out.message;
+    }catch(const std::exception& e){out.message=error_text(e);}
+    return out;
+}
+ActionResult RealGuiBackend::apply_rule_sync(std::string_view token) {
+    try {
+        const auto found=impl_->plans.find(std::string(token));if(found==impl_->plans.end())throw std::invalid_argument("RULE_PREVIEW_EXPIRED");
+        rr::ApplyOptions options;options.confirmed=true;options.expected_plan_token=std::string(token);
+        const auto result=impl_->engine().apply(found->second,options);
+        impl_->status.message=result.diagnostic;impl_->status.stage=result.success?RuleSyncStage::applied:RuleSyncStage::failed;
+        if(result.success) {
+            impl_->plans.clear();impl_->restores.clear();impl_->status.last_batch_id=result.batch_id;
+            impl_->status.can_rollback=!result.batch_id.empty();
+            impl_->status.message=result.diagnostic+"; batch_id="+result.batch_id;
+            try {impl_->persist();}catch(const std::exception& e){impl_->status.message+="; WARNING_METADATA_NOT_PERSISTED: "+error_text(e);}
+            return {true,impl_->status.message};
+        }
+        return {result.success,result.diagnostic};
+    }catch(const std::exception& e){return {false,error_text(e)};}
+}
+RuleRestorePreview RealGuiBackend::preview_restore_batch(std::string_view batch) {
+    RuleRestorePreview out;out.batch_id=std::string(batch);
+    try {
+        auto plan=impl_->engine().preview_restore_batch(std::string(batch));
+        if(!plan.valid)throw std::runtime_error(joined(plan.diagnostics));
+        out.ok=true;out.restore_plan_token=plan.plan_token;
+        for(const auto& file:plan.files) {
+            auto view=diff_view(file);out.added_lines+=view.added_lines;out.removed_lines+=view.removed_lines;out.files.push_back(std::move(view));
+        }
+        out.message=u8"反向预览已固定；确认后恢复同一批次";
+        impl_->restores.clear();impl_->restores.emplace(out.restore_plan_token,std::move(plan));
+    }catch(const std::exception& e){out.message=error_text(e);}
+    return out;
+}
+ActionResult RealGuiBackend::apply_restore_batch(std::string_view batch,std::string_view token) {
+    try {
+        const auto found=impl_->restores.find(std::string(token));
+        if(found==impl_->restores.end()||found->second.source_batch_id!=batch)throw std::invalid_argument("RESTORE_PREVIEW_EXPIRED");
+        rr::ApplyOptions options;options.confirmed=true;options.expected_plan_token=std::string(token);
+        const auto result=impl_->engine().restore_batch(std::string(batch),found->second,options);
+        impl_->status.stage=result.success?RuleSyncStage::rolled_back:RuleSyncStage::failed;impl_->status.message=result.diagnostic;
+        if(result.success) {
+            impl_->plans.clear();impl_->restores.clear();impl_->status.last_batch_id=result.batch_id;impl_->status.can_rollback=!result.batch_id.empty();
+            impl_->status.message=result.diagnostic+"; batch_id="+result.batch_id;
+            try {impl_->persist();}catch(const std::exception& e){impl_->status.message+="; WARNING_METADATA_NOT_PERSISTED: "+error_text(e);}
+            return {true,impl_->status.message};
+        }
+        return {result.success,result.diagnostic};
+    }catch(const std::exception& e){return {false,error_text(e)};}
+}
+RuleSyncStatus RealGuiBackend::rule_sync_status(){return impl_->status;}
+const char* real_backend_glyphs() noexcept {
+    return u8"本地真实索引全局唯一逻辑字节只读扫描完成来源失败请选择会话根目录工程规范隐私已授权规则目录暂无来源先添加或导入文件单字查询项目限制轮次未找到记录已保存清除人工标签脱敏预览固定同快照片段删除目标选择更新旧失效同步无需写入勾选内容等待确认反向批次损坏";
+}
+}

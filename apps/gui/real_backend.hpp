@@ -1,0 +1,45 @@
+#pragma once
+#include "gui_backend.hpp"
+#include "agenttrace/models.hpp"
+#include <filesystem>
+#include <memory>
+namespace agenttrace::gui {
+class RealGuiBackend final : public IGuiBackend {
+public:
+    explicit RealGuiBackend(std::filesystem::path state_directory = {}, ProtectedRoots roots = {});
+    ~RealGuiBackend();
+    std::string backend_label() const override;
+    bool read_only_guard() const override;
+    bool offline_mode() const override;
+    std::vector<AgentSourceInfo> list_sources() override;
+    std::vector<ProjectSummary> list_projects() override;
+    std::uintmax_t total_logical_bytes() override;
+    ActionResult add_authorized_directory(std::string_view) override;
+    ActionResult import_path(std::string_view) override;
+    ActionResult add_rule_directory(std::string_view, RuleScope) override;
+    ActionResult rebuild_index() override;
+    SearchResults search(const SearchFilters&) override;
+    TurnDetail load_turn(std::string_view) override;
+    FileEvidence load_file_evidence(std::string_view, std::string_view = {}) override;
+    ActionResult set_file_tag(std::string_view, ManualTag) override;
+    ActionResult clear_file_tag(std::string_view) override;
+    MarkdownExportPreview preview_markdown(std::string_view) override;
+    ActionResult export_markdown(std::string_view, std::string_view) override;
+    std::vector<RuleSnippet> list_rule_snippets() override;
+    ActionResult save_rule_snippet(const RuleSnippet&) override;
+    ActionResult delete_rule_snippet(std::string_view) override;
+    ActionResult set_rule_snippet_enabled(std::string_view, bool) override;
+    std::vector<RuleTarget> list_rule_targets() override;
+    ActionResult set_rule_target_selected(std::string_view, bool) override;
+    RuleSyncPreview preview_rule_sync(const std::vector<std::string>&, const std::vector<RuleSnippet>&) override;
+    ActionResult apply_rule_sync(std::string_view) override;
+    RuleRestorePreview preview_restore_batch(std::string_view) override;
+    ActionResult apply_restore_batch(std::string_view, std::string_view) override;
+    RuleSyncStatus rule_sync_status() override;
+    const std::filesystem::path& state_directory() const noexcept;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+const char* real_backend_glyphs() noexcept;
+}

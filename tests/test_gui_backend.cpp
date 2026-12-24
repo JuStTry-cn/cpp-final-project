@@ -1,0 +1,174 @@
+#include "../apps/gui/real_backend.hpp"
+#include "agenttrace/store.hpp"
+#include "agenttrace/core.hpp"
+#include "agenttrace/rules.hpp"
+#include <nlohmann/json.hpp>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <iostream>
+#include <map>
+#include <set>
+namespace {
+namespace fs=std::filesystem;
+using J=nlohmann::json;
+void check(bool value,const char* message){if(!value)throw std::runtime_error(message);}
+std::string read(const fs::path& p){std::ifstream in(p,std::ios::binary);return {std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>()};}
+void write(const fs::path& p,const std::string& text,bool append=false){
+    fs::create_directories(p.parent_path());std::ofstream out(p,std::ios::binary|(append?std::ios::app:std::ios::trunc));out<<text;
+    if(!out)throw std::runtime_error("integration fixture write failed");
+}
+}
+void test_gui_backend(){
+    using namespace agenttrace::gui;
+    const auto base=fs::temp_directory_path()/("agenttrace-backend-"+std::to_string(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
+    fs::create_directory(base);
+    struct Cleanup{fs::path p;~Cleanup(){std::error_code ec;fs::remove_all(p,ec);}}cleanup{base};
+    const auto source=base/"source",state=base/"state",rules=base/"project",log=source/"transcript.jsonl",artifact=source/"artifacts"/"report.md";
+    write(artifact,"synthetic report\n");write(source/"scratch"/"step.txt","synthetic process\n");
+    std::vector<J> rows={
+        {{"session_id","integration"},{"cwd",source.u8string()},{"role","user"},{"content",u8"显存泄漏与矩阵 sk-syntheticKey123 Bearer syntheticToken api_key=syntheticSecret"}},
+        {{"role","assistant"},{"tool_calls",J::array({{{"id","write"},{"function",{{"name","write_file"},{"arguments",J({{"path",artifact.u8string()}}).dump()}}}}})}},
+        {{"role","tool"},{"tool_call_id","write"},{"status","success"},{"content","{\"success\":true}"}},
+        {{"role","assistant"},{"content",artifact.u8string()}},
+        {{"role","user"},{"content",u8"显存第二轮矩阵"}},{{"role","assistant"},{"content","second answer"}}
+    };
+    std::string stream;for(const auto& row:rows)stream+=row.dump()+"\n";write(log,stream);
+    write(rules/"AGENTS.md","manual A\n");write(rules/"CLAUDE.md","manual B\n");
+    {
+        RealGuiBackend backend(state);
+        check(backend.list_projects().empty(),"backend must not auto-scan user data");
+        auto action=backend.add_authorized_directory(source.u8string());if(!action.ok)throw std::runtime_error(action.message);
+        check(backend.total_logical_bytes()>0,"global logical bytes");
+        const auto overview=backend.search(SearchFilters{});
+        check(overview.ok&&overview.sessions.size()==1&&overview.sessions.front().write_success==1,"cached evidence counters");
+        check(std::any_of(overview.files.begin(),overview.files.end(),[](const auto& f){return fs::u8path(f.path).filename()=="step.txt";}),"cached inventory membership without evidence");
+        SearchFilters filters;filters.query=u8"显存";filters.limit=1;
+        const auto page1=backend.search(filters);check(page1.ok&&page1.keyword_hits.size()==1&&page1.has_more,"paged query first page");
+        filters.offset=1;const auto page2=backend.search(filters);check(page2.ok&&page2.keyword_hits.size()==1,"paged query second page");
+        check(page1.keyword_hits[0].turn_id!=page2.keyword_hits[0].turn_id,"SearchQuery.offset must be honored");
+        filters.query=u8"显";filters.offset=0;check(!backend.search(filters).ok,"NeedsScopeError must become UI feedback");
+        const auto turn=backend.load_turn(page1.keyword_hits[0].turn_id);check(turn.ok&&!turn.conversation_log_path.empty(),"turn details");
+        check(!turn.candidate_artifacts.empty(),"candidate artifact");
+        const auto key=turn.candidate_artifacts.front().file_key;
+        auto evidence=backend.load_file_evidence(key,turn.turn_id);
+        check(evidence.ok&&evidence.existence==DiskExistence::exists&&!evidence.timeline.empty(),"file key and tri-state existence");
+        check(backend.set_file_tag(key,ManualTag::intermediate).ok,"set manual tag");
+        check(backend.load_file_evidence(key).tag==ManualTag::intermediate,"read manual tag");
+        check(backend.clear_file_tag(key).ok&&backend.load_file_evidence(key).tag==ManualTag::none,"clear tag must remove it");
+        const auto preview=backend.preview_markdown(turn.turn_id);check(preview.ok&&preview.redacted_items>=3,"redacted preview");
+        write(log,J({{"role","user"},{"content","source added after preview"}}).dump()+"\n",true);
+        check(backend.rebuild_index().ok,"rescan authorized sources");
+        const auto output=base/"redacted.md";check(backend.export_markdown(preview.preview_id,output.u8string()).ok,"export cached snapshot");
+        check(read(output)==preview.markdown_text,"export must save exact cached preview");
+        check(!backend.export_markdown(preview.preview_id,output.u8string()).ok,"exclusive export");
+        check(!backend.export_markdown(preview.preview_id,(source/"new.md").u8string()).ok,"source export guard");
+        check(!backend.export_markdown(preview.preview_id,(state/"new.md").u8string()).ok,"state export guard");
+        check(!backend.add_authorized_directory(base.u8string()).ok,"cannot authorize a root containing state");
+        check(!backend.add_rule_directory(source.u8string(),RuleScope::project).ok,"rule writes cannot target source tree");
+        check(backend.add_rule_directory(rules.u8string(),RuleScope::project).ok,"explicit rule root");
+        const auto targets=backend.list_rule_targets();
+        const auto target=std::find_if(targets.begin(),targets.end(),[](const auto& t){return fs::u8path(t.path).filename()=="AGENTS.md";});
+        check(target!=targets.end()&&backend.set_rule_target_selected(target->id,true).ok,"select exact rule target");
+        auto plan=backend.preview_rule_sync({target->id},backend.list_rule_snippets());
+        check(plan.ok&&plan.changed_files==1,"whole batch exact selected preview");
+        auto snippet=backend.list_rule_snippets().front();snippet.body+="Extra explicit test rule.\n";
+        check(backend.save_rule_snippet(snippet).ok&&!backend.apply_rule_sync(plan.plan_token).ok,"snippet mutation invalidates plan");
+        plan=backend.preview_rule_sync({target->id},backend.list_rule_snippets());check(plan.ok,"fresh rule preview");
+        action=backend.apply_rule_sync(plan.plan_token);if(!action.ok)throw std::runtime_error(action.message);
+        check(read(rules/"CLAUDE.md")=="manual B\n","unselected rule must not be written");
+        const auto applied=read(rules/"AGENTS.md");const auto batch=backend.rule_sync_status().last_batch_id;
+        auto restore=backend.preview_restore_batch(batch);check(restore.ok,"reverse preview");
+        write(rules/"AGENTS.md","external edit\n");check(!backend.apply_restore_batch(batch,restore.restore_plan_token).ok,"restore conflict");
+        check(read(rules/"AGENTS.md")=="external edit\n","restore preserves concurrent edit");
+        write(rules/"AGENTS.md",applied);restore=backend.preview_restore_batch(batch);
+        action=backend.apply_restore_batch(batch,restore.restore_plan_token);if(!action.ok)throw std::runtime_error(action.message);
+        check(read(rules/"AGENTS.md")=="manual A\n"&&read(rules/"CLAUDE.md")=="manual B\n","confirmed restore exact originals");
+        check(read(artifact)=="synthetic report\n","source artifacts unchanged");
+    }
+    write(log,J({{"role","user"},{"content","unscannedStartupNeedle"}}).dump()+"\n",true);
+    {
+        RealGuiBackend reopened(state);
+        SearchFilters q;q.query="unscannedstartupneedle";
+        check(reopened.search(q).keyword_hits.empty(),"startup may not implicitly rescan authorized sources");
+        check(!reopened.list_rule_targets().empty(),"explicit rule roots persist");
+        check(reopened.rebuild_index().ok&&!reopened.search(q).keyword_hits.empty(),"authorized roots persist for explicit rescan");
+        agenttrace::Store store(state/"index.sqlite3");
+        check(reopened.total_logical_bytes()==store.stats().logical_bytes,"GUI uses StoreStats.logical_bytes");
+    }
+    const auto single=base/"single-import",isolated=base/"single-state";
+    write(single/"chosen.jsonl","{\"role\":\"user\",\"content\":\"selectedFileNeedle\"}\n");
+    write(single/"private-neighbor.jsonl","{\"role\":\"user\",\"content\":\"unselectedNeighborNeedle\"}\n");
+    {
+        RealGuiBackend file_backend(isolated);
+        check(file_backend.import_path((single/"chosen.jsonl").u8string()).ok,"single-file import");
+        check(file_backend.rebuild_index().ok,"single-file explicit refresh");
+        SearchFilters q;q.query="unselectedneighborneedle";
+        check(file_backend.search(q).keyword_hits.empty(),"single-file refresh may not scan its neighbors");
+    }
+    {
+        RealGuiBackend reopened(isolated);check(reopened.rebuild_index().ok,"persist single-file selection");
+        SearchFilters q;q.query="unselectedneighborneedle";
+        check(reopened.search(q).keyword_hits.empty(),"persisted refresh may not broaden authorization");
+    }
+    const auto snippet_state=base/"snippet-state";std::map<std::string,std::string> previous_snippets;
+    {
+        RealGuiBackend initial(snippet_state);RuleSnippet snippet;snippet.title="Persisted rule";snippet.body="Original body must survive restart.\n";
+        check(initial.save_rule_snippet(snippet).ok,"create empty-ID snippet");
+        for(const auto& item:initial.list_rule_snippets())previous_snippets[item.id]=item.body;
+    }
+    {
+        auto settings=J::parse(agenttrace::rules::read_state_document(snippet_state,"ui-settings.json"));
+        settings["snippets"].push_back({{"id","local-1"},{"title","Legacy snippet"},{"body","Legacy local-1 content"},{"enabled",true}});
+        agenttrace::rules::save_state_document(snippet_state,"ui-settings.json",settings.dump());previous_snippets["local-1"]="Legacy local-1 content";
+        RealGuiBackend restarted(snippet_state);RuleSnippet fresh;fresh.title="After restart";fresh.body="Brand-new rule body";
+        check(restarted.save_rule_snippet(fresh).ok,"create after restart");
+        const auto saved=restarted.list_rule_snippets();check(saved.size()==previous_snippets.size()+1,"restart creation must append");
+        std::set<std::string> ids;
+        for(const auto& item:saved) {
+            check(!item.id.empty()&&ids.insert(item.id).second,"IDs must be unique");
+            if(previous_snippets.count(item.id))check(item.body==previous_snippets.at(item.id),"prior snippet body preserved");
+        }
+        fresh.id="caller-selected-new-id";check(!restarted.save_rule_snippet(fresh).ok,"unknown update ID may not upsert");
+    }
+    const auto warning_state=base/"metadata-warning",warning_rules=base/"warning-project";
+    write(warning_rules/"AGENTS.md","original warning fixture\n");
+    {
+        RealGuiBackend backend(warning_state);check(backend.add_rule_directory(warning_rules.u8string(),RuleScope::project).ok,"warning rule root");
+        const auto targets=backend.list_rule_targets();const auto target=std::find_if(targets.begin(),targets.end(),[](const auto& t){return fs::u8path(t.path).filename()=="AGENTS.md";});
+        check(target!=targets.end()&&backend.set_rule_target_selected(target->id,true).ok,"warning selected target");
+        const auto plan=backend.preview_rule_sync({target->id},backend.list_rule_snippets());check(plan.ok,"warning preview");
+        const auto config=warning_state/"ui-settings.json",held=warning_state/"settings-held.json";
+        fs::rename(config,held);fs::create_directory(config); // Deterministic post-commit metadata failure on both OSes.
+        const auto applied=backend.apply_rule_sync(plan.plan_token);const auto batch=backend.rule_sync_status().last_batch_id;
+        check(applied.ok&&!batch.empty()&&applied.message.find("batch_id="+batch)!=std::string::npos,"committed apply must report success and batch");
+        check(applied.message.find("WARNING_METADATA_NOT_PERSISTED")!=std::string::npos,"metadata warning after successful apply");
+        check(backend.rule_sync_status().stage==RuleSyncStage::applied&&read(warning_rules/"AGENTS.md").find("AGENTTRACE:BEGIN")!=std::string::npos,"actual apply state retained");
+        const auto reverse=backend.preview_restore_batch(batch);check(reverse.ok,"warning restore preview");
+        const auto restored=backend.apply_restore_batch(batch,reverse.restore_plan_token);
+        check(restored.ok&&restored.message.find("WARNING_METADATA_NOT_PERSISTED")!=std::string::npos,"committed restore is success with warning");
+        check(restored.message.find("batch_id="+backend.rule_sync_status().last_batch_id)!=std::string::npos,"restore batch included");
+        check(backend.rule_sync_status().stage==RuleSyncStage::rolled_back&&read(warning_rules/"AGENTS.md")=="original warning fixture\n","actual restored bytes retained");
+        fs::remove(config);fs::rename(held,config);
+    }
+    const auto empty=base/"gui-empty-source",empty_state=base/"gui-empty-state";fs::create_directory(empty);
+    {
+        RealGuiBackend backend(empty_state);check(backend.add_authorized_directory(empty.u8string()).ok,"authorize empty GUI source");
+    }
+    {
+        agenttrace::Store cli_store(empty_state/"index.sqlite3");const auto roots=cli_store.protected_roots();
+        check(std::any_of(roots.source_roots.begin(),roots.source_roots.end(),[&](const auto& r){return agenttrace::path_within(empty,r)&&agenttrace::path_within(r,empty);}),"GUI empty source authorization visible to CLI Store");
+        RealGuiBackend reopened(empty_state);check(!reopened.add_rule_directory(empty.u8string(),RuleScope::project).ok,"empty source remains read-only after restart");
+    }
+    const auto failed_source=base/"gui-failed-source",failed_state=base/"gui-failed-state";
+    write(failed_source/"api_conversation_history.json","invalid synthetic JSON");
+    {
+        RealGuiBackend backend(failed_state);check(!backend.import_path((failed_source/"api_conversation_history.json").u8string()).ok,"failed GUI import");
+    }
+    {
+        const auto roots=agenttrace::Store::inspect_protected_roots(failed_state/"index.sqlite3");
+        check(std::any_of(roots.source_roots.begin(),roots.source_roots.end(),[&](const auto& r){return agenttrace::path_within(failed_source,r)&&agenttrace::path_within(r,failed_source);}),"failed GUI import still persists source guard");
+    }
+    std::cout<<"PASS real backend integration: restart-safe snippet creation, cached query view, shared source protection, committed metadata warnings\n";
+}

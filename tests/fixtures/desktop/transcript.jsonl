@@ -1,0 +1,17 @@
+{"session_id":"A","agent":"SyntheticAgent","cwd":"/synthetic/course","role":"user","timestamp":"2026-01-01T00:00:00Z","content":"请分析显存泄漏并计算矩阵乘法。"}
+{"session_id":"A","role":"assistant","tool_calls":[{"id":"same-call","function":{"name":"write_file","arguments":"{\"path\":\"/synthetic/course/report.md\",\"content\":\"version A\"}"}}]}
+{"session_id":"A","role":"tool","tool_call_id":"same-call","status":"success","content":"{\"success\":true}"}
+{"session_id":"A","role":"assistant","content":"交付文件 /synthetic/course/report.md"}
+{"session_id":"B","agent":"SyntheticAgent","cwd":"/synthetic/course","role":"user","content":"只讨论文件，不执行写入。"}
+{"session_id":"B","role":"assistant","content":"仅文本提及 /synthetic/course/report.md"}
+{"session_id":"C","agent":"SyntheticAgent","cwd":"/synthetic/course","role":"user","content":"尝试更新报告。"}
+{"session_id":"C","role":"assistant","tool_calls":[{"id":"same-call","function":{"name":"edit_file","arguments":"{\"path\":\"/synthetic/course/report.md\"}"}}]}
+{"session_id":"C","role":"tool","tool_call_id":"same-call","status":"error","content":"Permission denied"}
+{"session_id":"D","agent":"SyntheticAgent","cwd":"/synthetic/course","role":"user","content":"重新修改同名文件。"}
+{"session_id":"D","role":"assistant","tool_calls":[{"id":"same-call","function":{"name":"edit_file","arguments":"{\"path\":\"/synthetic/course/report.md\"}"}}]}
+{"session_id":"D","role":"tool","tool_call_id":"same-call","status":"success","content":"{\"ok\":true}"}
+{"session_id":"D","role":"assistant","tool_calls":[{"id":"read-call","function":{"name":"read_file","arguments":"{\"path\":\"/synthetic/course/report.md\"}"}}]}
+{"session_id":"D","role":"tool","tool_call_id":"read-call","status":"success","content":"current report"}
+{"session_id":"D","role":"assistant","tool_calls":[{"id":"lost-call","function":{"name":"write_file","arguments":"{\"path\":\"/synthetic/course/pending.md\"}"}}]}
+{"session_id":"D","role":"assistant","content":"最后回复仅说明候选交付 /synthetic/course/report.md"}
+

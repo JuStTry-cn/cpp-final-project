@@ -1,0 +1,518 @@
+#include "agenttrace/store.hpp"
+#include "agenttrace/search.hpp"
+#include "agenttrace/evidence.hpp"
+#include <sqlite3.h>
+#include <algorithm>
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <tuple>
+#include <fstream>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+namespace agenttrace {
+namespace {
+namespace fs=std::filesystem;
+class Stmt {
+    sqlite3* db_;sqlite3_stmt* s_=nullptr;
+public:
+    Stmt(sqlite3* db,const std::string& sql):db_(db) {
+        if(sqlite3_prepare_v2(db,sql.c_str(),-1,&s_,nullptr)!=SQLITE_OK)throw std::runtime_error(sqlite3_errmsg(db));
+    }
+    ~Stmt(){sqlite3_finalize(s_);}
+    Stmt(const Stmt&)=delete;
+    void bind(int i,std::string_view s){if(sqlite3_bind_text64(s_,i,s.data()?s.data():"",s.size(),SQLITE_TRANSIENT,SQLITE_UTF8)!=SQLITE_OK)throw std::runtime_error(sqlite3_errmsg(db_));}
+    void bind(int i,std::uint64_t n){if(sqlite3_bind_int64(s_,i,sqlite3_int64(n))!=SQLITE_OK)throw std::runtime_error(sqlite3_errmsg(db_));}
+    template<class... T>void values(const T&... v){int i=0;(bind(++i,v),...);}
+    bool next(){auto r=sqlite3_step(s_);if(r==SQLITE_ROW)return true;if(r==SQLITE_DONE)return false;throw std::runtime_error(sqlite3_errmsg(db_));}
+    void run(){if(next())throw std::runtime_error("Unexpected SQL result row");}
+    void reset(){sqlite3_reset(s_);sqlite3_clear_bindings(s_);}
+    std::string text(int c)const{auto p=sqlite3_column_text(s_,c);return p?std::string(reinterpret_cast<const char*>(p),std::size_t(sqlite3_column_bytes(s_,c))):std::string();}
+    std::uint64_t number(int c)const{return std::uint64_t(sqlite3_column_int64(s_,c));}
+};
+void sql(sqlite3* db,const char* s) {
+    char* error=nullptr;auto rc=sqlite3_exec(db,s,nullptr,nullptr,&error);
+    if(rc!=SQLITE_OK){std::string msg=error?error:sqlite3_errmsg(db);sqlite3_free(error);throw std::runtime_error(msg);}
+}
+SessionRecord session_row(const Stmt& q) {
+    SessionRecord s;s.id=q.text(0);s.source_id=q.text(1);s.project_id=q.text(2);s.native_id=q.text(3);s.branch=q.text(4);
+    s.title=q.text(5);s.agent=q.text(6);s.source_path=q.text(7);s.imported=q.number(8)!=0;s.logical_bytes=q.number(9);s.cwd=q.text(10);return s;
+}
+TurnRecord turn_row(const Stmt& q) {
+    TurnRecord t;t.id=q.text(0);t.session_id=q.text(1);t.branch=q.text(2);t.ordinal=q.number(3);
+    t.user_text=q.text(4);t.assistant_text=q.text(5);t.tool_text=q.text(6);t.timestamp=q.text(7);return t;
+}
+EventRecord event_row(const Stmt& q) {
+    EventRecord e;e.id=q.text(0);e.session_id=q.text(1);e.turn_id=q.text(2);e.branch=q.text(3);e.role=q.text(4);
+    e.timestamp=q.text(5);e.call_id=q.text(6);e.tool_name=q.text(7);e.status=q.text(8);e.text=q.text(9);e.arguments=q.text(10);
+    e.source_path=q.text(11);e.json_pointer=q.text(12);e.source_offset=q.number(13);e.indexable=q.number(14)!=0;e.cwd=q.text(15);return e;
+}
+const char* schema_sql=R"sql(
+CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY,kind TEXT NOT NULL,root TEXT NOT NULL,agent TEXT NOT NULL,imported INTEGER NOT NULL,path TEXT NOT NULL,parser_version TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,root TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+ project_id TEXT NOT NULL REFERENCES projects(id),native_id TEXT NOT NULL,branch TEXT NOT NULL,title TEXT NOT NULL,agent TEXT NOT NULL,
+ source_path TEXT NOT NULL,imported INTEGER NOT NULL,logical_bytes INTEGER NOT NULL,cwd TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS sessions_source ON sessions(source_id);
+CREATE INDEX IF NOT EXISTS sessions_project ON sessions(project_id);
+CREATE TABLE IF NOT EXISTS turns(id TEXT PRIMARY KEY,session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+ branch TEXT NOT NULL,ordinal INTEGER NOT NULL,user_text TEXT NOT NULL,assistant_text TEXT NOT NULL,tool_text TEXT NOT NULL,timestamp TEXT NOT NULL,
+ user_norm TEXT NOT NULL,assistant_norm TEXT NOT NULL,tool_norm TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS turns_session ON turns(session_id,ordinal);
+CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+ turn_id TEXT REFERENCES turns(id) ON DELETE CASCADE,branch TEXT NOT NULL,role TEXT NOT NULL,timestamp TEXT NOT NULL,call_id TEXT NOT NULL,
+ tool_name TEXT NOT NULL,status TEXT NOT NULL,text TEXT NOT NULL,arguments TEXT NOT NULL,source_path TEXT NOT NULL,json_pointer TEXT NOT NULL,
+ source_offset INTEGER NOT NULL,indexable INTEGER NOT NULL,cwd TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS events_session ON events(session_id);
+CREATE INDEX IF NOT EXISTS events_call ON events(session_id,branch,call_id);
+CREATE INDEX IF NOT EXISTS events_turn ON events(turn_id);
+CREATE TABLE IF NOT EXISTS files(key TEXT PRIMARY KEY,domain INTEGER NOT NULL,original_path TEXT NOT NULL,normalized_path TEXT NOT NULL,
+ logical_bytes INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS session_files(session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,file_key TEXT REFERENCES files(key) ON DELETE CASCADE,
+ PRIMARY KEY(session_id,file_key));
+CREATE TABLE IF NOT EXISTS evidence(id TEXT PRIMARY KEY,file_key TEXT NOT NULL REFERENCES files(key) ON DELETE CASCADE,
+ session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,turn_id TEXT REFERENCES turns(id) ON DELETE CASCADE,
+ event_id TEXT REFERENCES events(id) ON DELETE CASCADE,branch TEXT NOT NULL,call_id TEXT NOT NULL,state TEXT NOT NULL,
+ candidate INTEGER NOT NULL,reason TEXT NOT NULL,source_path TEXT NOT NULL,json_pointer TEXT NOT NULL,source_offset INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS evidence_file ON evidence(file_key);
+CREATE INDEX IF NOT EXISTS evidence_session ON evidence(session_id);
+CREATE INDEX IF NOT EXISTS evidence_turn ON evidence(turn_id);
+CREATE INDEX IF NOT EXISTS evidence_event ON evidence(event_id);
+CREATE INDEX IF NOT EXISTS session_files_key ON session_files(file_key);
+CREATE TABLE IF NOT EXISTS tags(file_key TEXT NOT NULL REFERENCES files(key) ON DELETE CASCADE,tag TEXT NOT NULL,PRIMARY KEY(file_key,tag));
+CREATE TABLE IF NOT EXISTS postings(term TEXT NOT NULL,turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,PRIMARY KEY(term,turn_id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS postings_reverse ON postings(turn_id,term);
+CREATE TABLE IF NOT EXISTS checkpoints(source_path TEXT NOT NULL,source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+ parser_version TEXT NOT NULL,identity TEXT NOT NULL,committed_offset INTEGER NOT NULL,fingerprint TEXT NOT NULL,
+ active_native_id TEXT NOT NULL,active_branch TEXT NOT NULL,active_cwd TEXT NOT NULL,observed_size INTEGER NOT NULL,revision INTEGER NOT NULL,
+ PRIMARY KEY(source_id,parser_version));
+CREATE TABLE IF NOT EXISTS source_assets(source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,asset_key TEXT NOT NULL,path TEXT NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(source_id,asset_key));
+CREATE TABLE IF NOT EXISTS safety_roots(kind TEXT NOT NULL,root TEXT NOT NULL,PRIMARY KEY(kind,root));
+CREATE TABLE IF NOT EXISTS diagnostics(source_id TEXT REFERENCES sources(id) ON DELETE CASCADE,source_path TEXT NOT NULL,offset INTEGER NOT NULL,message TEXT NOT NULL, UNIQUE(source_id,source_path,offset,message));
+PRAGMA application_id=1096045123; PRAGMA user_version=2;
+)sql";
+std::string get_env(const char* k){
+#ifdef _WIN32
+    const std::string key(k);const std::wstring wide(key.begin(),key.end());
+    const DWORD size=GetEnvironmentVariableW(wide.c_str(),nullptr,0);if(!size)return {};
+    std::vector<wchar_t> buffer(size);const auto count=GetEnvironmentVariableW(wide.c_str(),buffer.data(),size);
+    if(!count||count>=size)throw std::runtime_error("ENVIRONMENT_PATH_CHANGED");
+    return to_utf8(std::u16string(buffer.begin(),buffer.begin()+count));
+#else
+    auto v=std::getenv(k);return v?v:"";
+#endif
+}
+}
+struct Store::Impl {
+    fs::path path;ProtectedRoots roots;sqlite3* db=nullptr;mutable std::recursive_mutex mutex;
+    ~Impl(){if(db)sqlite3_close_v2(db);}
+};
+fs::path default_data_directory() {
+    if(auto v=get_env("AGENTTRACE_DATA_DIR");!v.empty())return fs::u8path(v);
+#ifdef _WIN32
+    auto v=get_env("LOCALAPPDATA");if(!v.empty())return fs::u8path(v)/"AgentTrace";
+    v=get_env("USERPROFILE");if(!v.empty())return fs::u8path(v)/"AppData"/"Local"/"AgentTrace";
+#else
+    auto v=get_env("XDG_DATA_HOME");if(!v.empty())return fs::u8path(v)/"agenttrace";
+    v=get_env("HOME");if(!v.empty())return fs::u8path(v)/".local"/"share"/"agenttrace";
+#endif
+    throw std::runtime_error("Cannot determine local data directory; set AGENTTRACE_DATA_DIR");
+}
+namespace {
+std::string schema_signature(sqlite3* database) {
+    Stmt query(database,"SELECT type,name,tbl_name,COALESCE(sql,'') FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name");
+    std::string signature;
+    while(query.next())for(int column=0;column<4;++column){const auto value=query.text(column);signature+=std::to_string(value.size())+":"+value;}
+    return signature;
+}
+std::string readonly_uri(const fs::path& path) {
+    static constexpr char digits[]="0123456789ABCDEF";
+    std::string result="file:";
+    for(unsigned char c:fs::absolute(path).generic_u8string()) {
+        if((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||std::string_view("/:._-").find(char(c))!=std::string_view::npos)result+=char(c);
+        else{result+='%';result+=digits[c>>4];result+=digits[c&15];}
+    }
+    return result+"?mode=ro&immutable=1";
+}
+void validate_existing_database(const fs::path& path,ProtectedRoots& roots) {
+    sqlite3 *readonly=nullptr,*expected=nullptr;
+    try {
+        if(sqlite3_open_v2(readonly_uri(path).c_str(),&readonly,SQLITE_OPEN_READONLY|SQLITE_OPEN_URI,nullptr)!=SQLITE_OK)throw std::runtime_error("INDEX_NOT_AGENTTRACE");
+        {Stmt id(readonly,"PRAGMA application_id");id.next();if(id.number(0)!=agenttrace_application_id)throw std::runtime_error("INDEX_APPLICATION_ID_MISMATCH");}
+        {Stmt version(readonly,"PRAGMA user_version");version.next();if(version.number(0)!=2)throw std::runtime_error("INDEX_SCHEMA_VERSION_MISMATCH");}
+        if(sqlite3_open(":memory:",&expected)!=SQLITE_OK)throw std::runtime_error("SCHEMA_VALIDATION_FAILED");
+        sql(expected,schema_sql);
+        const auto current_schema=schema_signature(expected);
+        sql(expected,"DROP INDEX events_turn; DROP INDEX evidence_turn; DROP INDEX evidence_event; DROP INDEX session_files_key;");
+        const auto legacy_schema=schema_signature(expected);
+        const auto schema_ok=[&](sqlite3* db){const auto signature=schema_signature(db);return signature==current_schema||signature==legacy_schema;};
+        if(!schema_ok(readonly))throw std::runtime_error("INDEX_SCHEMA_MISMATCH");
+        {Stmt integrity(readonly,"PRAGMA quick_check");if(!integrity.next()||integrity.text(0)!="ok")throw std::runtime_error("INDEX_INTEGRITY_FAILED");}
+        {Stmt source(readonly,"SELECT root FROM sources");while(source.next())roots.source_roots.push_back(fs::u8path(source.text(0)));}
+        {Stmt saved(readonly,"SELECT kind,root FROM safety_roots");while(saved.next()) {
+            const auto kind=saved.text(0);auto* group=kind=="source"?&roots.source_roots:(kind=="rule"?&roots.rule_roots:(kind=="workspace"?&roots.workspace_roots:nullptr));
+            if(group)group->push_back(fs::u8path(saved.text(1)));
+        }}
+        validate_state_path(path,roots);
+        const auto wal=fs::u8path(path.u8string()+"-wal"),shm=fs::u8path(path.u8string()+"-shm");
+        // Immutable probing above guarantees foreign inputs cannot create WAL/SHM.
+        // An active owned index must also validate its committed WAL schema.
+        if(fs::exists(fs::symlink_status(wal))&&fs::file_size(wal)>0) {
+            if(!fs::exists(fs::symlink_status(shm)))throw std::runtime_error("INDEX_PENDING_WAL_REQUIRES_CHECKPOINT");
+            sqlite3_close(readonly);readonly=nullptr;
+            auto uri=readonly_uri(path);uri.erase(uri.find("&immutable=1"));
+            if(sqlite3_open_v2(uri.c_str(),&readonly,SQLITE_OPEN_READONLY|SQLITE_OPEN_URI,nullptr)!=SQLITE_OK)throw std::runtime_error("INDEX_READONLY_WAL_FAILED");
+            sqlite3_busy_timeout(readonly,5000);sql(readonly,"BEGIN;");
+            {Stmt id(readonly,"PRAGMA application_id");id.next();if(id.number(0)!=agenttrace_application_id)throw std::runtime_error("INDEX_WAL_APPLICATION_ID_MISMATCH");}
+            {Stmt version(readonly,"PRAGMA user_version");version.next();if(version.number(0)!=2)throw std::runtime_error("INDEX_WAL_VERSION_MISMATCH");}
+            if(!schema_ok(readonly))throw std::runtime_error("INDEX_WAL_SCHEMA_MISMATCH");
+            {Stmt source(readonly,"SELECT root FROM sources");while(source.next())roots.source_roots.push_back(fs::u8path(source.text(0)));}
+            {Stmt saved(readonly,"SELECT kind,root FROM safety_roots");while(saved.next()) {
+                const auto kind=saved.text(0);auto* group=kind=="source"?&roots.source_roots:(kind=="rule"?&roots.rule_roots:(kind=="workspace"?&roots.workspace_roots:nullptr));
+                if(group)group->push_back(fs::u8path(saved.text(1)));
+            }}
+            validate_state_path(path,roots);sql(readonly,"COMMIT;");
+        }
+        sqlite3_close(readonly);sqlite3_close(expected);
+    } catch(...) {if(readonly)sqlite3_close(readonly);if(expected)sqlite3_close(expected);throw std::runtime_error("INDEX_NOT_VALID_AGENTTRACE_V2");}
+}
+void exclusive_database(const fs::path& path) {
+#ifdef _WIN32
+    HANDLE h=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(h==INVALID_HANDLE_VALUE)throw std::runtime_error("INDEX_EXCLUSIVE_CREATE_FAILED");
+    if(!CloseHandle(h))throw std::runtime_error("INDEX_CLOSE_FAILED");
+#else
+    const int fd=::open(path.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+    if(fd<0)throw std::runtime_error("INDEX_EXCLUSIVE_CREATE_FAILED");
+    if(::close(fd)!=0)throw std::runtime_error("INDEX_CLOSE_FAILED");
+#endif
+}
+}
+Store::Store(const fs::path& requested,const ProtectedRoots& roots):impl_(std::make_unique<Impl>()) {
+    impl_->path=requested.empty()?default_data_directory()/"index.sqlite3":requested;
+    ProtectedRoots effective_roots=roots;impl_->roots=roots;const bool memory=impl_->path==fs::path(":memory:");
+    if(!memory) {
+        impl_->path=fs::absolute(impl_->path).lexically_normal();
+        validate_state_path(impl_->path,roots);
+        const bool exists=fs::exists(fs::symlink_status(impl_->path));
+        if(exists){validate_existing_database(impl_->path,effective_roots);validate_state_path(impl_->path,effective_roots);impl_->roots=effective_roots;}
+        else {
+            for(const auto* suffix:{"-wal","-shm","-journal"})if(fs::exists(fs::symlink_status(fs::u8path(impl_->path.u8string()+suffix))))throw std::runtime_error("INDEX_ORPHAN_SIDECAR_REFUSED");
+            fs::create_directories(impl_->path.parent_path());validate_no_links(impl_->path.parent_path());exclusive_database(impl_->path);
+        }
+        impl_->roots.database=impl_->path;
+        impl_->roots.state_roots.push_back(impl_->path.parent_path());
+    }
+    if(sqlite3_open_v2(impl_->path.u8string().c_str(),&impl_->db,SQLITE_OPEN_READWRITE|SQLITE_OPEN_FULLMUTEX|(memory?SQLITE_OPEN_CREATE:0),nullptr)!=SQLITE_OK)
+        throw std::runtime_error("INDEX_OPEN_FAILED");
+    if(!memory)validate_state_path(impl_->path,roots);
+    sqlite3_busy_timeout(impl_->db,5000);
+    sql(impl_->db,"PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;");
+    sql(impl_->db,"BEGIN IMMEDIATE;");
+    try {sql(impl_->db,schema_sql);sql(impl_->db,"COMMIT;");}catch(...){sql(impl_->db,"ROLLBACK;");throw;}
+    sql(impl_->db,"PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
+    if(!memory)sql(impl_->db,"PRAGMA wal_checkpoint(TRUNCATE);");
+    Stmt root(impl_->db,"INSERT OR IGNORE INTO safety_roots VALUES (?,?)");
+    for(const auto& entry:std::vector<std::pair<std::string,const std::vector<fs::path>*>>{{"workspace",&roots.workspace_roots},{"rule",&roots.rule_roots},{"state",&impl_->roots.state_roots}})
+        for(const auto& path:*entry.second){root.values(entry.first,fs::absolute(path).lexically_normal().u8string());root.run();root.reset();}
+    for(const auto& path:roots.source_roots)register_authorized_source_root(path);
+}
+ProtectedRoots Store::inspect_protected_roots(const fs::path& path,ProtectedRoots roots) {
+    validate_state_path(path,roots);validate_existing_database(path,roots);validate_state_path(path,roots);
+    roots.database=fs::absolute(path).lexically_normal();roots.state_roots.push_back(roots.database.parent_path());return roots;
+}
+Store::~Store()=default;
+const fs::path& Store::path()const noexcept{return impl_->path;}
+void Store::register_authorized_source_root(const fs::path& raw) {
+    if(raw.empty()||raw.u8string().find('\0')!=std::string::npos)throw std::invalid_argument("EMPTY_OR_NUL_SOURCE_ROOT");
+    auto text=raw.u8string();const auto root_size=raw.root_path().u8string().size();
+    while(text.size()>std::max<std::size_t>(1,root_size)&&(text.back()=='/'||text.back()=='\\'))text.pop_back();
+    auto path=fs::absolute(fs::u8path(text)).lexically_normal();
+    while(path!=path.root_path()&&path.filename().empty())path=path.parent_path();
+    validate_no_links(path,true);
+    std::error_code ec;const auto status=fs::symlink_status(path,ec);
+    if(!ec&&fs::exists(status)&&!fs::is_directory(status))throw std::invalid_argument("SOURCE_ROOT_MUST_BE_DIRECTORY");
+    if(ec&&ec!=std::errc::no_such_file_or_directory)throw std::system_error(ec);
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    auto roots=protected_roots();roots.source_roots.push_back(path);validate_state_path(impl_->path,roots);
+    Stmt insert(impl_->db,"INSERT OR IGNORE INTO safety_roots VALUES ('source',?)");insert.values(path.u8string());insert.run();
+}
+std::vector<SourceRecord> Store::sources()const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::vector<SourceRecord> out;
+    Stmt q(impl_->db,"SELECT id,kind,root,agent,imported,path,parser_version FROM sources ORDER BY id");
+    while(q.next())out.push_back({q.text(0),q.text(1),q.text(2),q.text(3),q.number(4)!=0,q.text(5),q.text(6)});
+    return out;
+}
+std::vector<ProjectRecord> Store::projects()const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::vector<ProjectRecord> out;
+    Stmt q(impl_->db,"SELECT id,name,root FROM projects ORDER BY id");while(q.next())out.push_back({q.text(0),q.text(1),q.text(2)});return out;
+}
+std::vector<SessionRecord> Store::sessions(std::string_view pid)const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::vector<SessionRecord> out;
+    Stmt q(impl_->db,"SELECT id,source_id,project_id,native_id,branch,title,agent,source_path,imported,logical_bytes,cwd FROM sessions WHERE (?='' OR project_id=?) ORDER BY rowid");
+    q.values(pid,pid);while(q.next())out.push_back(session_row(q));return out;
+}
+std::vector<SessionRecord> Store::sessions_for_source(std::string_view id)const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::vector<SessionRecord> result;
+    Stmt q(impl_->db,"SELECT id,source_id,project_id,native_id,branch,title,agent,source_path,imported,logical_bytes,cwd FROM sessions WHERE source_id=? ORDER BY id");q.values(id);while(q.next())result.push_back(session_row(q));return result;
+}
+std::optional<SessionRecord> Store::session(std::string_view id)const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    Stmt q(impl_->db,"SELECT id,source_id,project_id,native_id,branch,title,agent,source_path,imported,logical_bytes,cwd FROM sessions WHERE id=?");q.values(id);
+    if(q.next())return session_row(q);
+    return {};
+}
+std::vector<TurnRecord> Store::turns(std::string_view sid)const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::vector<TurnRecord> out;
+    Stmt q(impl_->db,"SELECT id,session_id,branch,ordinal,user_text,assistant_text,tool_text,timestamp FROM turns WHERE session_id=? ORDER BY ordinal");
+    q.values(sid);while(q.next())out.push_back(turn_row(q));return out;
+}
+std::vector<EventRecord> Store::events(std::string_view sid)const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::vector<EventRecord> out;
+    Stmt q(impl_->db,"SELECT id,session_id,turn_id,branch,role,timestamp,call_id,tool_name,status,text,arguments,source_path,json_pointer,source_offset,indexable,cwd FROM events WHERE session_id=? ORDER BY rowid");
+    q.values(sid);while(q.next())out.push_back(event_row(q));return out;
+}
+std::vector<FileRecord> Store::files(std::string_view sid)const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::vector<FileRecord> out;
+    Stmt q(impl_->db,R"(SELECT f.key,f.domain,f.original_path,f.normalized_path,f.logical_bytes FROM files f WHERE
+(?='' OR EXISTS(SELECT 1 FROM evidence e WHERE e.file_key=f.key AND e.session_id=?) OR
+EXISTS(SELECT 1 FROM session_files sf WHERE sf.file_key=f.key AND sf.session_id=?)) ORDER BY f.normalized_path)");
+    const auto roots=protected_roots();auto allowed=roots.source_roots;
+    allowed.insert(allowed.end(),roots.workspace_roots.begin(),roots.workspace_roots.end());
+    q.values(sid,sid,sid);while(q.next()) {
+        FileRecord f;f.key=q.text(0);f.domain=PathDomain(q.number(1));f.original_path=q.text(2);f.normalized_path=q.text(3);f.logical_bytes=q.number(4);
+        refresh_existence(f,allowed);out.push_back(std::move(f));
+    }return out;
+}
+std::vector<FileEvidence> Store::trace(std::string_view path_or_key)const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::string key(path_or_key);
+    if(key.rfind("file:",0)!=0)key=describe_file(path_or_key).key;
+    std::vector<FileEvidence> out;
+    Stmt q(impl_->db,"SELECT id,file_key,session_id,turn_id,event_id,branch,call_id,state,candidate,reason,source_path,json_pointer,source_offset FROM evidence WHERE file_key=? ORDER BY rowid");
+    q.values(key);while(q.next()) {
+        FileEvidence e;e.id=q.text(0);e.file_key=q.text(1);e.session_id=q.text(2);e.turn_id=q.text(3);e.event_id=q.text(4);e.branch=q.text(5);
+        e.call_id=q.text(6);e.state=evidence_state(q.text(7));e.candidate_deliverable=q.number(8)!=0;e.reason=q.text(9);
+        e.source_path=q.text(10);e.json_pointer=q.text(11);e.source_offset=q.number(12);out.push_back(std::move(e));
+    }return out;
+}
+std::map<RecordId,std::vector<RecordId>> Store::file_sessions()const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::map<RecordId,std::vector<RecordId>> out;
+    Stmt q(impl_->db,"SELECT file_key,session_id FROM session_files UNION SELECT file_key,session_id FROM evidence ORDER BY file_key,session_id");
+    while(q.next())out[q.text(0)].push_back(q.text(1));
+    return out;
+}
+std::vector<FileEvidence> Store::all_file_evidence()const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::vector<FileEvidence> out;
+    Stmt q(impl_->db,"SELECT id,file_key,session_id,turn_id,event_id,branch,call_id,state,candidate,reason,source_path,json_pointer,source_offset FROM evidence ORDER BY rowid");
+    while(q.next()) {
+        FileEvidence e;e.id=q.text(0);e.file_key=q.text(1);e.session_id=q.text(2);e.turn_id=q.text(3);e.event_id=q.text(4);e.branch=q.text(5);
+        e.call_id=q.text(6);e.state=evidence_state(q.text(7));e.candidate_deliverable=q.number(8)!=0;e.reason=q.text(9);
+        e.source_path=q.text(10);e.json_pointer=q.text(11);e.source_offset=q.number(12);out.push_back(std::move(e));
+    }
+    return out;
+}
+std::optional<StreamCheckpoint> Store::checkpoint(std::string_view path,std::string_view source_id,std::string_view parser_version)const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    Stmt q(impl_->db,"SELECT source_path,identity,fingerprint,committed_offset,source_id,parser_version,active_native_id,active_branch,active_cwd,observed_size,revision FROM checkpoints WHERE ((source_path=? AND ?='') OR source_id=?) AND parser_version=?");
+    const auto normalized=path.empty()?std::string():fs::absolute(fs::u8path(path)).lexically_normal().u8string();
+    q.values(normalized,source_id,source_id,parser_version);if(!q.next())return {};
+    StreamCheckpoint result;result.source_path=q.text(0);result.identity=q.text(1);result.boundary_fingerprint=q.text(2);result.committed_offset=q.number(3);
+    result.source_id=q.text(4);result.parser_version=q.text(5);result.active_native_id=q.text(6);result.active_branch=q.text(7);result.active_cwd=q.text(8);result.observed_size=q.number(9);result.revision=q.number(10);
+    if(q.next())throw std::runtime_error("CHECKPOINT_ADAPTER_AMBIGUOUS");
+    return result;
+}
+ProtectedRoots Store::protected_roots()const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);auto result=impl_->roots;
+    for(const auto& source:sources())result.source_roots.push_back(fs::u8path(source.root));
+    Stmt q(impl_->db,"SELECT kind,root FROM safety_roots ORDER BY kind,root");
+    while(q.next()){
+        auto* group=q.text(0)=="source"?&result.source_roots:(q.text(0)=="workspace"?&result.workspace_roots:(q.text(0)=="rule"?&result.rule_roots:&result.state_roots));
+        group->push_back(fs::u8path(q.text(1)));
+    }
+    return result;
+}
+void Store::clear_file_tag(std::string_view key) {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    validate_state_path(impl_->path,protected_roots());
+    Stmt q(impl_->db,"DELETE FROM tags WHERE file_key=? AND tag IN ('final','intermediate')");q.values(key);q.run();
+}
+std::optional<TurnDetail> Store::get_turn_detail(std::string_view id)const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    sql(impl_->db,"BEGIN;");
+    try {
+        Stmt q(impl_->db,"SELECT id,session_id,branch,ordinal,user_text,assistant_text,tool_text,timestamp FROM turns WHERE id=?");q.values(id);
+        if(!q.next()){sql(impl_->db,"COMMIT;");return {};}
+        TurnDetail result;result.turn=turn_row(q);
+        for(auto& event:events(result.turn.session_id))if(event.turn_id==id){result.source_paths.push_back(event.source_path);result.events.push_back(std::move(event));}
+        std::sort(result.source_paths.begin(),result.source_paths.end());result.source_paths.erase(std::unique(result.source_paths.begin(),result.source_paths.end()),result.source_paths.end());sql(impl_->db,"COMMIT;");return result;
+    }catch(...){sql(impl_->db,"ROLLBACK;");throw;}
+}
+SessionSnapshot Store::read_export_snapshot(std::string_view id)const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);sql(impl_->db,"BEGIN;");
+    try{const auto s=session(id);if(!s)throw std::invalid_argument("SESSION_NOT_FOUND");SessionSnapshot result{*s,turns(id),events(id)};sql(impl_->db,"COMMIT;");return result;}
+    catch(...){sql(impl_->db,"ROLLBACK;");throw;}
+}
+void Store::tag(std::string_view key,std::string_view tag_value) {
+    if(tag_value.empty()||tag_value.size()>128)throw std::invalid_argument("Tag must contain 1 to 128 bytes");
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);validate_state_path(impl_->path,protected_roots());
+    sql(impl_->db,"BEGIN IMMEDIATE");
+    try {
+        if(tag_value=="final"||tag_value=="intermediate") {
+            Stmt del(impl_->db,"DELETE FROM tags WHERE file_key=? AND tag IN ('final','intermediate')");del.values(key);del.run();
+        }
+        Stmt q(impl_->db,"INSERT OR IGNORE INTO tags VALUES (?,?)");q.values(key,tag_value);q.run();sql(impl_->db,"COMMIT");
+    }catch(...){sql(impl_->db,"ROLLBACK");throw;}
+}
+std::vector<UserTag> Store::tags(std::string_view key)const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::vector<UserTag> out;
+    Stmt q(impl_->db,"SELECT file_key,tag FROM tags WHERE (?='' OR file_key=?) ORDER BY file_key,tag");q.values(key,key);
+    while(q.next())out.push_back({q.text(0),q.text(1)});
+    return out;
+}
+StoreStats Store::stats()const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);StoreStats s;
+    auto count=[&](const char* table){Stmt q(impl_->db,std::string("SELECT count(*) FROM ")+table);q.next();return q.number(0);};
+    s.sources=count("sources");s.sessions=count("sessions");s.turns=count("turns");s.events=count("events");s.files=count("files");s.postings=count("postings");Stmt bytes(impl_->db,"SELECT COALESCE(SUM(bytes),0) FROM (SELECT asset_key,MAX(bytes) AS bytes FROM source_assets GROUP BY asset_key)");bytes.next();s.logical_bytes=bytes.number(0);return s;
+}
+ImportReport Store::ingest(ImportBatch b) {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);auto db=impl_->db;
+    if(b.source.id.empty()||b.source.root.empty())throw std::invalid_argument("SOURCE_ID_OR_ROOT_MISSING");
+    auto protected_paths=protected_roots();protected_paths.source_roots.push_back(fs::u8path(b.source.root));validate_state_path(impl_->path,protected_paths);
+    ImportReport report;report.diagnostics=b.diagnostics;report.committed_offset=b.checkpoint.committed_offset;report.unchanged=b.unchanged;
+    sql(db,"BEGIN IMMEDIATE;");
+    try {
+        const auto current=checkpoint(b.checkpoint.source_path,b.source.id,b.source.parser_version);
+        if(b.checkpoint_cas) {
+            if(bool(current)!=bool(b.expected_checkpoint))throw std::runtime_error("CHECKPOINT_CAS_CONFLICT");
+            if(current) {
+                const auto& expected=*b.expected_checkpoint;
+                if(current->source_path!=expected.source_path||current->revision!=expected.revision||current->identity!=expected.identity||current->committed_offset!=expected.committed_offset||
+                   current->boundary_fingerprint!=expected.boundary_fingerprint||current->source_id!=expected.source_id||current->parser_version!=expected.parser_version||
+                   current->active_native_id!=expected.active_native_id||current->active_branch!=expected.active_branch||current->active_cwd!=expected.active_cwd||current->observed_size!=expected.observed_size)
+                    throw std::runtime_error("CHECKPOINT_CAS_CONFLICT");
+            }
+        }
+        if(b.unchanged&&!b.inventory_refresh&&current&&current->observed_size==b.checkpoint.observed_size){sql(db,"COMMIT;");report.diagnostics.clear();return report;}
+        std::set<std::string> affected;
+        for(const auto& event:b.events)affected.insert(event.session_id);
+        std::map<std::string,TurnRecord> old_turns;
+        const bool append_events=b.incremental&&!b.events.empty();
+        if(append_events) {
+            auto incoming=std::move(b.events);b.events.clear();std::set<std::string> ids;
+            std::set<std::string> session_ids;for(const auto& s:b.sessions)session_ids.insert(s.id);
+            for(const auto& id:affected) {
+                if(session_ids.insert(id).second){const auto prior=session(id);if(prior)b.sessions.push_back(*prior);}
+                for(auto& event:events(id)){ids.insert(event.id);b.events.push_back(std::move(event));}
+                for(auto& turn:turns(id))old_turns.emplace(turn.id,std::move(turn));
+            }
+            for(auto& event:incoming)if(ids.insert(event.id).second)b.events.push_back(std::move(event));
+        } else if(!b.incremental) {
+            Stmt prior(db,"SELECT 1 FROM sources WHERE id=?");prior.values(b.source.id);report.rebuilt=prior.next();
+            Stmt remove(db,"DELETE FROM sources WHERE id=?");remove.values(b.source.id);remove.run();
+        }
+        const auto inventory_files=b.files;
+        if(!b.events.empty())build_turns_and_evidence(b);
+        Stmt source(db,"INSERT INTO sources VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET root=excluded.root,agent=excluded.agent,imported=excluded.imported,path=excluded.path,parser_version=excluded.parser_version");
+        source.values(b.source.id,b.source.kind,b.source.root,b.source.agent,std::uint64_t(b.source.imported),b.source.path,b.source.parser_version);source.run();
+        Stmt root(db,"INSERT OR IGNORE INTO safety_roots VALUES ('workspace',?)");
+        for(const auto& path:b.existence_roots){root.values(fs::absolute(path).lexically_normal().u8string());root.run();root.reset();}
+        Stmt project(db,"INSERT INTO projects VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,root=excluded.root");
+        for(const auto& p:b.projects){project.values(p.id,p.name,p.root);project.run();project.reset();}
+        Stmt ses(db,"INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,logical_bytes=excluded.logical_bytes,project_id=excluded.project_id,cwd=excluded.cwd");
+        for(const auto& s:b.sessions){ses.values(s.id,s.source_id,s.project_id,s.native_id,s.branch,s.title,s.agent,s.source_path,std::uint64_t(s.imported),s.logical_bytes,s.cwd);ses.run();ses.reset();}
+        Stmt turn(db,"INSERT INTO turns VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET user_text=excluded.user_text,assistant_text=excluded.assistant_text,tool_text=excluded.tool_text,user_norm=excluded.user_norm,assistant_norm=excluded.assistant_norm,tool_norm=excluded.tool_norm");
+        Stmt erase_post(db,"DELETE FROM postings WHERE turn_id=?"),post(db,"INSERT OR IGNORE INTO postings VALUES (?,?)");
+        for(const auto& t:b.turns) {
+            const auto old=old_turns.find(t.id);
+            if(old!=old_turns.end()&&old->second.user_text==t.user_text&&old->second.assistant_text==t.assistant_text&&old->second.tool_text==t.tool_text)continue;
+            turn.values(t.id,t.session_id,t.branch,t.ordinal,t.user_text,t.assistant_text,t.tool_text,t.timestamp,normalize_search_text(t.user_text),normalize_search_text(t.assistant_text),normalize_search_text(t.tool_text));turn.run();turn.reset();
+            erase_post.values(t.id);erase_post.run();erase_post.reset();
+            for(const auto& term:tokenize(t.user_text+"\n"+t.assistant_text+"\n"+t.tool_text)){post.values(term,t.id);post.run();post.reset();}
+        }
+        Stmt event(db,"INSERT INTO events VALUES (?,?,NULLIF(?,''),?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET turn_id=excluded.turn_id WHERE events.turn_id IS NOT excluded.turn_id");
+        for(const auto& e:b.events){event.values(e.id,e.session_id,e.turn_id,e.branch,e.role,e.timestamp,e.call_id,e.tool_name,e.status,e.text,e.arguments,e.source_path,e.json_pointer,e.source_offset,std::uint64_t(e.indexable),e.cwd);event.run();event.reset();}
+        Stmt file(db,"INSERT INTO files VALUES (?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET logical_bytes=excluded.logical_bytes");
+        for(const auto& f:b.files){file.values(f.key,std::uint64_t(f.domain),f.original_path,f.normalized_path,f.logical_bytes);file.run();file.reset();}
+        if(b.inventory_refresh) {
+            Stmt clear(db,"DELETE FROM session_files WHERE session_id IN (SELECT id FROM sessions WHERE source_id=?)");clear.values(b.source.id);clear.run();
+            Stmt inventory(db,"INSERT OR IGNORE INTO session_files SELECT id,? FROM sessions WHERE source_id=?");
+            for(const auto& f:inventory_files){inventory.values(f.key,b.source.id);inventory.run();inventory.reset();}
+        }
+        if(!b.assets.empty()||b.inventory_refresh) {
+            Stmt clear(db,"DELETE FROM source_assets WHERE source_id=?");clear.values(b.source.id);clear.run();
+            Stmt asset(db,"INSERT INTO source_assets VALUES (?,?,?,?)"),refresh_asset(db,"UPDATE source_assets SET bytes=?,path=? WHERE asset_key=?");
+            std::set<std::string> seen;
+            for(const auto& a:b.assets)if(seen.insert(a.key).second){asset.values(b.source.id,a.key,a.path,a.bytes);asset.run();asset.reset();refresh_asset.values(a.bytes,a.path,a.key);refresh_asset.run();refresh_asset.reset();}
+            Stmt size(db,"UPDATE sessions SET logical_bytes=(SELECT COALESCE(SUM(bytes),0) FROM source_assets WHERE source_id=?) WHERE source_id=?");size.values(b.source.id,b.source.id);size.run();
+        }
+        Stmt erase_evidence(db,"DELETE FROM evidence WHERE session_id=?");
+        for(const auto& id:affected){erase_evidence.values(id);erase_evidence.run();erase_evidence.reset();}
+        Stmt evidence(db,"INSERT INTO evidence VALUES (?,?,?,NULLIF(?,''),NULLIF(?,''),?,?,?,?,?,?,?,?)");
+        for(const auto& e:b.evidence){evidence.values(e.id,e.file_key,e.session_id,e.turn_id,e.event_id,e.branch,e.call_id,std::string(to_string(e.state)),std::uint64_t(e.candidate_deliverable),e.reason,e.source_path,e.json_pointer,e.source_offset);evidence.run();evidence.reset();}
+        if(!b.checkpoint.source_path.empty()) {
+            const auto& c=b.checkpoint;
+            Stmt cp(db,"INSERT INTO checkpoints VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_id,parser_version) DO UPDATE SET source_path=excluded.source_path,identity=excluded.identity,committed_offset=excluded.committed_offset,fingerprint=excluded.fingerprint,active_native_id=excluded.active_native_id,active_branch=excluded.active_branch,active_cwd=excluded.active_cwd,observed_size=excluded.observed_size,revision=excluded.revision");
+            cp.values(c.source_path,b.source.id,b.source.parser_version,c.identity,c.committed_offset,c.boundary_fingerprint,c.active_native_id,c.active_branch,c.active_cwd,c.observed_size,current?current->revision+1:1);cp.run();
+        }
+        Stmt diag(db,"INSERT OR IGNORE INTO diagnostics VALUES (?,?,?,?)");
+        for(const auto& d:b.diagnostics){diag.values(b.source.id,d.source_path,d.offset,d.message);diag.run();diag.reset();}
+        sql(db,"DELETE FROM files WHERE NOT EXISTS(SELECT 1 FROM evidence WHERE evidence.file_key=files.key) AND NOT EXISTS(SELECT 1 FROM session_files WHERE session_files.file_key=files.key) AND NOT EXISTS(SELECT 1 FROM tags WHERE tags.file_key=files.key); DELETE FROM projects WHERE NOT EXISTS(SELECT 1 FROM sessions WHERE sessions.project_id=projects.id); COMMIT;");
+        report.sessions=b.sessions.size();report.turns=b.turns.size();report.events=b.events.size();report.files=b.files.size();report.evidence=b.evidence.size();return report;
+    }catch(...){sql(db,"ROLLBACK;");throw;}
+}
+std::vector<SearchHit> Store::search(const SearchQuery& input)const {
+    if(input.text.empty()||input.limit==0)return {};
+    const auto normalized=normalize_search_text(input.text);auto terms=tokenize(input.text);
+    if(terms.empty()&&input.project_id.empty()&&input.source.empty()&&input.session_id.empty())
+        throw NeedsScopeError();
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);auto db=impl_->db;
+    std::vector<std::string> candidates;
+    if(!terms.empty()) {
+        std::vector<std::pair<std::uint64_t,std::string>> ordered;
+        for(const auto& term:terms){Stmt q(db,"SELECT count(*) FROM postings WHERE term=?");q.values(term);q.next();ordered.emplace_back(q.number(0),term);}
+        std::sort(ordered.begin(),ordered.end());
+        for(std::size_t i=0;i<ordered.size();++i) {
+            if(ordered[i].first==0)return {};
+            Stmt q(db,R"(SELECT p.turn_id FROM postings p JOIN turns t ON t.id=p.turn_id JOIN sessions s ON s.id=t.session_id
+JOIN sources src ON src.id=s.source_id WHERE p.term=? AND (?='' OR s.project_id=? OR s.project_id IN(SELECT id FROM projects WHERE name=? OR root=?))
+AND (?='' OR src.kind=? OR src.id=?) AND (?='' OR s.id=?) ORDER BY p.turn_id)");
+            q.values(ordered[i].second,input.project_id,input.project_id,input.project_id,input.project_id,
+                     input.source,input.source,input.source,input.session_id,input.session_id);
+            std::vector<std::string> ids;while(q.next())ids.push_back(q.text(0));
+            if(i==0)candidates=std::move(ids);
+            else {std::vector<std::string> both;std::set_intersection(candidates.begin(),candidates.end(),ids.begin(),ids.end(),std::back_inserter(both));candidates=std::move(both);}
+            if(candidates.empty())return {};
+        }
+    } else {
+        Stmt q(db,R"(SELECT t.id FROM turns t JOIN sessions s ON s.id=t.session_id JOIN sources src ON src.id=s.source_id
+WHERE (?='' OR s.project_id=? OR s.project_id IN(SELECT id FROM projects WHERE name=? OR root=?)) AND (?='' OR src.kind=? OR src.id=?) AND (?='' OR s.id=?))");
+        q.values(input.project_id,input.project_id,input.project_id,input.project_id,input.source,input.source,input.source,input.session_id,input.session_id);
+        while(q.next())candidates.push_back(q.text(0));
+    }
+    std::vector<SearchHit> hits;
+    Stmt row(db,R"(SELECT t.id,t.session_id,s.project_id,src.kind,t.branch,t.ordinal,t.user_text,t.assistant_text,t.tool_text,t.user_norm,t.assistant_norm,t.tool_norm
+FROM turns t JOIN sessions s ON s.id=t.session_id JOIN sources src ON src.id=s.source_id WHERE t.id=?)");
+    for(const auto& id:candidates) {
+        row.values(id);if(row.next()) {
+            for(int field=0;field<(input.include_tools?3:2);++field)if(row.text(9+field).find(normalized)!=std::string::npos) {
+                auto snippet=centered_snippet(row.text(6+field),input.text);
+                hits.push_back({row.text(0),row.text(1),row.text(2),row.text(3),row.text(4),snippet,
+                               field==0?"user":(field==1?"assistant":"tool"),row.number(5)});break;
+            }
+        }row.reset();
+    }
+    std::sort(hits.begin(),hits.end(),[](const auto& a,const auto& b){return std::tie(a.session_id,a.ordinal,a.turn_id)<std::tie(b.session_id,b.ordinal,b.turn_id);});
+    if(input.offset>=hits.size())return {};
+    hits.erase(hits.begin(),hits.begin()+static_cast<std::ptrdiff_t>(input.offset));
+    if(hits.size()>input.limit)hits.resize(input.limit);
+    return hits;
+}
+}
+

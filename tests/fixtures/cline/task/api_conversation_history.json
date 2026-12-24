@@ -1,0 +1,10 @@
+[
+ {"role":"user","content":[{"type":"text","text":"检查矩阵维数和显存占用。"}]},
+ {"role":"assistant","content":[{"type":"tool_use","id":"cline-1","name":"write_to_file","input":{"path":"/synthetic/cline/result.md","content":"fixture"}}]},
+ {"role":"user","content":[{"type":"tool_result","tool_use_id":"cline-1","content":[{"type":"text","text":"File written successfully"}]}]},
+ {"role":"assistant","content":[{"type":"text","text":"完成 /synthetic/cline/result.md"}]},
+ {"role":"user","content":[{"type":"text","text":"再读取结果。"}]},
+ {"role":"assistant","content":[{"type":"text","text":"<read_file>\n<path>/synthetic/cline/result.md</path>\n</read_file>"}]},
+ {"role":"user","content":[{"type":"text","text":"[read_file for '/synthetic/cline/result.md'] Result:\nfixture"}]}
+]
+

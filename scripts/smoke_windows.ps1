@@ -5,6 +5,8 @@ $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
 $root = [IO.Path]::GetFullPath($PSScriptRoot)
 if ((Split-Path $root -Parent) -ne [IO.Path]::GetTempPath().TrimEnd('\') -or
     (Split-Path $root -Leaf) -notmatch '^AgentTrace-Smoke-[a-zA-Z0-9]{8}$') { throw 'Not a test sandbox' }
+$env:AGENTTRACE_FIXTURES = Join-Path $root 'fixtures'
+if (!(Test-Path -LiteralPath $env:AGENTTRACE_FIXTURES -PathType Container)) { throw 'Missing synthetic fixtures' }
 $target = Join-Path $root '安装 测试 AgentTrace'
 $reg = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\AgentTrace'
 $links = @((Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'AgentTrace.lnk'),
@@ -25,16 +27,64 @@ function Check-Cli([string]$Dir, [string]$Argument, [string]$Needle) {
 function Check-Absent([string]$Path) {
     if (Test-Path -LiteralPath $Path) { throw "Refusing to touch existing item: $Path" }
 }
+function Check-RealGui([string]$Dir, [string]$Name, [string]$Extra = '') {
+    $guiState = Join-Path $root ('gui-state-' + $Name)
+    Check-Absent $guiState
+    Run-Checked (Join-Path $Dir 'AgentTrace.exe') ('--smoke --state-dir "' + $guiState + '" ' + $Extra)
+    $receipt = Get-Content -Raw -LiteralPath (Join-Path $guiState 'smoke.json') | ConvertFrom-Json
+    if ($receipt.backend -ne 'real' -or $receipt.vertices -le 0 -or !$receipt.all_ui_glyphs -or !$receipt.back_buffer_pixels) {
+        throw "Real GUI rendering receipt failed: $Name"
+    }
+    if ($Extra -eq '--warp' -and !$receipt.warp) { throw 'Forced WARP was not used' }
+    Write-Output ('PASS real GUI ' + $Name + ': vertices=' + $receipt.vertices + ', glyphs/pixels=True, WARP=' + $receipt.warp)
+}
+function Check-RulesCli([string]$Dir) {
+    $area = Join-Path $root 'rules-cli'
+    $project = Join-Path $area 'project'
+    [IO.Directory]::CreateDirectory($project) | Out-Null
+    $rulesState = Join-Path $area 'private-state'
+    $agentFile = Join-Path $project 'AGENTS.md'
+    $untouched = Join-Path $project 'CLAUDE.md'
+    [IO.File]::WriteAllText($agentFile, 'manual A')
+    [IO.File]::WriteAllText($untouched, 'manual B')
+    $cli = Join-Path $Dir 'agenttrace_cli.exe'
+    $discovered = & $cli rules discover --root $project --state-dir $rulesState
+    if ($LASTEXITCODE -ne 0 -or !($discovered -match 'AGENTS.md')) { throw 'rules discover failed' }
+    $preview = & $cli rules plan --root $project --target $agentFile --text 'Use C++17. Synthetic smoke rule.' --state-dir $rulesState
+    if ($LASTEXITCODE -ne 0) { throw 'rules plan failed' }
+    $token = (($preview | Where-Object { $_ -match '^plan_token=' }) -replace '^plan_token=', '')
+    if ($token -notmatch '^[0-9a-f]{64}$') { throw 'Invalid cached plan token' }
+    $applied = & $cli rules apply --plan-token $token --confirm --state-dir $rulesState
+    if ($LASTEXITCODE -ne 0) { throw 'rules apply failed' }
+    $batch = (($applied | Where-Object { $_ -match '^batch_id=' }) -replace '^batch_id=', '')
+    if ([IO.File]::ReadAllText($untouched) -ne 'manual B') { throw 'Unselected rule changed' }
+    $reverse = & $cli rules restore --batch $batch --state-dir $rulesState
+    if ($LASTEXITCODE -ne 0) { throw 'rules restore preview failed' }
+    $reverseToken = (($reverse | Where-Object { $_ -match '^plan_token=' }) -replace '^plan_token=', '')
+    & $cli rules restore --batch $batch --plan-token $reverseToken --confirm --state-dir $rulesState
+    if ($LASTEXITCODE -ne 0 -or [IO.File]::ReadAllText($agentFile) -ne 'manual A') { throw 'rules restore confirmation failed' }
+    & $cli rules recover --state-dir $rulesState
+    if ($LASTEXITCODE -ne 0) { throw 'rules recover failed' }
+    Write-Output 'PASS rules CLI discover/plan/cached-token apply/reverse-preview restore/recover'
+}
 Write-Output "PATH=$env:PATH"
 Check-Cli $root '--version' "AgentTrace $VersionText"
 Check-Cli $root '--help' 'Usage:'
 Check-Cli $root 'self-check' 'PASS SHA-256'
-& (Join-Path $root 'agenttrace_tests.exe')
-if ($LASTEXITCODE -ne 0) { throw "Test exit $LASTEXITCODE" }
+$suites = @('sha256','unicode','paths','sqlite','core_adapters','core_search','core_evidence','core_stream','core_export','core_persistence','rules')
+foreach ($suite in $suites) {
+    & (Join-Path $root 'agenttrace_tests.exe') $suite
+    if ($LASTEXITCODE -ne 0) { throw "Test suite $suite exited $LASTEXITCODE" }
+}
+Write-Output 'PASS all 11 Windows test suites'
+Check-RulesCli $root
 Run-Checked (Join-Path $root 'AgentTrace.exe') '--smoke'
-Run-Checked (Join-Path $root 'AgentTrace.exe') '--smoke --warp'
+Check-RealGui $root 'hardware'
+Check-RealGui $root 'warp' '--warp'
+Run-Checked (Join-Path $root 'AgentTrace.exe') '--smoke --demo'
 foreach ($path in $links + @($reg, $target)) { Check-Absent $path }
 $uninstall = Join-Path $target 'Uninstall.exe'
+$sentinel = Join-Path $target '用户文件.txt'
 try {
     Run-Checked $setup "/S /D=$target"
     if ((Get-ItemProperty -LiteralPath $reg).InstallLocation -ne $target) { throw 'Wrong install location' }
@@ -49,17 +99,18 @@ try {
     foreach ($name in @('AgentTrace.exe', 'agenttrace_cli.exe')) {
         if ((Get-FileHash -LiteralPath (Join-Path $target $name)).Hash -ne (Get-FileHash -LiteralPath (Join-Path $root $name)).Hash) { throw "$name mismatch" }
     }
-    Run-Checked (Join-Path $target 'AgentTrace.exe') '--smoke'
+    Check-RealGui $target 'installed'
+    Run-Checked (Join-Path $target 'AgentTrace.exe') '--smoke --demo'
     Check-Cli $target '--version' "AgentTrace $VersionText"
     Check-Cli $target 'self-check' 'PASS SHA-256'
-    $sentinel = Join-Path $target '用户文件.txt'
     [IO.File]::WriteAllText($sentinel, 'keep me')
 } finally {
     if ((Test-Path -LiteralPath $uninstall) -and (Test-Path -LiteralPath $reg) -and
         (Get-ItemProperty -LiteralPath $reg).InstallLocation -eq $target) {
         Run-Checked $uninstall '/S'
-        # NSIS may relaunch the uninstaller from TEMP.
-        for ($i=0; $i -lt 100 -and ((Test-Path -LiteralPath $reg) -or (Test-Path -LiteralPath $uninstall)); $i++) { Start-Sleep -Milliseconds 100 }
+        for ($i=0; $i -lt 100 -and ((Test-Path -LiteralPath $reg) -or (Test-Path -LiteralPath $uninstall)); $i++) {
+            Start-Sleep -Milliseconds 100
+        }
     }
 }
 foreach ($path in $links + @($reg)) { Check-Absent $path }

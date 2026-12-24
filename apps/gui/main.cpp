@@ -1,4 +1,11 @@
 #include "agenttrace/core.hpp"
+#include "agenttrace/paths.hpp"
+#include "agenttrace/rules.hpp"
+#include "real_backend.hpp"
+#include "gui_panels.hpp"
+#include <nlohmann/json.hpp>
+#include <chrono>
+#include <memory>
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -18,13 +25,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 namespace {
 using Microsoft::WRL::ComPtr;
 constexpr wchar_t window_class[] = L"AgentTraceDesktop";
-constexpr ImU32 ink = IM_COL32(232, 239, 251, 255);
-constexpr ImU32 muted = IM_COL32(153, 173, 201, 255);
-constexpr ImU32 mint = IM_COL32(92, 222, 199, 255);
 constexpr ImU32 panel = IM_COL32(24, 36, 57, 255);
-constexpr ImU32 blue = IM_COL32(137, 182, 255, 255);
-constexpr ImU32 amber = IM_COL32(242, 189, 105, 255);
-constexpr ImU32 rose = IM_COL32(246, 143, 152, 255);
 
 LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
     if (ImGui_ImplWin32_WndProcHandler(hwnd, message, w, l)) return 1;
@@ -117,6 +118,8 @@ struct Fonts {
         ImFontGlyphRangesBuilder builder;
         builder.AddRanges(atlas.GetGlyphRangesChineseSimplifiedCommon());
         builder.AddText(u8"离线只读本地工作台项目与来源全部会话对文件证据检索关键词输入轮次载入已启用未选择目录等待接入桌面插件导出命令行存储路径原始位置过程候选产物操作类型写成功失败仅读取仅提及安全自检通过内数据库欢迎使用不扫描任何个人记录版本复制准备就绪条视图将显示在这里暂无当前阶段功能测试中文显卡硬件软件渲染");
+        builder.AddText(agenttrace::gui::ui_extra_glyphs());
+        builder.AddText(agenttrace::gui::real_backend_glyphs());
         builder.BuildRanges(&ranges);
         wchar_t folder[MAX_PATH]{};
         if (FAILED(SHGetFolderPathW(nullptr, CSIDL_FONTS, nullptr, SHGFP_TYPE_CURRENT, folder))) return false;
@@ -133,74 +136,23 @@ struct Fonts {
             ImFont* font = atlas.AddFontFromMemoryTTF(data.data(), static_cast<int>(data.size()),
                                                       17 * scale, &cfg, ranges.Data);
             if (font && atlas.Build() && font->FindGlyphNoFallback(L'中') && font->FindGlyphNoFallback(L'文') &&
-                font->FindGlyphNoFallback(L'源')) return true;
+                font->FindGlyphNoFallback(L'源')) {
+                bool complete = true;
+                const auto text = agenttrace::to_utf16(std::string(agenttrace::gui::ui_extra_glyphs()) + agenttrace::gui::real_backend_glyphs());
+                for (char16_t c : text) if (c > 32 && !font->FindGlyphNoFallback(static_cast<ImWchar>(c))) complete = false;
+                if (complete) return true;
+            }
             atlas.Clear();
         }
         return false;
     }
 };
 
-void label(ImU32 color, const char* text) {
-    ImGui::PushStyleColor(ImGuiCol_Text, color);
-    ImGui::TextUnformatted(text);
-    ImGui::PopStyleColor();
-}
-void heading(const char* title) {
-    label(ink, title);
-    ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
-}
-void legend(ImU32 color, const char* text) {
-    auto p = ImGui::GetCursorScreenPos();
-    float size = ImGui::GetFontSize();
-    ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + size * .35f, p.y + size * .5f), size * .21f, color);
-    ImGui::Indent(size); label(muted, text); ImGui::Unindent(size);
-}
-void workspace(bool warp, float scale) {
-    auto& io = ImGui::GetIO();
-    ImGui::SetNextWindowPos({0, 0});
-    ImGui::SetNextWindowSize(io.DisplaySize);
+void workspace(agenttrace::gui::GuiPanels& panels, HWND window) {
+    const auto& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos({0, 0}); ImGui::SetNextWindowSize(io.DisplaySize);
     ImGui::Begin("AgentTrace", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove);
-    const auto version = std::string("v") + std::string(agenttrace::version());
-    label(mint, "AgentTrace"); ImGui::SameLine(); label(muted, " / "); ImGui::SameLine(); label(ink, u8"本地工作台");
-    ImGui::SameLine(ImGui::GetWindowWidth() - 164 * scale); label(mint, u8"离线  /  只读");
-    ImGui::Spacing();
-    static char search[2048]{};
-    ImGui::SetNextItemWidth(-1);
-    ImGui::InputTextWithHint("##query", u8"输入关键词   /   暂无已载入会话", search, sizeof(search));
-    ImGui::Spacing();
-    const auto available = ImGui::GetContentRegionAvail();
-    const float height = std::max(250.0f * scale, available.y - 47 * scale);
-    const float width = (available.x - ImGui::GetStyle().ItemSpacing.x * 2) * .26f;
-    const auto pad = ImGuiChildFlags_AlwaysUseWindowPadding;
-    ImGui::BeginChild("sources", {width, height}, pad);
-    heading(u8"项目与来源");
-    label(blue, u8"全部会话    0");
-    ImGui::Spacing(); label(muted, u8"桌面"); label(muted, u8"插件导出"); label(muted, u8"命令行");
-    ImGui::EndChild(); ImGui::SameLine();
-    ImGui::BeginChild("turns", {available.x - width * 2 - ImGui::GetStyle().ItemSpacing.x * 2, height}, pad);
-    heading(u8"会话检索");
-    ImGui::Dummy({0, height * .14f});
-    label(mint, "01   /   AgentTrace");
-    label(ink, u8"未选择项目目录");
-    label(muted, u8"当前阶段不扫描任何个人记录");
-    ImGui::Spacing();
-    static const char* status = "";
-    if (ImGui::Button(u8"本地自检")) {
-        try { agenttrace::self_check(); status = u8"自检通过   /   SHA-256 + SQLite"; }
-        catch (...) { status = u8"自检失败"; }
-    }
-    label(ink, status);
-    ImGui::EndChild(); ImGui::SameLine();
-    ImGui::BeginChild("evidence", {0, height}, pad);
-    heading(u8"文件证据");
-    label(muted, u8"未选择轮次"); ImGui::Spacing();
-    label(ink, u8"操作类型");
-    legend(mint, u8"写入成功"); legend(rose, u8"写入失败"); legend(blue, u8"仅读取"); legend(amber, u8"仅提及");
-    ImGui::EndChild();
-    ImGui::Spacing(); label(muted, version.c_str()); ImGui::SameLine();
-    label(muted, warp ? "DX11 / WARP" : "DX11 / Hardware");
-    ImGui::SameLine(ImGui::GetWindowWidth() - 143 * scale);
-    if (ImGui::SmallButton(u8"复制版本")) ImGui::SetClipboardText(version.c_str());
+    panels.draw(window);
     ImGui::End();
 }
 
@@ -213,7 +165,11 @@ struct Ui {
         if (ImGui::GetCurrentContext()) ImGui::DestroyContext();
     }
 };
-int run(HWND window, bool smoke, bool force_warp) {
+int run(HWND window, bool smoke, bool force_warp, bool demo, const std::filesystem::path& state) {
+    std::unique_ptr<agenttrace::gui::IGuiBackend> backend;
+    if (demo) backend = std::make_unique<agenttrace::gui::MockGuiBackend>();
+    else backend = std::make_unique<agenttrace::gui::RealGuiBackend>(state);
+    agenttrace::gui::GuiPanels panels(backend.get());
     Graphics graphics;
     if (!graphics.create(window, force_warp)) return 10;
     Ui ui;
@@ -246,7 +202,7 @@ int run(HWND window, bool smoke, bool force_warp) {
         RECT r{}; GetClientRect(window, &r);
         if (!graphics.resize(r.right, r.bottom)) return 15;
         ImGui_ImplDX11_NewFrame(); ImGui_ImplWin32_NewFrame(); ImGui::NewFrame();
-        workspace(graphics.warp, scale);
+        workspace(panels, window);
         ImGui::Render();
         auto* draw = ImGui::GetDrawData();
         if (!draw || draw->TotalVtxCount == 0) return 16;
@@ -257,7 +213,15 @@ int run(HWND window, bool smoke, bool force_warp) {
         if (smoke && !graphics.has_content()) return 19;
         const HRESULT hr = graphics.swap->Present(1, 0);
         if (FAILED(hr) || FAILED(graphics.device->GetDeviceRemovedReason())) return 17;
-        if (smoke) return 0;
+        if (smoke) {
+            if (const auto* real = dynamic_cast<agenttrace::gui::RealGuiBackend*>(backend.get())) {
+                const nlohmann::json report = {{"backend", "real"}, {"warp", graphics.warp},
+                    {"vertices", draw->TotalVtxCount}, {"all_ui_glyphs", true}, {"back_buffer_pixels", true},
+                    {"width", graphics.width}, {"height", graphics.height}};
+                agenttrace::rules::save_state_document(real->state_directory(), "smoke.json", report.dump(2));
+            }
+            return 0;
+        }
         MsgWaitForMultipleObjects(0, nullptr, FALSE, hr == DXGI_STATUS_OCCLUDED ? 200 : 30, QS_ALLINPUT);
     }
 }
@@ -267,13 +231,37 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     int argc = 0;
     auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return 2;
-    bool smoke = false, warp = false;
+    bool smoke = false, warp = false, demo = false;
+    std::filesystem::path state;
     for (int i = 1; i < argc; ++i) {
         if (std::wstring_view(argv[i]) == L"--smoke") smoke = true;
         else if (std::wstring_view(argv[i]) == L"--warp") warp = true;
+        else if (std::wstring_view(argv[i]) == L"--demo") demo = true;
+        else if (std::wstring_view(argv[i]) == L"--state-dir" && i + 1 < argc) state = argv[++i];
         else { LocalFree(argv); return 2; }
     }
     LocalFree(argv);
+    bool owned_smoke_state = false;
+    if (smoke && !demo && state.empty()) {
+        state = std::filesystem::temp_directory_path() / ("AgentTrace-GuiSmoke-" +
+            std::to_string(GetCurrentProcessId()) + "-" +
+            std::to_string(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
+        owned_smoke_state = true;
+    }
+    struct SmokeCleanup {
+        std::filesystem::path path;
+        bool owned;
+        ~SmokeCleanup() {
+            if (!owned) return;
+            try {
+                const auto parent = std::filesystem::absolute(std::filesystem::temp_directory_path()).lexically_normal();
+                const auto target = std::filesystem::absolute(path).lexically_normal();
+                if (target.parent_path() != parent || target.filename().u8string().rfind("AgentTrace-GuiSmoke-", 0) != 0) return;
+                agenttrace::validate_no_links(target, true);
+                std::error_code ec; std::filesystem::remove_all(target, ec);
+            } catch (...) {}
+        }
+    } cleanup{state, owned_smoke_state};
     ImGui_ImplWin32_EnableDpiAwareness();
     WNDCLASSW wc{};
     wc.lpfnWndProc = window_proc; wc.hInstance = instance; wc.lpszClassName = window_class;
@@ -285,10 +273,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         std::min(int(740 * scale), GetSystemMetrics(SM_CYSCREEN)), nullptr, nullptr, instance, nullptr);
     if (!window) return 4;
     int result = 18;
-    try { result = run(window, smoke, warp); } catch (...) {}
+    std::string detail;
+    try { result = run(window, smoke, warp, demo, state); }
+    catch (const std::exception& e) { result = 20; detail = e.what(); }
+    catch (...) { result = 20; }
     DestroyWindow(window);
     UnregisterClassW(window_class, instance);
     if (result && !smoke) MessageBoxW(nullptr, result == 11 ? L"Please install a Chinese font (Microsoft YaHei or SimSun)." :
-        L"Cannot initialize the desktop. Try AgentTrace.exe --warp.", L"AgentTrace", MB_ICONERROR);
+        L"Cannot initialize the desktop. Try --warp or a new --state-dir.", L"AgentTrace", MB_ICONERROR);
+    if (result == 20 && !smoke && !detail.empty()) {
+        const auto message = agenttrace::to_utf16(detail);
+        MessageBoxW(nullptr, std::wstring(message.begin(), message.end()).c_str(), L"AgentTrace backend", MB_ICONERROR);
+    }
     return result;
 }
