@@ -64,3 +64,8 @@ compile_commands.json
 # OS generated files
 .DS_Store
 Thumbs.db
+
+# AgentTrace staging, installers and local overrides
+/dist/
+/CMakeUserPresets.json
+/imgui.ini
