@@ -17,7 +17,7 @@ struct ReadOptions {
     std::optional<StreamCheckpoint> checkpoint;
     std::vector<SessionRecord> prior_sessions; // Streaming context; never inferred from unrelated logs.
 };
-inline constexpr const char* source_parser_version = "agenttrace-parser-v2";
+inline constexpr const char* source_parser_version = "agenttrace-parser-v3";
 // Validate the root and every component before any filesystem dereference.
 std::filesystem::path validate_source_path(const std::filesystem::path&, const ReadOptions& = {});
 class ISourceAdapter {
@@ -38,7 +38,8 @@ private:
     std::vector<std::unique_ptr<ISourceAdapter>> adapters_;
 };
 struct SourceLocation { std::filesystem::path path; std::string kind; };
-std::vector<SourceLocation> discover_sources(const std::filesystem::path& root, const ReadOptions& options = {});
+std::vector<SourceLocation> discover_sources(const std::filesystem::path& root, const ReadOptions& options = {},
+                                           std::vector<Diagnostic>* diagnostics = nullptr);
 ImportReport import_source(Store& store, const std::filesystem::path& path,
                            std::string kind = "auto", ReadOptions options = {});
 }

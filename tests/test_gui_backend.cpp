@@ -170,5 +170,73 @@ void test_gui_backend(){
         const auto roots=agenttrace::Store::inspect_protected_roots(failed_state/"index.sqlite3");
         check(std::any_of(roots.source_roots.begin(),roots.source_roots.end(),[&](const auto& r){return agenttrace::path_within(failed_source,r)&&agenttrace::path_within(r,failed_source);}),"failed GUI import still persists source guard");
     }
-    std::cout<<"PASS real backend integration: restart-safe snippet creation, cached query view, shared source protection, committed metadata warnings\n";
+    // Only injected synthetic profiles are probed; never touch the real user profile.
+    const auto probe_state=base/"probe-state",home=base/"synthetic-home",roaming=base/"synthetic-roaming";
+    const auto claude=home/".claude/projects/course",codex=home/".codex/sessions/2026/01/01";
+    write(claude/"chat.jsonl",R"({"type":"user","sessionId":"probe-claude","message":{"role":"user","content":"显存候选合成"}})" "\n");
+    write(codex/"rollout-probe.jsonl",R"({"type":"session_meta","payload":{"id":"probe-codex","cwd":"/synthetic/probe"}})" "\n"
+        R"({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"矩阵候选合成"}]}})" "\n");
+    write(home/".workbuddy/expert-history.json","synthetic invalid: must not read until selected");
+    write(home/".qoder/storage/opaque.json","synthetic unsupported opaque container");
+    fs::create_directories(roaming/"orca/agy-sessions");
+    fs::create_directories(roaming/"Code/User/globalStorage/saoudrizwan.claude-dev/tasks");
+    AgentProbeRoots profiles{home,roaming,base/"synthetic-local"};
+    {
+        RealGuiBackend backend(probe_state,{},profiles);
+        check(backend.list_sources().empty(),"candidate backend startup never scans");
+        check(!backend.scan_agent_candidates({"claude"}).ok,"probe must precede candidate authorization");
+        const auto candidates=backend.probe_agent_directories();check(candidates.size()==11,"all standard families and Qoder app-data paths represented");
+        check(std::none_of(candidates.begin(),candidates.end(),[](const auto& c){return c.selected;}),"all candidates default unchecked");
+        const auto find=[&](const char* id)->const AgentDirectoryCandidate& {
+            const auto it=std::find_if(candidates.begin(),candidates.end(),[&](const auto& c){return c.id==id;});
+            check(it!=candidates.end(),"probe candidate present");return *it;
+        };
+        check(find("claude").existence==DiskExistence::exists&&find("codebuddy").existence==DiskExistence::missing,"candidate existence metadata");
+        check(find("dsh").adapter_kind=="dsh_session"&&find("orca").adapter_kind=="desktop_session","candidate adapter labels");
+        const auto probed_claude=fs::u8path(find("claude").path),expected_claude=home/".claude/projects";
+        check(agenttrace::path_within(probed_claude,expected_claude)&&agenttrace::path_within(expected_claude,probed_claude),"injected profile path");
+        check(backend.list_sources().empty()&&backend.total_logical_bytes()==0,"probe must not read transcripts");
+        check(agenttrace::Store::inspect_protected_roots(probe_state/"index.sqlite3").source_roots.empty(),"probe grants no source authorization");
+        check(!backend.scan_agent_candidates({}).ok&&!backend.scan_agent_candidates({"claude","unknown"}).ok,"empty/forged selection rejected before authorization");
+        check(!backend.scan_agent_candidates({"claude","claude"}).ok,"duplicate selection rejected");
+        check(agenttrace::Store::inspect_protected_roots(probe_state/"index.sqlite3").source_roots.empty(),"invalid selection has no partial authorization");
+        const auto action=backend.scan_agent_candidates({"claude","codex"});if(!action.ok)throw std::runtime_error(action.message);
+        check(backend.list_sources().size()==2&&backend.search(SearchFilters{}).sessions.size()==2,"only explicitly selected families scanned");
+        const auto roots=agenttrace::Store::inspect_protected_roots(probe_state/"index.sqlite3").source_roots;
+        std::set<std::string> unique_roots;for(const auto& p:roots)unique_roots.insert(p.u8string());
+        check(unique_roots.size()==2,"selected roots persisted through Store");
+        check(std::none_of(roots.begin(),roots.end(),[&](const auto& p){return agenttrace::path_within(home/".workbuddy",p);}),"unselected WorkBuddy never authorized");
+        const auto again=backend.probe_agent_directories();
+        check(std::none_of(again.begin(),again.end(),[](const auto& c){return c.selected;}),"reprobe resets all selections");
+        const auto unsupported=backend.scan_agent_candidates({"qoder"});
+        check(unsupported.ok&&unsupported.message.find("NO_READABLE_CONVERSATION")!=std::string::npos,"opaque Qoder is a clear zero-session result");
+        check(backend.list_sources().size()==2,"opaque stores create no fake conversation");
+    }
+    {
+        RealGuiBackend backend(probe_state,{},profiles);
+        check(backend.search(SearchFilters{}).sessions.size()==2,"restart preserves indexed selected sources");
+        const auto candidates=backend.probe_agent_directories();
+        check(std::none_of(candidates.begin(),candidates.end(),[](const auto& c){return c.selected;}),"restart probe remains unchecked");
+        const auto expanded=base/"expanded-gui-rules";
+        write(expanded/"CODEBUDDY.md","buddy original\n");write(expanded/"WORKBUDDY.md","work original\n");
+        write(expanded/".qoder/rules/team.md","qoder original\n");write(expanded/".qoder/rules/unchecked.md","unchecked original\n");
+        check(backend.add_rule_directory(expanded.u8string(),RuleScope::project).ok,"expanded rule root");
+        std::vector<std::string> selected;
+        for(const auto& target:backend.list_rule_targets()) {
+            check(!target.selected,"expanded rules also default unchecked");
+            const auto name=fs::u8path(target.path).filename();
+            if(name=="CODEBUDDY.md"||name=="WORKBUDDY.md"||name=="team.md") {
+                check(target.editable&&backend.set_rule_target_selected(target.id,true).ok,"expanded GUI rule can be explicitly selected");
+                selected.push_back(target.id);
+            }
+        }
+        check(selected.size()==3,"all expanded GUI rule names");
+        const auto plan=backend.preview_rule_sync(selected,backend.list_rule_snippets());check(plan.ok&&plan.changed_files==3,"expanded GUI exact plan");
+        check(backend.apply_rule_sync(plan.plan_token).ok,"expanded GUI apply");
+        check(read(expanded/".qoder/rules/unchecked.md")=="unchecked original\n","unchecked Qoder rule untouched");
+        const auto batch=backend.rule_sync_status().last_batch_id;const auto reverse=backend.preview_restore_batch(batch);
+        check(reverse.ok&&backend.apply_restore_batch(batch,reverse.restore_plan_token).ok,"expanded GUI confirmed reverse preview");
+        check(read(expanded/".qoder/rules/team.md")=="qoder original\n","expanded GUI restored exact original");
+    }
+    std::cout<<"PASS real backend integration: explicit metadata-only Agent probe, selected-root scans, expanded rules and restart safety\n";
 }

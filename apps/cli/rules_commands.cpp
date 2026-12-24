@@ -106,6 +106,8 @@ int run_rules_cli(const std::vector<std::string>& args) {
             if(!p.is_absolute())throw std::invalid_argument("RULE_TARGET_MUST_BE_ABSOLUTE");
             agenttrace::validate_no_links(p,true);
             if(p.parent_path().filename()==".clinerules")d.selected_clinerules.push_back(fs::path(".clinerules")/p.filename());
+            if(p.parent_path().filename()=="rules"&&p.parent_path().parent_path().filename()==".qoder")
+                d.selected_qoder_rules.push_back(fs::path(".qoder/rules")/p.filename());
         }
         std::vector<rr::RuleFragment> fragments;
         for(std::size_t i=0;i<o.fragments.size();++i) {

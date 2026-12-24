@@ -201,7 +201,7 @@ void test_discovery() {
         if (file.status == DriftStatus::InSync) { ++synced; RULE_CHECK(file.managed); }
         if (file.status == DriftStatus::Drifted) ++drifted;
     }
-    RULE_CHECK(read_only == 3 && missing == 5 && synced == 2 && drifted == 3);
+    RULE_CHECK(read_only == 3 && missing == 13 && synced == 2 && drifted == 3);
     f.discovery.selected_target_paths = std::vector<fs::path>{};
     for (const auto& root : {f.project, global})
         for (const auto& rel : {"AGENTS.md", "CLAUDE.md", "GEMINI.md", ".github/copilot-instructions.md", ".clinerules/selected.md"})

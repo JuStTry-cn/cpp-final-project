@@ -70,6 +70,11 @@ struct DiscoveryOptions {
     std::vector<fs::path> global_roots, project_roots;
     // Relative to each root, explicitly selected, e.g. .clinerules/team.md.
     std::vector<fs::path> selected_clinerules;
+    // Explicit Markdown selections relative to an authorized root.
+    std::vector<fs::path> selected_qoder_rules; // .qoder/rules/<name>.md only
+    // global_roots are explicitly supplied home/rule roots; discovery also
+    // displays .codex/AGENTS.md, .gemini/GEMINI.md, .claude/CLAUDE.md and
+    // .codebuddy/CODEBUDDY.md below them. Nothing implicitly probes HOME.
     // Session/log/source trees: neither targets nor state may be written here.
     std::vector<fs::path> read_only_roots;
     // nullopt means no write authorization; an empty vector explicitly selects nothing.

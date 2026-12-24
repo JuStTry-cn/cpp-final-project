@@ -143,6 +143,15 @@ struct AgentSourceInfo {
     std::uintmax_t bytes = 0;
 };
 
+// Metadata-only probe results. Selection is always reset on every probe;
+// probing never opens session files or grants read authorization.
+struct AgentDirectoryCandidate {
+    std::string id, name, path, adapter_kind;
+    DiskExistence existence = DiskExistence::unknown;
+    bool selected = false;
+    std::string diagnostic;
+};
+
 struct ProjectSummary {
     std::string id;
     std::string name;
@@ -386,6 +395,11 @@ public:
         return {false, u8"当前后端不支持添加规则目录"};
     }
     virtual ActionResult add_authorized_directory(std::string_view path_utf8) = 0;
+    virtual std::vector<AgentDirectoryCandidate> probe_agent_directories() { return {}; }
+    // Accepts only IDs from the last probe, after explicit UI confirmation.
+    virtual ActionResult scan_agent_candidates(const std::vector<std::string>&) {
+        return {false, u8"当前后端不支持本机目录探测"};
+    }
     virtual ActionResult import_path(std::string_view path_utf8) = 0;
     virtual ActionResult rebuild_index() = 0;
     virtual SearchResults search(const SearchFilters& filters) = 0;

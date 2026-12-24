@@ -56,7 +56,7 @@ void help() {
     std::cout<<"AgentTrace "<<version()<<"\n"
 "Usage: agenttrace_cli --version | --help | self-check\n"
 "  scan <root> --db <path>\n"
-"  import <file_or_dir> --kind <auto|cline|copilot_export|desktop|cli> --db <path>\n"
+"  import <file_or_dir> --kind <auto|cline|copilot_export|desktop|cli|dsh|workbuddy|generic_json> --db <path>\n"
 "  search <query> --db <path> [--project <id|name|root>] [--source <kind|id>] [--session <id>]\n"
 "  trace <file_path_or_key> --db <path>\n"
 "  locate --db <path> [--session <id>]\n"
@@ -155,6 +155,8 @@ void validate_arguments(const std::string& command,const Args& args) {
     if(command=="bench"){const auto value=unsigned_argument(args.option("--size-mb","1"),"INVALID_BENCH_SIZE");if(value<1||value>4096)throw std::invalid_argument("INVALID_BENCH_SIZE");}
     if(command=="import") {
         auto kind=args.option("--kind","auto");if(kind=="cline")kind="cline_task";if(kind=="desktop")kind="desktop_session";if(kind=="cli")kind="cli_jsonl";
+        if(kind=="dsh")kind="dsh_session";
+        if(kind=="workbuddy")kind="workbuddy_history";
         if(kind!="auto")(void)AdapterRegistry::instance().get(kind);
     }
     for(const auto* key:{"--workspace-root","--rule-root","--state-root"})if(args.options.count(key))validate_no_links(fs::u8path(args.option(key)),std::string(key)=="--state-root");
@@ -188,7 +190,11 @@ int run(const std::vector<std::string>& all) {
     Store store(database,protected_paths);
     if(command=="scan"||command=="import") {
         store.register_authorized_source_root(source_options.authorized_root);
-        if(command=="scan")scanned_sources=discover_sources(fs::u8path(a.positional[0]),source_options);
+        if(command=="scan") {
+            std::vector<Diagnostic> diagnostics;
+            scanned_sources=discover_sources(fs::u8path(a.positional[0]),source_options,&diagnostics);
+            for(const auto& d:diagnostics)std::cout<<"diagnostic="<<d.message<<'\n';
+        }
     }
     if(command=="import"){a.count(1);print_report(import_source(store,fs::u8path(a.positional[0]),a.option("--kind","auto"),source_options));}
     if(command=="scan") {

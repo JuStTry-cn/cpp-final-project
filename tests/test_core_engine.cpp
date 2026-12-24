@@ -4,6 +4,7 @@
 #include "agenttrace/search.hpp"
 #include "agenttrace/evidence.hpp"
 #include "agenttrace/exporter.hpp"
+#include "agenttrace/rules.hpp"
 #include <sqlite3.h>
 #include "../third_party/nlohmann/json.hpp"
 #include <algorithm>
@@ -33,6 +34,8 @@ namespace fs=std::filesystem;
 template<class F>void rejects(F f){try{f();}catch(const std::exception&){return;}throw std::runtime_error("Expected rejection");}
 void regression_adapters(); void regression_search(); void regression_evidence(); void regression_stream(); void regression_export(); void regression_security();
 void regression_final_review();
+void regression_agent_families();
+void regression_adapter_boundaries();
 struct Temp {
     fs::path path;
     Temp() {static unsigned sequence=0;path=fs::temp_directory_path()/fs::u8path("agenttrace-test-"+std::to_string(std::chrono::high_resolution_clock::now().time_since_epoch().count())+"-"+std::to_string(++sequence));fs::create_directories(path);}
@@ -68,10 +71,134 @@ std::string scalar(sqlite3* db,const char* sql) {
     sqlite3_finalize(q);return out;
 }
 }
+namespace {
+void regression_agent_families() {
+    // Schema-faithful synthetic data only: no real home/session tree is read.
+    using J=nlohmann::json;
+    Temp temp;const auto root=temp.path/"synthetic-agents";Store store(temp.path/"families.sqlite3");
+    const auto claude=root/".claude/projects/course/conversation.jsonl";
+    write(claude,R"({"type":"operation","operation":"metadata","message":{"role":"user","content":"must never become a turn"}}
+{"type":"attachment","attachment":{"snapshot":{"workingDirectory":"/synthetic/claude-course"}}}
+{"type":"user","sessionId":"claude-native","gitBranch":"feature/synthetic","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":[{"type":"text","text":"显存 Claude 合成问题"}]}}
+{"type":"assistant","sessionId":"claude-native","gitBranch":"feature/synthetic","message":{"role":"assistant","content":[{"type":"text","text":"合成回答"},{"type":"tool_use","id":"claude-write","name":"Write","input":{"file_path":"/synthetic/claude-result.md"}}]}}
+{"type":"user","sessionId":"claude-native","gitBranch":"feature/synthetic","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"claude-write","content":"ok","is_error":false}]}}
+{"type":"assistant","sessionId":"claude-native","gitBranch":"feature/synthetic","message":{"role":"assistant","content":"完成"}}
+)");
+    const auto codex=root/".codex/sessions/2026/01/02/rollout-synthetic.jsonl";
+    write(codex,R"({"type":"session_meta","payload":{"id":"codex-native","cwd":"/synthetic/codex-course"}}
+{"type":"turn_context","payload":{"turn_id":"native-turn-1","cwd":"/synthetic/codex-course"}}
+{"type":"response_item","timestamp":"2026-01-02T00:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"矩阵 Codex 合成问题"}]}}
+{"type":"response_item","payload":{"type":"function_call","call_id":"codex-write","name":"write_file","arguments":"{\"path\":\"/synthetic/codex-result.md\"}"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"codex-write","output":"{\"success\":true}"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"矩阵合成回答"}]}}
+)");
+    const auto codebuddy=root/".codebuddy/projects/course/chat.jsonl";
+    write(codebuddy,R"({"sessionId":"buddy-native","cwd":"/synthetic/buddy-course","timestamp":1700000000123,"role":"user","content":[{"type":"text","text":"显存 CodeBuddy"}],"providerData":{"startsNewUserRequest":true},"aiTitle":"合成标题"}
+{"role":"assistant","content":[{"type":"text","text":"第一轮回答"}]}
+{"role":"user","content":[{"type":"text","text":"provider continuation"}],"providerData":{"startsNewUserRequest":false}}
+{"role":"assistant","content":[{"type":"text","text":"上下文补充"}]}
+{"role":"user","content":[{"type":"text","text":"矩阵第二轮"}],"providerData":{"startsNewUserRequest":true}}
+{"type":"title","sessionId":"buddy-native","aiTitle":"重命名合成标题"}
+)");
+    const auto conv=root/"orca/agy-sessions/hash/brain/conversation-synthetic";
+    const auto nested=conv/".system_generated/logs/transcript.jsonl";
+    const std::string transcript="{\"role\":\"user\",\"content\":\"显存 Orca nested\"}\n";
+    write(nested,transcript);write(conv/"scratch/process.txt","12345");write(conv/"result.md","top-level artifact\n");
+    std::error_code ec;fs::create_hard_link(conv/"scratch/process.txt",conv/"scratch/alias.txt",ec);
+    const bool hardlink=!ec;
+    const auto dsh=root/".dsh/storages/session_projcache/sessions/session-synthetic.json";
+    write(dsh,R"({"record":{"identity":{"cwd":"/synthetic/dsh-course","createdAt":1700000000123},"rows":{"title":{"val":"DSH 合成摘要"},"goal":{"val":{"text":"显存 DSH 目标"}},"workingDirectory":{"val":"/synthetic/dsh-course"},"turnOutline":{"val":["矩阵步骤",{"nested":{"text":"合成结论"}}]}}}})");
+    const auto workbuddy=root/".workbuddy/expert-history.json";
+    write(workbuddy,R"({"version":1,"sessions":{"expert-one":{"title":"合成专家一","cwd":"/synthetic/expert","messages":[{"role":"user","content":"显存 WorkBuddy"},{"role":"assistant","content":"合成专家回答"}]},"expert-two":{"messages":[{"role":"user","content":[{"type":"text","text":"矩阵专家二"}]}]},"expert-metadata":{"title":"合成历史标题","cwd":"/synthetic/expert"}}})");
+    const auto qoder=root/".qoder/history/readable.json";
+    write(qoder,R"({"sessionId":"qoder-native","title":"Qoder 合成","messages":[{"role":"user","content":"显存 Qoder"},{"role":"assistant","content":"可读会话"}]})");
+    write(root/".workbuddy/child/child.jsonl","{\"sessionId\":\"workbuddy-child\",\"role\":\"user\",\"content\":\"矩阵子目录\"}\n");
+    const auto before=source_snapshot(root);
+    ReadOptions options;options.authorized_root=root;
+    const auto locations=discover_sources(root,options);REQUIRE(locations.size()==8);
+    REQUIRE(std::count_if(locations.begin(),locations.end(),[](const auto& l){return l.kind=="desktop_session";})==1);
+    for(const auto& location:locations)import_source(store,location.path,location.kind,options);
+    REQUIRE(store.stats().sessions==10);
+    const auto c=native(store,"claude-native");REQUIRE(c.agent=="Claude Code"&&c.branch=="feature/synthetic");
+    REQUIRE(c.cwd=="/synthetic/claude-course"&&store.turns(c.id).size()==1);
+    const auto x=native(store,"codex-native");REQUIRE(x.agent=="Codex CLI"&&x.cwd=="/synthetic/codex-course");
+    REQUIRE(store.turns(x.id).size()==1);
+    for(const auto* path:{"/synthetic/claude-result.md","/synthetic/codex-result.md"}) {
+        const auto evidence=store.trace(path);
+        REQUIRE(std::any_of(evidence.begin(),evidence.end(),[](const auto& e){return e.state==EvidenceState::WriteSucceeded&&!e.call_id.empty();}));
+    }
+    const auto buddy=native(store,"buddy-native");REQUIRE(buddy.agent=="CodeBuddy"&&buddy.title==u8"重命名合成标题");
+    const auto turns=store.turns(buddy.id);REQUIRE(turns.size()==2);
+    REQUIRE(turns.front().timestamp=="2023-11-14T22:13:20.123Z");
+    REQUIRE(turns.front().user_text.find("provider continuation")!=std::string::npos);
+    const auto orca=native(store,"conversation-synthetic");REQUIRE(orca.agent=="Antigravity / Orca");
+    REQUIRE(orca.logical_bytes==transcript.size()+5+std::string("top-level artifact\n").size());
+    const auto inventory=store.files(orca.id);REQUIRE(inventory.size()==2);
+    REQUIRE(store.trace((conv/"result.md").u8string()).empty()); // Asset is never proof of a write.
+    if(hardlink)REQUIRE(std::count_if(inventory.begin(),inventory.end(),[](const auto& f){return f.logical_bytes==5;})==1);
+    const auto summary=native(store,"session-synthetic");REQUIRE(summary.agent=="DeepSeek Harness (summary)");
+    REQUIRE(store.turns(summary.id).empty());
+    const auto summary_events=store.events(summary.id);
+    REQUIRE(std::any_of(summary_events.begin(),summary_events.end(),[](const auto& e){return e.role=="summary"&&e.text.find(u8"合成结论")!=std::string::npos&&e.turn_id.empty();}));
+    REQUIRE(store.turns(native(store,"expert-one").id).size()==1&&store.turns(native(store,"expert-two").id).size()==1);
+    REQUIRE(native(store,"expert-metadata").title==u8"合成历史标题"&&store.turns(native(store,"expert-metadata").id).empty());
+    REQUIRE(native(store,"qoder-native").agent=="Qoder"&&!native(store,"qoder-native").imported);
+    REQUIRE(query(store,u8"显存").size()>=5&&query(store,u8"矩阵").size()>=4);
+    for(const auto& s:store.sessions())for(const auto& event:store.events(s.id)) {
+        auto bytes=read(fs::u8path(event.source_path));
+        if(fs::u8path(event.source_path).extension()==".jsonl")bytes=bytes.substr(static_cast<std::size_t>(event.source_offset),bytes.find('\n',static_cast<std::size_t>(event.source_offset))-static_cast<std::size_t>(event.source_offset));
+        REQUIRE(J::parse(bytes).contains(J::json_pointer(event.json_pointer)));
+    }
+    REQUIRE(source_snapshot(root)==before);
+    // Incremental source identity uses the nested transcript, not a guessed root path.
+    const auto old_events=store.stats().events;
+    for(const auto& location:locations)import_source(store,location.path,location.kind,options);
+    REQUIRE(store.stats().events==old_events&&source_snapshot(root)==before);
+    const auto unreadable=temp.path/"unsupported-qoder";
+    write(unreadable/"encrypted.json","synthetic unsupported opaque container");
+    write(unreadable/"metadata.json","{\"encrypted\":true,\"version\":1}");
+    options.authorized_root=unreadable;std::vector<Diagnostic> diagnostics;
+    REQUIRE(discover_sources(unreadable,options,&diagnostics).empty());
+    REQUIRE(!diagnostics.empty()&&diagnostics.front().message.find("NO_READABLE_CONVERSATION")!=std::string::npos);
+
+    // Expanded formats obey the same explicit-target and source-tree protections.
+    namespace rr=agenttrace::rules;
+    const auto project=temp.path/"rule-project",home=temp.path/"rule-home";
+    write(project/"CODEBUDDY.md","human buddy\n");write(project/"WORKBUDDY.md","human work\n");
+    write(project/".qoder/rules/team.md","human qoder\n");write(project/".qoder/rules/unchecked.md","leave alone\n");
+    write(home/".codex/AGENTS.md","global codex\n");fs::create_directories(home/".claude");
+    rr::DiscoveryOptions d;d.project_roots={project};d.global_roots={home};
+    const std::vector<rr::RuleFragment> fragments={{"synthetic","Synthetic rule.\n",0}};
+    const auto displayed=rr::discover_rules(d,fragments);
+    REQUIRE(std::any_of(displayed.begin(),displayed.end(),[&](const auto& f){return f.path==home/".claude/CLAUDE.md"&&f.status==rr::DriftStatus::Missing;}));
+    REQUIRE(std::any_of(displayed.begin(),displayed.end(),[&](const auto& f){return f.path==project/".qoder/rules/team.md"&&!f.writable;}));
+    REQUIRE(!rr::make_sync_plan(d,fragments).valid);
+    d.selected_target_paths=std::vector<fs::path>{project/"CODEBUDDY.md",project/"WORKBUDDY.md",project/".qoder/rules/team.md",home/".codex/AGENTS.md",home/".claude/CLAUDE.md"};
+    const auto plan=rr::make_sync_plan(d,fragments);REQUIRE(plan.valid&&plan.files.size()==5);
+    rr::ApplyOptions apply;apply.confirmed=true;apply.expected_plan_token=plan.plan_token;
+    rr::RuleSync engine(temp.path/"rule-state");const auto result=engine.apply(plan,apply);REQUIRE(result.success);
+    REQUIRE(read(project/".qoder/rules/unchecked.md")=="leave alone\n");
+    REQUIRE(!fs::exists(home/".gemini")&&!fs::exists(home/".codebuddy"));
+    const auto restore=engine.preview_restore_batch(result.batch_id);apply.expected_plan_token=restore.plan_token;
+    REQUIRE(engine.restore_batch(result.batch_id,restore,apply).success);
+    REQUIRE(!fs::exists(home/".claude/CLAUDE.md")&&read(project/"CODEBUDDY.md")=="human buddy\n");
+    d.read_only_roots={project};REQUIRE(!rr::make_sync_plan(d,fragments).valid);
+    ProtectedRoots protection;
+    for(const auto* name:{"CODEBUDDY.md","workbuddy.MD",".qoder/rules/new.md"}) {
+        const auto target=temp.path/fs::u8path(name);
+        rejects([&]{validate_state_path(target,protection);});
+        fs::create_directories(target.parent_path());rejects([&]{validate_export_path(target,protection);});
+        REQUIRE(!fs::exists(target));
+    }
+    std::cout<<"PASS synthetic agent families, nested inventory, summaries and expanded rule whitelist\n";
+}
+}
 void test_core_adapters() {
     regression_adapters();
+    regression_agent_families();
+    regression_adapter_boundaries();
     Temp temp;Store store(temp.path/"index.sqlite3");
-    const auto kinds=AdapterRegistry::instance().kinds();REQUIRE(kinds.size()==4);
+    const auto kinds=AdapterRegistry::instance().kinds();REQUIRE(kinds.size()==7);
     const auto root=fixtures();
     auto locations=discover_sources(root);REQUIRE(locations.size()==4);
     const auto before=source_snapshot(root);
@@ -311,6 +438,129 @@ struct TestJunction {
     ~TestJunction(){if(created)RemoveDirectoryW(path.c_str());}
 };
 #endif
+void regression_adapter_boundaries() {
+    using J=nlohmann::json;
+    Temp temp;const auto source=temp.path/"bounded-sources";fs::create_directory(source);
+    Store store(temp.path/"bounded.sqlite3");
+    const auto operations=source/"operations.jsonl";
+    write(operations,R"({"operation":"snapshot","role":"user","content":"forbiddenoperationneedle"}
+{"operation":null,"type":"user","message":{"role":"user","content":"forbiddenoperationneedle"}}
+{"type":"telemetry","role":"user","content":"forbiddenoperationneedle"}
+{"sessionId":"real-operation-test","role":"user","content":"realconversationneedle"}
+)");
+    import_source(store,operations,"cli");
+    REQUIRE(store.stats().turns==1&&query(store,"forbiddenoperationneedle").empty());
+    const auto generic=source/"qoder.json";
+    write(generic,R"({"settings":{"messages":[{"role":"user","content":"forbiddenconfigneedle"}]},"telemetry":{"history":[{"role":"user","content":"forbiddenconfigneedle"}]},"stats":{"role":"user","content":"forbiddenconfigneedle"},"config":{"nested":{"role":"user","content":"forbiddenconfigneedle"}},"messages":[{"role":"user","content":"allowedcontainerneedle"},{"operation":"fake","role":"user","content":"forbiddenconfigneedle"},{"type":"settings","role":"user","content":"forbiddenconfigneedle"}]})");
+    import_source(store,generic,"generic_json");
+    REQUIRE(store.stats().turns==2&&query(store,"allowedcontainerneedle").size()==1&&query(store,"forbiddenconfigneedle").empty());
+    const auto config=source/"settings-only.json";
+    write(config,R"({"config":{"messages":[{"role":"user","content":"configuration is not conversation"}]},"telemetry":{"role":"user","content":"fake"},"unknown":{"role":"user","content":"fake"}})");
+    REQUIRE(!AdapterRegistry::instance().get("generic_json").accepts(config));
+    const auto ignored=AdapterRegistry::instance().get("generic_json").read(config);
+    REQUIRE(ignored.events.empty()&&ignored.sessions.empty());
+    const auto history=source/"expert-history.json";
+    write(history,R"({"version":1,"sessions":{"legit":{"title":"synthetic expert","messages":[{"role":"user","content":"expertcontainerneedle"}],"settings":{"messages":[{"role":"user","content":"forbiddenconfigneedle"}]}},"config":{"messages":[{"role":"user","content":"forbiddenconfigneedle"}]}}})");
+    import_source(store,history,"workbuddy");REQUIRE(store.stats().turns==3&&query(store,"forbiddenconfigneedle").empty());
+    for(const auto* name:{"title-only","outline-only"}) {
+        const auto file=source/(std::string("session-")+name+".json");
+        J rows={{"title",{{"val",std::string("synthetic ")+name}}}};
+        if(std::string(name)=="outline-only")rows["turnOutline"]={{"val",J::array({"summary is not a user message",{{"text","derived outline"}}})}};
+        write(file,J({{"record",{{"identity",{{"cwd","/synthetic/summary"}}},{"rows",rows}}}}).dump());
+        import_source(store,file,"dsh");const auto s=native(store,std::string("session-")+name);
+        REQUIRE(s.title==std::string("synthetic ")+name&&store.turns(s.id).empty());
+        for(const auto& e:store.events(s.id))REQUIRE(e.role=="summary"&&e.turn_id.empty());
+    }
+    REQUIRE(store.stats().turns==3);
+
+    const auto desktop=source/"desktop",outside=temp.path/"outside-tree";
+    write(desktop/"transcript.jsonl","{\"role\":\"user\",\"content\":\"safe desktop\"}\n");
+    write(desktop/"scratch/safe.txt","safe");
+    write(outside/"private-child/private-leaf-should-not-be-enumerated.txt","external subtree sentinel");
+    const auto outside_before=source_snapshot(outside);const auto link=desktop/"denied";
+    const auto check_confined=[&] {
+        ReadOptions options;options.authorized_root=desktop;
+        const auto batch=AdapterRegistry::instance().get("desktop_session").read(desktop,options);
+        REQUIRE(batch.assets.size()==2&&batch.files.size()==1&&batch.diagnostics.size()==1);
+        REQUIRE(fs::u8path(batch.diagnostics.front().source_path).filename()=="denied");
+        for(const auto& asset:batch.assets)REQUIRE(asset.path.find("private-leaf")==std::string::npos);
+        import_source(store,desktop,"desktop",options);
+        for(const auto& file:store.files())REQUIRE(file.original_path.find("private-leaf")==std::string::npos);
+        REQUIRE(source_snapshot(outside)==outside_before);
+    };
+#ifdef _WIN32
+    {TestJunction junction(link,outside);REQUIRE(junction.created);check_confined();}
+    std::cout<<"PASS native NTFS junction inventory refusal without child enumeration\n";
+#else
+    fs::create_directory_symlink(outside,link);check_confined();fs::remove(link);
+    std::cout<<"PASS directory symlink inventory refusal without child enumeration\n";
+#endif
+
+    Store limited(temp.path/"limited.sqlite3");const auto limits=source/"limits";fs::create_directory(limits);
+    const auto rejects_limit=[&](const fs::path& file,const std::string& kind,const char* reason) {
+        bool rejected=false;
+        try{import_source(limited,file,kind);}catch(const std::exception& e){
+            if(std::string(e.what()).find(reason)==std::string::npos)throw;
+            rejected=true;
+        }
+        REQUIRE(rejected);
+        const auto stats=limited.stats();
+        REQUIRE(stats.sources==0&&stats.sessions==0&&stats.turns==0&&stats.events==0&&stats.files==0&&stats.postings==0);
+        REQUIRE(limited.projects().empty()&&!limited.checkpoint(file.u8string()));
+    };
+    const auto deep=limits/"deep.json";
+    write(deep,"{\"messages\":"+std::string(65,'[')+"null"+std::string(65,']')+"}");
+    rejects_limit(deep,"generic_json","JSON_DEPTH_LIMIT");
+    const auto deep_line=limits/"deep.jsonl";write(deep_line,"{\"role\":\"user\",\"content\":\"uncommitted prefix\"}\n"+read(deep)+"\n");
+    rejects_limit(deep_line,"cli","JSON_DEPTH_LIMIT");
+    const auto nodes=limits/"nodes.json";std::string many_nodes="{\"messages\":[],\"padding\":[0";
+    for(unsigned i=0;i<200001;++i)many_nodes+=",0";
+    many_nodes+="]}";write(nodes,many_nodes);rejects_limit(nodes,"generic_json","JSON_NODE_LIMIT");
+    const auto nodes_line=limits/"nodes.jsonl";write(nodes_line,many_nodes+"\n");rejects_limit(nodes_line,"cli","JSON_NODE_LIMIT");
+    const auto huge=limits/"huge.json";
+    {std::ofstream out(huge,std::ios::binary);out.seekp(16*1024*1024);out.put(' ');REQUIRE(bool(out));}
+    rejects_limit(huge,"generic_json","JSON_DOCUMENT_SIZE_LIMIT");
+    const auto context=limits/"context.json";
+    write(context,J({{"cwd",std::string(4097,'x')},{"messages",J::array({{{"role","user"},{"content","small"}}})}}).dump());
+    rejects_limit(context,"generic_json","JSON_METADATA_LIMIT");
+    const auto context_line=limits/"context.jsonl";
+    write(context_line,"{\"role\":\"user\",\"content\":\"uncommitted prefix\"}\n"+J({{"role","user"},{"cwd",std::string(4097,'x')},{"content","small"}}).dump()+"\n");
+    rejects_limit(context_line,"cli","JSON_METADATA_LIMIT");
+    write(context,J({{"cwd",{{"nested","not a scalar context"}}},{"messages",J::array({{{"role","user"},{"content","small"}}})}}).dump());
+    rejects_limit(context,"generic_json","JSON_METADATA_TYPE");
+    const auto string_limit=limits/"string.json";
+    write(string_limit,J({{"messages",J::array({{{"role","user"},{"content",std::string(1024*1024+1,'x')}}})}}).dump());
+    rejects_limit(string_limit,"generic_json","JSON_STRING_LIMIT");
+
+    // A small JSON input with a legal context must still have a bounded output.
+    const auto amplification=limits/"amplification.json";
+    std::string expanded="{\"cwd\":\""+std::string(4000,'x')+"\",\"messages\":[";
+    for(unsigned i=0;i<20000;++i){if(i)expanded+=',';expanded+="{\"role\":\"user\",\"content\":\"x\"}";}
+    expanded+="]}";write(amplification,expanded);rejects_limit(amplification,"generic_json","SOURCE_DECODED_BUDGET");
+    const auto events=limits/"events.jsonl";
+    {std::ofstream out(events,std::ios::binary);for(unsigned i=0;i<200001;++i)out<<"{\"role\":\"tool\",\"content\":\"\"}\n";REQUIRE(bool(out));}
+    rejects_limit(events,"cli","SOURCE_EVENT_BUDGET");
+    const auto bytes=limits/"bytes.jsonl";
+    const auto body=J({{"role","tool"},{"content",std::string(1024*1024,'z')}}).dump()+"\n";
+    {std::ofstream out(bytes,std::ios::binary);for(unsigned i=0;i<34;++i)out<<body;REQUIRE(bool(out));}
+    rejects_limit(bytes,"cli","SOURCE_DECODED_BUDGET");
+
+    // Committed usage survives across incremental imports. A failed append
+    // leaves the previous index and byte checkpoint exactly intact.
+    Store incremental(temp.path/"incremental-limit.sqlite3");const auto append=limits/"append.jsonl";
+    write(append,"{\"role\":\"user\",\"content\":\"committedbudgetneedle\"}\n");
+    {std::ofstream out(append,std::ios::binary|std::ios::app);for(unsigned i=0;i<16;++i)out<<body;REQUIRE(bool(out));}
+    import_source(incremental,append,"cli");const auto previous=incremental.checkpoint(append.u8string());REQUIRE(previous.has_value());
+    REQUIRE(previous->boundary_fingerprint.rfind("limits-v1:",0)==0);
+    const auto old_stats=incremental.stats();REQUIRE(old_stats.events==17&&query(incremental,"committedbudgetneedle").size()==1);
+    {std::ofstream out(append,std::ios::binary|std::ios::app);for(unsigned i=0;i<17;++i)out<<body;REQUIRE(bool(out));}
+    bool rejected=false;try{import_source(incremental,append,"cli");}catch(const std::exception& e){rejected=std::string(e.what()).find("SOURCE_DECODED_BUDGET")!=std::string::npos;}
+    REQUIRE(rejected);const auto after=incremental.checkpoint(append.u8string());REQUIRE(after.has_value());
+    REQUIRE(after->committed_offset==previous->committed_offset&&after->revision==previous->revision&&after->boundary_fingerprint==previous->boundary_fingerprint);
+    REQUIRE(incremental.stats().events==old_stats.events&&incremental.stats().turns==old_stats.turns&&incremental.stats().postings==old_stats.postings);
+    REQUIRE(query(incremental,"committedbudgetneedle").size()==1);
+    std::cout<<"PASS operation/config exclusion, summary-only DSH, bounded SAX and atomic per-source/incremental budgets\n";
+}
 void regression_security() {
     Temp temp;const auto db=temp.path/"state/new.sqlite3";const auto source=temp.path/"sources";
     write(source/"log.jsonl","{\"role\":\"user\",\"content\":\"synthetic\"}\n");

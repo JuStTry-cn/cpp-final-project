@@ -171,9 +171,10 @@ std::string identity(const fs::path& p) {
 }
 bool allowed_target(const fs::path& p) {
     const auto name = path_text(p.filename());
-    if (name == "AGENTS.md" || name == "CLAUDE.md" || name == "GEMINI.md") return true;
+    if (name == "AGENTS.md" || name == "CLAUDE.md" || name == "GEMINI.md" || name == "CODEBUDDY.md" || name == "WORKBUDDY.md") return true;
     if (name == "copilot-instructions.md" && p.parent_path().filename() == ".github") return true;
-    return p.extension() == ".md" && p.parent_path().filename() == ".clinerules";
+    return p.extension() == ".md" && (p.parent_path().filename() == ".clinerules" ||
+        (p.parent_path().filename() == "rules" && p.parent_path().parent_path().filename() == ".qoder"));
 }
 std::string read_bytes(const fs::path& p) {
     no_links(p);
@@ -686,7 +687,10 @@ std::vector<RuleFile> discover_rules(const DiscoveryOptions& options, const std:
     for (const auto& raw_root : roots) {
         const auto root = absolute_path(raw_root); no_links(root); (void)resolved_path(root);
         std::vector<std::pair<fs::path, bool>> candidates = {
-            {"AGENTS.md", true}, {"CLAUDE.md", true}, {"GEMINI.md", true}, {".github/copilot-instructions.md", true}};
+            {"AGENTS.md", true}, {"CLAUDE.md", true}, {"GEMINI.md", true}, {"CODEBUDDY.md", true}, {"WORKBUDDY.md", true}, {".github/copilot-instructions.md", true}};
+        if (authorized(root, options.global_roots))
+            for (const auto* rel : {".codex/AGENTS.md", ".gemini/GEMINI.md", ".claude/CLAUDE.md", ".codebuddy/CODEBUDDY.md"})
+                candidates.emplace_back(rel, true);
         std::set<fs::path> selected_cline;
         for (const auto& rel : options.selected_clinerules) {
             if (rel.is_absolute() || rel.lexically_normal() != rel || rel.parent_path() != ".clinerules" || rel.extension() != ".md")
@@ -701,6 +705,25 @@ std::vector<RuleFile> discover_rules(const DiscoveryOptions& options, const std:
                 if (e.path().extension() == ".md") extra.push_back(fs::path(".clinerules") / e.path().filename());
             std::sort(extra.begin(), extra.end());
             for (const auto& rel : extra) if (!selected_cline.count(rel)) candidates.emplace_back(rel, false);
+        }
+        std::set<fs::path> selected_qoder;
+        for (const auto& rel : options.selected_qoder_rules) {
+            if (rel.is_absolute() || rel.lexically_normal() != rel || rel.parent_path() != fs::path(".qoder/rules") || rel.extension() != ".md")
+                throw std::invalid_argument("selected Qoder rule must be .qoder/rules/<name>.md");
+            selected_qoder.insert(rel); candidates.emplace_back(rel, true);
+        }
+        if (options.selected_target_paths) for (const auto& path : *options.selected_target_paths) {
+            const auto rel = absolute_path(path).lexically_relative(root);
+            if (rel.parent_path() == fs::path(".qoder/rules") && rel.extension() == ".md" && selected_qoder.insert(rel).second)
+                candidates.emplace_back(rel, true);
+        }
+        no_links(root / ".qoder/rules");
+        if (fs::is_directory(root / ".qoder/rules")) {
+            std::vector<fs::path> extra;
+            for (const auto& e : fs::directory_iterator(root / ".qoder/rules"))
+                if (e.path().extension() == ".md") extra.push_back(fs::path(".qoder/rules") / e.path().filename());
+            std::sort(extra.begin(), extra.end());
+            for (const auto& rel : extra) if (!selected_qoder.count(rel)) candidates.emplace_back(rel, false);
         }
         for (const auto& candidate : candidates) {
             const auto path = absolute_path(root / candidate.first);

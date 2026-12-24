@@ -24,7 +24,7 @@ public:
     ImportReport ingest(ImportBatch batch);
     void register_authorized_source_root(const std::filesystem::path& path);
     std::optional<StreamCheckpoint> checkpoint(std::string_view source_path, std::string_view source_id = {},
-                                                std::string_view parser_version = "agenttrace-parser-v2") const;
+                                                std::string_view parser_version = "agenttrace-parser-v3") const;
     std::vector<SourceRecord> sources() const;
     std::vector<ProjectRecord> projects() const;
     std::vector<SessionRecord> sessions(std::string_view project_id = {}) const;

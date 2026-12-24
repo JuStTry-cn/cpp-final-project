@@ -491,7 +491,8 @@ const char* ui_extra_glyphs() noexcept {
         u8"现理生用由界留的盖盘目直看真知短确磁示禁移程稿空突窗章端笔符等答筛签简算管类精系索约纯线组终结给"
         u8"络统绪续维编缺网置职联聚能脚脱自至致色节英范草获落行补表被装要覆规视览言警计认讨议记论设访证评识"
         u8"词译试话询该详误说请诺读调责败贴资赖走起跑跨路车转轮软载辑输边过运近返进连述追退选逐通逻遵部配采"
-        u8"重量钥钮链错键长闭问间队附除随雅零需静非靠面顶项顺须预题验骤骨黑鼠（），：；？";
+        u8"重量钥钮链错键长闭问间队附除随雅零需静非靠面顶项顺须预题验骤骨黑鼠（），：；？"
+        u8"探测本机目录候选授权并扫描所选默认全部不勾选仅检查目录是否存在确认后读取会话适配器不可用取消暂无候选";
 }
 
 struct GuiPanels::Impl {
@@ -510,6 +511,8 @@ struct GuiPanels::Impl {
 
     std::string toolbar_notice;
     bool toolbar_notice_error = false;
+    bool request_agent_probe = false;
+    std::vector<AgentDirectoryCandidate> agent_candidates;
 
     // --- Tab 1 state -------------------------------------------------------
     std::vector<AgentSourceInfo> sources;
@@ -1181,6 +1184,16 @@ struct GuiPanels::Impl {
         }
 
         ImGui::Spacing();
+        if (secondary_button(u8"探测本机 Agent")) {
+            const auto result = guarded([this]() {
+                agent_candidates = backend->probe_agent_directories();
+                for (auto& candidate : agent_candidates) candidate.selected = false;
+                request_agent_probe = true;
+                return ActionResult{true, {}};
+            });
+            if (!result.ok) notify_toolbar(false, result.message);
+        }
+        ImGui::SameLine();
         if (secondary_button(u8"添加授权目录")) {
             const win::DialogResult picked =
                 win::pick_folder(owner_hwnd, u8"选择要授权只读访问的会话根目录");
@@ -2554,7 +2567,42 @@ struct GuiPanels::Impl {
         ImGui::EndPopup();
     }
 
+    void draw_agent_probe_modal() {
+        const auto s = ui_scale();
+        const char* modal_id = u8"探测本机 Agent 目录##agent_probe";
+        if (request_agent_probe) { ImGui::OpenPopup(modal_id); request_agent_probe = false; }
+        ImGui::SetNextWindowSizeConstraints(ImVec2(680.0f*s, 0), ImVec2(920.0f*s, 1000.0f*s));
+        if (!ImGui::BeginPopupModal(modal_id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+        wrapped_text(col_muted, u8"默认全部不勾选。仅检查目录是否存在，确认授权后读取会话。");
+        ImGui::BeginChild("##agent_candidates", ImVec2(760.0f*s, 400.0f*s), true);
+        for (auto& candidate : agent_candidates) {
+            ImGui::PushID(candidate.id.c_str());
+            const bool available = candidate.existence == DiskExistence::exists;
+            if (!available) ImGui::BeginDisabled(true);
+            ImGui::Checkbox(candidate.name.c_str(), &candidate.selected);
+            if (!available) ImGui::EndDisabled();
+            ImGui::SameLine();
+            text_color(available ? col_mint : col_dim, disk_existence_label(candidate.existence));
+            wrapped_str(col_muted, candidate.path);
+            wrapped_str(col_dim, std::string(u8"适配器：") + candidate.adapter_kind);
+            if (!candidate.diagnostic.empty()) wrapped_str(col_amber, candidate.diagnostic);
+            ImGui::Separator(); ImGui::PopID();
+        }
+        if (agent_candidates.empty()) wrapped_text(col_dim, u8"暂无候选目录");
+        ImGui::EndChild();
+        std::vector<std::string> selected;
+        for (const auto& candidate : agent_candidates) if (candidate.selected && candidate.existence == DiskExistence::exists) selected.push_back(candidate.id);
+        if (primary_button(u8"授权并扫描所选", !selected.empty())) {
+            const auto result = guarded([this, &selected]() { return backend->scan_agent_candidates(selected); });
+            reload_all(); notify_toolbar(result.ok, result.message); ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (secondary_button(u8"取消")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
     void draw_modals() {
+        draw_agent_probe_modal();
         draw_export_modal();
         draw_sync_confirm_modal();
         draw_restore_confirm_modal();

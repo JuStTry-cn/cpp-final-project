@@ -6,6 +6,7 @@
 #include "agenttrace/rules.hpp"
 #include <nlohmann/json.hpp>
 #include <chrono>
+#include <cstdlib>
 #include <map>
 #include <random>
 #include <set>
@@ -24,7 +25,8 @@ std::string uid(std::string_view prefix) {
 AgentSourceKind source_kind(const std::string& kind) {
     if (kind == "desktop_session") return AgentSourceKind::desktop_ide;
     if (kind == "cline_task") return AgentSourceKind::vscode_plugin;
-    if (kind == "cli_jsonl") return AgentSourceKind::cli;
+    if (kind == "cli_jsonl" || kind == "dsh_session") return AgentSourceKind::cli;
+    if (kind == "workbuddy_history" || kind == "generic_json") return AgentSourceKind::desktop_ide;
     return AgentSourceKind::manual_import;
 }
 DiskExistence disk_state(agenttrace::DiskExistence state) {
@@ -46,6 +48,19 @@ std::string joined(const std::vector<std::string>& values) {
     std::string text; for (const auto& value : values) { if (!text.empty()) text += "\n"; text += value; } return text;
 }
 bool same_path(const fs::path& a, const fs::path& b) { return path_within(a, b) && path_within(b, a); }
+AgentProbeRoots environment_probe_roots() {
+    AgentProbeRoots roots;
+#ifdef _WIN32
+    if(const auto* value=_wgetenv(L"USERPROFILE"))roots.home=fs::path(value);
+    if(const auto* value=_wgetenv(L"APPDATA"))roots.roaming_appdata=fs::path(value);
+    if(const auto* value=_wgetenv(L"LOCALAPPDATA"))roots.local_appdata=fs::path(value);
+#else
+    if(const auto* value=std::getenv("HOME"))roots.home=fs::u8path(value);
+    if(const auto* value=std::getenv("XDG_CONFIG_HOME"))roots.roaming_appdata=fs::u8path(value);
+    else if(!roots.home.empty())roots.roaming_appdata=roots.home/".config";
+#endif
+    return roots;
+}
 RuleDiffPreview diff_view(const rr::FileChange& f) {
     RuleDiffPreview view; view.available = true; view.target_id = stable_id("rule", f.path.u8string());
     view.target_name = f.path.filename().u8string(); view.target_path = f.path.u8string();
@@ -78,6 +93,8 @@ struct RealGuiBackend::Impl {
     std::map<std::string, agenttrace::ExportPreview> exports;
     std::map<std::string, rr::SyncPlan> plans, restores;
     RuleSyncStatus status;
+    std::optional<AgentProbeRoots> probe_roots;
+    std::map<std::string,AgentDirectoryCandidate> probed;
     std::vector<fs::path> source_roots() const { return store->protected_roots().source_roots; }
     void invalidate() { plans.clear(); restores.clear(); status.stage = RuleSyncStage::idle; }
     void persist() {
@@ -172,9 +189,11 @@ struct RealGuiBackend::Impl {
         if (std::none_of(rescan_paths.begin(), rescan_paths.end(), [&](const auto& p) { return same_path(p, path); })) rescan_paths.push_back(path);
         open(roots); store->register_authorized_source_root(options.authorized_root); persist(); invalidate();
         std::vector<SourceLocation> locations;
-        if (directory) locations = discover_sources(path, options);
+        std::vector<Diagnostic> discovery_diagnostics;
+        if (directory) locations = discover_sources(path, options, &discovery_diagnostics);
         else locations.push_back({path, AdapterRegistry::instance().detect(path).kind()});
         std::size_t count = 0, errors = 0; std::string diagnostics;
+        for(const auto& d:discovery_diagnostics)diagnostics+="\n"+d.message;
         for (const auto& location : locations) {
             try {
                 const auto report = import_source(*store, location.path, location.kind, options); ++count;
@@ -184,7 +203,8 @@ struct RealGuiBackend::Impl {
         return {errors == 0, u8"只读扫描完成：来源 " + std::to_string(count) + u8"，失败 " + std::to_string(errors) + diagnostics};
     }
 };
-RealGuiBackend::RealGuiBackend(fs::path state, ProtectedRoots roots) : impl_(std::make_unique<Impl>()) {
+RealGuiBackend::RealGuiBackend(fs::path state, ProtectedRoots roots, std::optional<AgentProbeRoots> probe_roots) : impl_(std::make_unique<Impl>()) {
+    impl_->probe_roots=std::move(probe_roots);
     impl_->state = fs::absolute(state.empty() ? default_data_directory() : state).lexically_normal();
     impl_->database = impl_->state / "index.sqlite3"; roots.state_roots.push_back(impl_->state);
     validate_state_path(impl_->database, roots); rr::ensure_private_state_directory(impl_->state);
@@ -234,6 +254,56 @@ std::vector<ProjectSummary> RealGuiBackend::list_projects() {
 }
 ActionResult RealGuiBackend::add_authorized_directory(std::string_view path) {
     try { return impl_->import_one(fs::u8path(path), true); } catch (const std::exception& e) { return {false, error_text(e)}; }
+}
+std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_agent_directories() {
+    const auto roots=impl_->probe_roots?*impl_->probe_roots:environment_probe_roots();
+    impl_->probed.clear();std::vector<AgentDirectoryCandidate> out;
+    const auto add=[&](const char* id,const char* name,const fs::path& path,const char* kind) {
+        AgentDirectoryCandidate c;c.id=id;c.name=name;c.adapter_kind=kind;
+        if(path.empty())c.diagnostic="PROFILE_LOCATION_UNAVAILABLE";
+        else try {
+            c.path=fs::absolute(path).lexically_normal().u8string();validate_no_links(fs::u8path(c.path),true);
+            std::error_code ec;const auto status=fs::symlink_status(fs::u8path(c.path),ec);
+            if(ec==std::errc::no_such_file_or_directory||(!ec&&!fs::exists(status)))c.existence=DiskExistence::missing;
+            else if(!ec&&fs::is_directory(status))c.existence=DiskExistence::exists;
+            else c.diagnostic="DIRECTORY_UNAVAILABLE_OR_NOT_DIRECTORY";
+        }catch(const std::exception& e){c.diagnostic=error_text(e);}
+        impl_->probed.emplace(c.id,c);out.push_back(std::move(c));
+    };
+    if(!roots.home.empty()) {
+        add("claude","Claude Code",roots.home/".claude/projects","cli_jsonl");
+        add("codex","Codex CLI",roots.home/".codex/sessions","cli_jsonl");
+        add("codebuddy","CodeBuddy",roots.home/".codebuddy/projects","cli_jsonl");
+        add("workbuddy","WorkBuddy",roots.home/".workbuddy","workbuddy_history / generic_json / cli_jsonl");
+        add("dsh","DeepSeek Harness",roots.home/".dsh/storages/session_projcache/sessions","dsh_session");
+        add("qoder","Qoder",roots.home/".qoder","generic_json / cli_jsonl");
+    }
+    if(!roots.roaming_appdata.empty()) {
+        add("orca","Antigravity / Orca",roots.roaming_appdata/"orca/agy-sessions","desktop_session");
+        add("cline","VS Code Cline",roots.roaming_appdata/"Code/User/globalStorage/saoudrizwan.claude-dev/tasks","cline_task");
+        add("workbuddy-appdata","WorkBuddy (AppData)",roots.roaming_appdata/"WorkBuddy","workbuddy_history / generic_json / cli_jsonl");
+        add("qoder-appdata","Qoder CN",roots.roaming_appdata/"com.qodercn.app.stable","generic_json / cli_jsonl");
+        add("qoder-cn","Qoder CN (history)",roots.roaming_appdata/"qoder-cn","generic_json / cli_jsonl");
+    }
+    return out;
+}
+ActionResult RealGuiBackend::scan_agent_candidates(const std::vector<std::string>& ids) {
+    try {
+        if(ids.empty())throw std::invalid_argument("NO_AGENT_DIRECTORY_SELECTED");
+        std::set<std::string> selected;
+        // Validate the complete selection before granting even the first root.
+        for(const auto& id:ids) {
+            const auto it=impl_->probed.find(id);
+            if(it==impl_->probed.end()||!selected.insert(id).second||it->second.existence!=DiskExistence::exists)
+                throw std::invalid_argument("AGENT_CANDIDATE_INVALID_OR_UNAVAILABLE");
+        }
+        bool ok=true;std::string message;
+        for(const auto& id:ids) {
+            const auto result=add_authorized_directory(impl_->probed.at(id).path);
+            ok=ok&&result.ok;message+=impl_->probed.at(id).name+": "+result.message+"\n";
+        }
+        return {ok,message};
+    }catch(const std::exception& e){return {false,error_text(e)};}
 }
 ActionResult RealGuiBackend::import_path(std::string_view path) {
     try { return impl_->import_one(fs::u8path(path), false); } catch (const std::exception& e) { return {false, error_text(e)}; }
@@ -481,6 +551,13 @@ std::vector<RuleTarget> RealGuiBackend::list_rule_targets() {
                 if(std::find(options.selected_clinerules.begin(),options.selected_clinerules.end(),relative)==options.selected_clinerules.end())
                     options.selected_clinerules.push_back(relative);
             }
+        const auto qoder=root.first/".qoder/rules";validate_no_links(qoder,true);
+        if(fs::is_directory(fs::symlink_status(qoder)))for(const auto& entry:fs::directory_iterator(qoder))
+            if(entry.path().extension()==".md") {
+                const auto relative=fs::path(".qoder/rules")/entry.path().filename();
+                if(std::find(options.selected_qoder_rules.begin(),options.selected_qoder_rules.end(),relative)==options.selected_qoder_rules.end())
+                    options.selected_qoder_rules.push_back(relative);
+            }
     }
     std::vector<RuleTarget> out;
     for(const auto& file:rr::discover_rules(options,fragments)) {
@@ -520,6 +597,8 @@ RuleSyncPreview RealGuiBackend::preview_rule_sync(const std::vector<std::string>
         for(const auto& target:targets)if(requested.count(target.id)) {
             const auto path=fs::u8path(target.path);options.selected_target_paths->push_back(path);
             if(path.parent_path().filename()==".clinerules")options.selected_clinerules.push_back(fs::path(".clinerules")/path.filename());
+            if(path.parent_path().filename()=="rules"&&path.parent_path().parent_path().filename()==".qoder")
+                options.selected_qoder_rules.push_back(fs::path(".qoder/rules")/path.filename());
         }
         auto plan=rr::make_sync_plan(options,impl_->fragments(snippets));
         if(!plan.valid)throw std::runtime_error(joined(plan.diagnostics));

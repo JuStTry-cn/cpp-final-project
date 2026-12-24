@@ -176,7 +176,7 @@ void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes) {
         }
         if(e.role=="user")last_input[key]=i;
         prior_role[key]=e.role;
-        if(e.role=="user"&&!mirrored_input) {
+        if(e.role=="user"&&!mirrored_input&&!(e.status=="native:continuation"&&current.count(key))) {
             TurnRecord t; t.session_id=e.session_id;t.branch=e.branch;t.ordinal=++ordinals[key];
             t.id=stable_id("turn",e.session_id+"\n"+e.branch+"\n"+e.id);t.timestamp=e.timestamp;
             current[key]=b.turns.size();b.turns.push_back(std::move(t));

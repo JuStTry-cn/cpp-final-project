@@ -82,8 +82,10 @@ bool managed_name(const fs::path& p) {
     auto name=p.filename().u8string();std::transform(name.begin(),name.end(),name.begin(),[](char c){return c>='A'&&c<='Z'?char(c+32):c;});
     auto parent=p.parent_path().filename().u8string(),extension=p.extension().u8string();
     for(auto* value:{&parent,&extension})std::transform(value->begin(),value->end(),value->begin(),[](char c){return c>='A'&&c<='Z'?char(c+32):c;});
-    return name=="agents.md"||name=="claude.md"||name=="gemini.md"||name=="copilot-instructions.md"||
-           (extension==".md"&&parent==".clinerules");
+    auto grandparent=p.parent_path().parent_path().filename().u8string();
+    std::transform(grandparent.begin(),grandparent.end(),grandparent.begin(),[](char c){return c>='A'&&c<='Z'?char(c+32):c;});
+    return name=="agents.md"||name=="claude.md"||name=="gemini.md"||name=="codebuddy.md"||name=="workbuddy.md"||name=="copilot-instructions.md"||
+           (extension==".md"&&(parent==".clinerules"||(parent=="rules"&&grandparent==".qoder")));
 }
 }
 bool path_within(const fs::path& child,const fs::path& root) {

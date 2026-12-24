@@ -4,9 +4,15 @@
 #include <filesystem>
 #include <memory>
 namespace agenttrace::gui {
+// Optional injection for isolated tests; real environment paths are resolved
+// lazily when the user clicks Probe, never during backend construction.
+struct AgentProbeRoots {
+    std::filesystem::path home, roaming_appdata, local_appdata;
+};
 class RealGuiBackend final : public IGuiBackend {
 public:
-    explicit RealGuiBackend(std::filesystem::path state_directory = {}, ProtectedRoots roots = {});
+    explicit RealGuiBackend(std::filesystem::path state_directory = {}, ProtectedRoots roots = {},
+                            std::optional<AgentProbeRoots> probe_roots = std::nullopt);
     ~RealGuiBackend();
     std::string backend_label() const override;
     bool read_only_guard() const override;
@@ -15,6 +21,8 @@ public:
     std::vector<ProjectSummary> list_projects() override;
     std::uintmax_t total_logical_bytes() override;
     ActionResult add_authorized_directory(std::string_view) override;
+    std::vector<AgentDirectoryCandidate> probe_agent_directories() override;
+    ActionResult scan_agent_candidates(const std::vector<std::string>&) override;
     ActionResult import_path(std::string_view) override;
     ActionResult add_rule_directory(std::string_view, RuleScope) override;
     ActionResult rebuild_index() override;

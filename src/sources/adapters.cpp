@@ -5,6 +5,9 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <ctime>
+#include <iomanip>
 #include <fstream>
 #include <map>
 #include <set>
@@ -20,9 +23,86 @@ namespace agenttrace {
 namespace {
 namespace fs = std::filesystem;
 using J = nlohmann::json;
+constexpr std::size_t max_document_bytes=16*1024*1024, max_json_depth=64, max_json_nodes=200000;
+constexpr std::size_t max_string_bytes=1024*1024, max_metadata_bytes=4096;
+constexpr std::size_t max_source_events=200000, max_source_decoded_bytes=64*1024*1024;
+class ParseLimit final:public std::runtime_error {public:using std::runtime_error::runtime_error;};
+struct ParseBudget {
+    std::size_t events=0, decoded=0;
+    void account(std::size_t bytes) {
+        if(bytes>max_source_decoded_bytes-decoded)throw ParseLimit("SOURCE_DECODED_BUDGET_EXCEEDED");
+        decoded+=bytes;
+    }
+    void event() {
+        if(events>=max_source_events)throw ParseLimit("SOURCE_EVENT_BUDGET_EXCEEDED");
+        ++events;
+    }
+};
+bool metadata_key(std::string_view key) {
+    for(const auto* name:{"cwd","workingDirectory","sessionId","session_id","title","aiTitle","customTitle",
+        "branch","gitBranch","agent","provider","project_path","project","id","call_id","tool_call_id","tool_use_id","name","tool_name",
+        "timestamp","time","created_at","createdAt"})
+        if(key==name)return true;
+    return false;
+}
+std::string context_string(const J& j,const char* key,std::string fallback={}) {
+    if(!j.is_object()||!j.contains(key)||j[key].is_null())return fallback;
+    if(!j[key].is_string())throw ParseLimit("JSON_METADATA_TYPE_REFUSED");
+    const auto& value=j[key].get_ref<const std::string&>();
+    if(value.size()>max_metadata_bytes)throw ParseLimit("JSON_METADATA_LIMIT_EXCEEDED");
+    return value;
+}
+// Bounded SAX validation runs BEFORE DOM construction, including JSONL records.
+// Counting keys and container/scalar nodes also bounds wide, tiny-value inputs.
+class InputGuard final:public nlohmann::json_sax<J> {
+    struct Frame {std::string key;bool metadata=false;std::size_t metadata_bytes=0;};
+    ParseBudget& budget_;std::vector<Frame> stack_;std::size_t nodes_=0;
+    bool metadata()const{return !stack_.empty()&&(stack_.back().metadata||metadata_key(stack_.back().key));}
+    void node(){if(++nodes_>max_json_nodes)throw ParseLimit("JSON_NODE_LIMIT_EXCEEDED");}
+    void bytes(std::size_t n) {
+        if(n>max_string_bytes)throw ParseLimit("JSON_STRING_LIMIT_EXCEEDED");
+        if(metadata()&&n>max_metadata_bytes)throw ParseLimit("JSON_METADATA_LIMIT_EXCEEDED");
+        for(auto& frame:stack_)if(frame.metadata) {
+            if(n>max_metadata_bytes-frame.metadata_bytes)throw ParseLimit("JSON_METADATA_LIMIT_EXCEEDED");
+            frame.metadata_bytes+=n;break;
+        }
+        budget_.account(n);
+    }
+    bool begin(){node();if(stack_.size()>=max_json_depth)throw ParseLimit("JSON_DEPTH_LIMIT_EXCEEDED");const auto meta=metadata();stack_.push_back({{},meta,0});return true;}
+    bool scalar(std::size_t n=1){node();bytes(n);return true;}
+public:
+    explicit InputGuard(ParseBudget& budget):budget_(budget){}
+    bool null()override{return scalar();}
+    bool boolean(bool)override{return scalar();}
+    bool number_integer(number_integer_t)override{return scalar(sizeof(number_integer_t));}
+    bool number_unsigned(number_unsigned_t)override{return scalar(sizeof(number_unsigned_t));}
+    bool number_float(number_float_t,const string_t&)override{return scalar(sizeof(number_float_t));}
+    bool string(string_t& value)override{node();bytes(value.size());return true;}
+    bool binary(binary_t&)override{throw ParseLimit("JSON_BINARY_REFUSED");}
+    bool start_object(std::size_t)override{return begin();}
+    bool end_object()override{stack_.pop_back();if(!stack_.empty())stack_.back().key.clear();return true;}
+    bool start_array(std::size_t)override{return begin();}
+    bool end_array()override{return end_object();}
+    bool key(string_t& value)override {
+        node();if(value.size()>max_metadata_bytes)throw ParseLimit("JSON_KEY_LIMIT_EXCEEDED");
+        // A previous member name must not taint the next member's key.
+        stack_.back().key.clear();bytes(value.size());stack_.back().key=value;return true;
+    }
+    bool parse_error(std::size_t,const std::string&,const nlohmann::detail::exception&)override{return false;}
+};
+J bounded_json(const std::string& bytes,ParseBudget& budget) {
+    InputGuard guard(budget);
+    if(!J::sax_parse(bytes,&guard))throw std::invalid_argument("JSON_DOCUMENT_INVALID");
+    return J::parse(bytes);
+}
 std::string str(const J& j, const char* key, std::string fallback = {}) {
     if (!j.is_object() || !j.contains(key) || j[key].is_null()) return fallback;
     return j[key].is_string() ? j[key].get<std::string>() : j[key].dump();
+}
+bool nonconversation(std::string type) {
+    std::transform(type.begin(),type.end(),type.begin(),[](unsigned char c){return char(c>='A'&&c<='Z'?c+32:c);});
+    for(const auto* name:{"operation","operations","telemetry","settings","stats","config","configuration","metrics"})if(type==name)return true;
+    return false;
 }
 fs::path source_absolute(const fs::path& raw) {
     if(raw.empty())throw std::invalid_argument("EMPTY_SOURCE_PATH");
@@ -45,6 +125,25 @@ std::string fingerprint(const ReadOnlyFile& file,std::uint64_t offset) {
     const auto n=static_cast<std::size_t>(std::min<std::uint64_t>(offset,4096));
     return sha256(file.read(0,n)+file.read(offset-n,n));
 }
+std::string budget_fingerprint(const ReadOnlyFile& file,std::uint64_t offset,const ParseBudget& budget) {
+    const auto counts=std::to_string(budget.events)+":"+std::to_string(budget.decoded);
+    return "limits-v1:"+counts+":"+sha256(fingerprint(file,offset)+"\n"+counts);
+}
+bool resume_budget(const ReadOnlyFile& file,const StreamCheckpoint& cp,ParseBudget& budget) {
+    const auto& value=cp.boundary_fingerprint;const std::string prefix="limits-v1:";
+    if(value.rfind(prefix,0)!=0)return false; // Old unbounded checkpoints are rebuilt once.
+    const auto first=value.find(':',prefix.size()),second=first==value.npos?value.npos:value.find(':',first+1);
+    if(first==value.npos||second==value.npos||value.size()-second-1!=64)return false;
+    const auto parse=[&](std::size_t begin,std::size_t end,std::size_t& target){
+        if(end<=begin||end-begin>20)return false;
+        const auto result=std::from_chars(value.data()+begin,value.data()+end,target);
+        return result.ec==std::errc()&&result.ptr==value.data()+end;
+    };
+    ParseBudget restored;
+    if(!parse(prefix.size(),first,restored.events)||!parse(first+1,second,restored.decoded)||
+       restored.events>max_source_events||restored.decoded>max_source_decoded_bytes||budget_fingerprint(file,cp.committed_offset,restored)!=value)return false;
+    budget=restored;return true;
+}
 std::string text_content(const J& v) {
     if(v.is_string()) return v.get<std::string>();
     if(v.is_array()) {
@@ -63,17 +162,35 @@ std::string text_content(const J& v) {
 std::string tool_output(const J& value){return value.is_object()?value.dump():text_content(value);}
 std::string explicit_status(const J& value) {
     auto status=str(value,"status");if(!status.empty())return status;
-    if(value.contains("is_error")&&value["is_error"].is_boolean()&&value["is_error"].get<bool>())return "error";
+    if(value.contains("is_error")&&value["is_error"].is_boolean())return value["is_error"].get<bool>()?"error":"success";
     for(const auto* key:{"success","ok"})if(value.contains(key)&&value[key].is_boolean())return value[key].get<bool>()?"success":"error";
     for(const auto* key:{"exit_code","exitCode"})if(value.contains(key)&&value[key].is_number_integer())return value[key].get<int>()==0?"success":"error";
     if(value.contains("error")&&!value["error"].is_null()&&value["error"]!=false&&value["error"]!="")return "error";
     return {};
 }
-std::string timestamp(const J& j) { return str(j,"timestamp",str(j,"time",str(j,"created_at"))); }
+std::string timestamp(const J& j) {
+    for(const auto* key:{"timestamp","time","created_at","createdAt"})if(j.contains(key)) {
+        const auto& value=j[key];
+        if(value.is_number_integer()) {
+            auto millis=value.get<std::int64_t>();
+            if(millis<0||millis>253402300799999LL)return value.dump();
+            const auto seconds=static_cast<std::time_t>(millis/1000);std::tm utc{};
+#ifdef _WIN32
+            if(gmtime_s(&utc,&seconds)!=0)return value.dump();
+#else
+            if(!gmtime_r(&seconds,&utc))return value.dump();
+#endif
+            std::ostringstream text;text<<std::put_time(&utc,"%Y-%m-%dT%H:%M:%S")<<'.'<<std::setfill('0')<<std::setw(3)<<(millis%1000)<<'Z';return text.str();
+        }
+        return str(j,key);
+    }
+    return {};
+}
 struct Parser {
     ImportBatch& b;
     fs::path file;
     const ReadOptions& o;
+    ParseBudget budget;
     SessionRecord current;
     std::map<std::string,std::size_t> session_indices;
     std::set<std::string> project_ids;
@@ -81,6 +198,10 @@ struct Parser {
     std::vector<PendingXml> xml_calls;
     Parser(ImportBatch& batch,fs::path p,const ReadOptions& opts):b(batch),file(std::move(p)),o(opts) {
         current.native_id=file.parent_path().filename().u8string();current.cwd=file.parent_path().u8string();
+        if(file.parent_path().filename()=="logs"&&file.parent_path().parent_path().filename()==".system_generated") {
+            const auto conversation=file.parent_path().parent_path().parent_path();
+            current.native_id=conversation.filename().u8string();current.cwd=conversation.u8string();
+        }
         if(o.checkpoint) {
             current.native_id=o.checkpoint->active_native_id;current.branch=o.checkpoint->active_branch;current.cwd=o.checkpoint->active_cwd;
             for(const auto& prior:o.prior_sessions)if(prior.source_id==b.source.id&&prior.native_id==current.native_id&&prior.branch==current.branch){current=prior;break;}
@@ -94,8 +215,8 @@ struct Parser {
         for(const auto& p:b.projects)project_ids.insert(p.id);
     }
     SessionRecord& session(const J& meta) {
-        const auto native=str(meta,"session_id",str(meta,"sessionId",current.native_id));
-        const auto branch=str(meta,"branch",current.branch);
+        const auto native=context_string(meta,"session_id",context_string(meta,"sessionId",current.native_id));
+        const auto branch=context_string(meta,"branch",context_string(meta,"gitBranch",current.branch));
         const auto sid=stable_id("session",b.source.id+"\n"+native+"\n"+branch);
         auto found=session_indices.find(sid);
         if(found==session_indices.end()) {
@@ -103,37 +224,54 @@ struct Parser {
             if(current.native_id==native&&current.branch==branch)next=current;
             for(const auto& prior:o.prior_sessions)if(prior.source_id==b.source.id&&prior.native_id==native&&prior.branch==branch){next=prior;break;}
             next.id=sid;next.source_id=b.source.id;next.native_id=native;next.branch=branch;
-            next.agent=str(meta,"agent",str(meta,"provider",b.source.agent));
-            next.title=str(meta,"title",next.title.empty()?native:next.title);
+            next.agent=context_string(meta,"agent",context_string(meta,"provider",b.source.agent));
+            next.title=context_string(meta,"title",context_string(meta,"aiTitle",next.title.empty()?native:next.title));
             next.source_path=file.u8string();next.imported=b.source.imported;
-            if(next.cwd.empty())next.cwd=file.parent_path().u8string();
+            if(next.cwd.empty())next.cwd=current.cwd.empty()?file.parent_path().u8string():current.cwd;
+            budget.account(next.native_id.size()+next.branch.size()+next.agent.size()+next.title.size()+next.cwd.size());
             session_indices[sid]=b.sessions.size();b.sessions.push_back(std::move(next));found=session_indices.find(sid);
         }
         auto& next=b.sessions[found->second];
-        next.cwd=str(meta,"cwd",str(meta,"project_path",str(meta,"project",next.cwd)));
+        next.agent=context_string(meta,"agent",context_string(meta,"provider",b.source.agent));
+        next.title=context_string(meta,"title",context_string(meta,"aiTitle",next.title));
+        next.cwd=context_string(meta,"cwd",context_string(meta,"project_path",context_string(meta,"project",next.cwd)));
         if(next.cwd.empty())next.cwd=file.parent_path().u8string();
         next.project_id=stable_id("project",next.cwd);
-        if(project_ids.insert(next.project_id).second)b.projects.push_back({next.project_id,fs::u8path(next.cwd).filename().u8string(),next.cwd});
+        if(project_ids.insert(next.project_id).second){budget.account(next.cwd.size());b.projects.push_back({next.project_id,fs::u8path(next.cwd).filename().u8string(),next.cwd});}
         current=next;return next;
     }
     void emit(const J& meta,std::uint64_t offset,const std::string& pointer,std::string role,
               std::string text={},std::string call={},std::string tool={},std::string arguments={},std::string status={}) {
+        budget.event();
         auto& s=session(meta);
+        // Charge repeated context copies as well as input decoding. A short
+        // message cannot amplify a 4 KiB cwd into an unbounded event vector.
+        budget.account(text.size()+call.size()+tool.size()+arguments.size()+status.size()+role.size()+s.cwd.size()+s.branch.size()+pointer.size());
         EventRecord e;
         e.session_id=s.id; e.branch=s.branch; e.role=std::move(role); e.text=std::move(text);
         e.call_id=std::move(call); e.tool_name=std::move(tool); e.arguments=std::move(arguments); e.status=std::move(status);
         e.cwd=s.cwd; e.timestamp=timestamp(meta); e.source_path=file.u8string(); e.source_offset=offset; e.json_pointer=pointer;
+        budget.account(e.timestamp.size());
         e.id=stable_id("event",s.id+"\n"+e.source_path+"\n"+std::to_string(offset)+"\n"+pointer+"\n"+e.role+"\n"+e.call_id);
         e.indexable= !((e.role=="tool" || e.role=="tool_call") && e.text.size()+e.arguments.size()>o.max_tool_index_bytes);
         b.events.push_back(std::move(e));
     }
     void parse(const J& row,std::uint64_t offset,std::string pointer={}) {
         if(!row.is_object()) throw std::invalid_argument("Record must be a JSON object");
+        if(row.contains("operation")||nonconversation(str(row,"type")))return;
         J j=row;
         const auto outer_type=str(row,"type");
+        if(outer_type=="session_meta"||outer_type=="response_item"||outer_type=="turn_context")b.source.agent="Codex CLI";
+        else if((outer_type=="user"||outer_type=="assistant")&&row.contains("message"))b.source.agent="Claude Code";
+        else if(row.contains("providerData")||row.contains("aiTitle"))b.source.agent="CodeBuddy";
+        // Metadata updates context, but never creates an empty conversation/turn.
+        if(row.contains("attachment")&&row["attachment"].is_object()) {
+            const auto snapshot=row["attachment"].value("snapshot",J::object());
+            if(snapshot.is_object())current.cwd=context_string(snapshot,"workingDirectory",current.cwd);
+        }
         if(outer_type=="session_meta") {
             auto meta=row.contains("payload")?row["payload"]:row;
-            meta["session_id"]=str(meta,"id",str(meta,"session_id",current.native_id));
+            meta["session_id"]=context_string(meta,"id",context_string(meta,"session_id",current.native_id));
             session(meta); return;
         }
         if((outer_type=="response_item" || outer_type=="event_msg" || outer_type=="turn_context") && row.contains("payload")) {
@@ -146,7 +284,7 @@ struct Parser {
             j=row["message"];
             pointer+="/message";
             j["role"]=outer_type;
-            for(auto key:{"session_id","sessionId","branch","timestamp","cwd"}) if(row.contains(key)) j[key]=row[key];
+            for(auto key:{"session_id","sessionId","branch","gitBranch","timestamp","cwd","aiTitle"}) if(row.contains(key)) j[key]=row[key];
         }
         auto type=str(j,"type"), role=str(j,"role");
         if(type=="function_call" || type=="custom_tool_call") {
@@ -163,7 +301,14 @@ struct Parser {
             if(j.contains("cwd")) session(j);
             if(role.empty()) return;
         }
-        if(role.empty()) { session(j); return; }
+        if(role.empty()) {
+            current.native_id=context_string(j,"session_id",context_string(j,"sessionId",current.native_id));
+            current.branch=context_string(j,"branch",context_string(j,"gitBranch",current.branch));
+            current.cwd=context_string(j,"cwd",current.cwd);current.title=context_string(j,"title",context_string(j,"aiTitle",current.title));
+            const auto id=stable_id("session",b.source.id+"\n"+current.native_id+"\n"+current.branch);
+            if(session_indices.count(id))session(j);
+            return;
+        }
         const auto content=j.value("content",j.value("text",J("")));
         if(role=="tool" || role=="function") {
             emit(j,offset,pointer,"tool",tool_output(content),str(j,"tool_call_id",str(j,"call_id",str(j,"id"))),
@@ -189,7 +334,9 @@ struct Parser {
         }
         // Anthropic user messages that only contain tool results are not real user turns.
         const bool event_text=type=="user_message"||type=="agent_message";
-        const auto text_status=role=="user"?(outer_type=="event_msg"?"native:event_msg":(outer_type=="response_item"?"native:response_item":"")):"";
+        auto text_status=role=="user"?(outer_type=="event_msg"?"native:event_msg":(outer_type=="response_item"?"native:response_item":"")):"";
+        if(role=="user"&&j.contains("providerData")&&j["providerData"].is_object()&&
+           j["providerData"].value("startsNewUserRequest",true)==false)text_status="native:continuation";
         if(!text.empty()||(role=="user"&&!has_tool_result))
             emit(j,offset,pointer+(event_text?"/message":(j.contains("content")?"/content":(j.contains("text")?"/text":""))),role,text,{},{},{},text_status);
         if(b.source.kind=="cline_task"&&role=="assistant") {
@@ -235,21 +382,35 @@ void init(ImportBatch& b,const fs::path& file,std::string kind,const ReadOptions
     b.source.parser_version=source_parser_version;
     b.source.id=source_record_id(b.source.kind,file);
     b.source.agent=b.source.kind=="cline_task"?"Cline":(b.source.kind=="copilot_export"?"GitHub Copilot":b.source.kind);
+    if(b.source.kind=="cli_jsonl"||b.source.kind=="generic_json")for(const auto& component:file) {
+        auto name=component.u8string();std::transform(name.begin(),name.end(),name.begin(),[](unsigned char c){return char(c>='A'&&c<='Z'?c+32:c);});
+        if(name==".claude")b.source.agent="Claude Code";
+        else if(name==".codex")b.source.agent="Codex CLI";
+        else if(name==".codebuddy")b.source.agent="CodeBuddy";
+        else if(name==".workbuddy"||name=="workbuddy")b.source.agent="WorkBuddy";
+        else if(name==".qoder"||name=="qoder-cn"||name=="com.qodercn.app.stable")b.source.agent="Qoder";
+    }
     b.source.imported=imported;b.existence_roots.push_back(fs::u8path(b.source.root));
     b.existence_roots.insert(b.existence_roots.end(),o.workspace_roots.begin(),o.workspace_roots.end());
 }
 ImportBatch jsonl(const fs::path& raw,const ReadOptions& o,std::string kind) {
     auto file=allowed(raw,o);ReadOnlyFile input(file,o.allow_unc);file=input.path();
     ImportBatch b;init(b,file,std::move(kind),o);b.expected_checkpoint=o.checkpoint;b.checkpoint_cas=true;
-    const auto ident=input.identity();b.assets.push_back({stable_id("asset",ident),file.u8string(),input.size()});std::uint64_t start=0;
+    const auto ident=input.identity();b.assets.push_back({stable_id("asset",ident),file.u8string(),input.size()});std::uint64_t start=0;ParseBudget prior_budget;
     if(o.checkpoint&&o.checkpoint->source_id==b.source.id&&o.checkpoint->parser_version==source_parser_version&&
        o.checkpoint->identity==ident&&input.size()>=o.checkpoint->committed_offset&&
-       o.checkpoint->boundary_fingerprint==fingerprint(input,o.checkpoint->committed_offset)) {
+       resume_budget(input,*o.checkpoint,prior_budget)) {
         start=o.checkpoint->committed_offset;b.incremental=true;
     }
     auto parser_options=o;
     if(!b.incremental){parser_options.prior_sessions.clear();parser_options.checkpoint.reset();}
     Parser parser(b,file,parser_options);
+    parser.budget=prior_budget;
+    const auto diagnose=[&](std::string message,std::uint64_t offset) {
+        if(b.diagnostics.size()>=10000)throw ParseLimit("SOURCE_DIAGNOSTIC_BUDGET_EXCEEDED");
+        parser.budget.account(file.u8string().size()+message.size());
+        b.diagnostics.push_back({file.u8string(),std::move(message),offset});
+    };
     std::string line;line.reserve(std::min<std::size_t>(o.max_record_bytes,64*1024));
     bool oversized=false;std::uint64_t pos=start,line_start=start,committed=start;
     const auto block_size=std::max<std::size_t>(1,std::min<std::size_t>(o.block_bytes,1024*1024));
@@ -258,29 +419,34 @@ ImportBatch jsonl(const fs::path& raw,const ReadOptions& o,std::string kind) {
         for(const auto c:block) {
             ++pos;
             if(c=='\n') {
-                if(oversized)b.diagnostics.push_back({file.u8string(),"RECORD_OVERSIZED: oversized JSONL record",line_start});
+                if(oversized)diagnose("RECORD_OVERSIZED: oversized JSONL record",line_start);
                 else if(!line.empty()&&line!="\r") {
                     const auto events=b.events.size(),sessions=b.sessions.size(),projects=b.projects.size();const auto context=parser.current;
-                    try{parser.parse(J::parse(line),line_start);}
-                    catch(const std::exception&){b.events.resize(events);b.sessions.resize(sessions);b.projects.resize(projects);parser.current=context;parser.reindex();b.diagnostics.push_back({file.u8string(),"RECORD_INVALID_JSON_OR_SCHEMA",line_start});}
+                    try{parser.parse(bounded_json(line,parser.budget),line_start);}
+                    catch(const ParseLimit&){throw;}
+                    catch(const std::bad_alloc&){throw;}
+                    catch(const std::exception&){b.events.resize(events);b.sessions.resize(sessions);b.projects.resize(projects);parser.current=context;parser.reindex();diagnose("RECORD_INVALID_JSON_OR_SCHEMA",line_start);}
                 }
                 line.clear();oversized=false;committed=pos;line_start=pos;
             } else if(!oversized) {
-                if(line.size()>=o.max_record_bytes){oversized=true;line.clear();}else line+=c;
+                if(line.size()>=std::min<std::size_t>(o.max_record_bytes,4*1024*1024)){oversized=true;line.clear();}else line+=c;
             }
         }
     }
-    if(pos!=committed)b.diagnostics.push_back({file.u8string(),"RECORD_INCOMPLETE_DEFERRED",committed});
-    b.checkpoint.source_path=file.u8string();b.checkpoint.identity=ident;b.checkpoint.boundary_fingerprint=fingerprint(input,committed);b.checkpoint.committed_offset=committed;
+    if(pos!=committed)diagnose("RECORD_INCOMPLETE_DEFERRED",committed);
+    if(!b.incremental&&b.sessions.empty()&&b.events.empty()&&b.diagnostics.empty())
+        diagnose("NO_READABLE_CONVERSATION: empty, metadata only, unsupported or encrypted JSONL",0);
+    b.checkpoint.source_path=file.u8string();b.checkpoint.identity=ident;b.checkpoint.boundary_fingerprint=budget_fingerprint(input,committed,parser.budget);b.checkpoint.committed_offset=committed;
     b.checkpoint.source_id=b.source.id;b.checkpoint.parser_version=source_parser_version;
     b.checkpoint.active_native_id=parser.current.native_id;b.checkpoint.active_branch=parser.current.branch;b.checkpoint.active_cwd=parser.current.cwd;
     b.checkpoint.observed_size=input.size();
     b.unchanged=b.incremental&&committed==start;input.verify_unchanged();return b;
 }
-J read_json(const fs::path& path,const ReadOptions& o,DirectoryAsset* asset=nullptr) {
+J read_json(const fs::path& path,const ReadOptions& o,DirectoryAsset* asset=nullptr,ParseBudget* source_budget=nullptr) {
     const auto file=allowed(path,o);ReadOnlyFile input(file,o.allow_unc);
-    if(input.size()>256ULL*1024*1024)throw std::runtime_error("JSON_DOCUMENT_TOO_LARGE");
-    try {auto result=J::parse(input.read(0,static_cast<std::size_t>(input.size())));input.verify_unchanged();if(asset)*asset={stable_id("asset",input.identity()),file.u8string(),input.size()};return result;}
+    if(input.size()>max_document_bytes)throw ParseLimit("JSON_DOCUMENT_SIZE_LIMIT_EXCEEDED");
+    ParseBudget local_budget;
+    try {auto result=bounded_json(input.read(0,static_cast<std::size_t>(input.size())),source_budget?*source_budget:local_budget);input.verify_unchanged();if(asset)*asset={stable_id("asset",input.identity()),file.u8string(),input.size()};return result;}
     catch(const J::exception&){throw std::runtime_error("JSON_DOCUMENT_INVALID");}
 }
 bool safe_regular(const fs::path& p) {
@@ -288,6 +454,10 @@ bool safe_regular(const fs::path& p) {
 }
 bool safe_directory(const fs::path& p) {
     validate_no_links(p,true);std::error_code ec;return fs::is_directory(fs::symlink_status(p,ec));
+}
+fs::path desktop_transcript(const fs::path& dir) {
+    if(safe_regular(dir/"transcript.jsonl"))return dir/"transcript.jsonl";
+    return dir/".system_generated"/"logs"/"transcript.jsonl";
 }
 class CliAdapter final:public ISourceAdapter {
 public:
@@ -298,11 +468,12 @@ public:
 class DesktopAdapter final:public ISourceAdapter {
 public:
     std::string kind()const override {return "desktop_session";}
-    bool accepts(const fs::path& p)const override {return safe_directory(p)&&safe_regular(p/"transcript.jsonl");}
+    bool accepts(const fs::path& p)const override {return safe_directory(p)&&safe_regular(desktop_transcript(p));}
     ImportBatch read(const fs::path& p,const ReadOptions& o)const override {
         const auto dir=allowed(p,o); auto options=o;
         options.authorized_root=o.authorized_root.empty()?dir:o.authorized_root;
-        auto b=jsonl(dir/"transcript.jsonl",options,kind());
+        auto b=jsonl(desktop_transcript(dir),options,kind());b.source.agent="Antigravity / Orca";
+        for(auto& s:b.sessions)s.agent=b.source.agent;
         b.inventory_refresh=true;b.assets.clear();
         std::set<std::string> seen;
         std::uint64_t total=0;
@@ -320,7 +491,10 @@ public:
                     refresh_existence(file,{dir});b.files.push_back(std::move(file));
                 }
                 entry.verify_unchanged();
-            } catch(const std::exception&) {b.diagnostics.push_back({it->path().u8string(),"INVENTORY_ENTRY_REFUSED",0});}
+            } catch(const std::exception&) {
+                it.disable_recursion_pending(); // In particular, never enter a refused NTFS junction.
+                b.diagnostics.push_back({it->path().u8string(),"INVENTORY_ENTRY_REFUSED",0});
+            }
         }
         if(b.incremental&&b.sessions.empty())b.sessions=o.prior_sessions;
         for(auto& session:b.sessions)session.logical_bytes=total;
@@ -335,7 +509,7 @@ public:
     }
     ImportBatch read(const fs::path& raw,const ReadOptions& o)const override {
         const auto file=allowed(safe_directory(raw)?raw/"api_conversation_history.json":raw,o);
-        ImportBatch b;init(b,file,kind(),o);DirectoryAsset asset;auto j=read_json(file,o,&asset);b.assets.push_back(asset);Parser parser(b,file,o);
+        ImportBatch b;init(b,file,kind(),o);Parser parser(b,file,o);DirectoryAsset asset;auto j=read_json(file,o,&asset,&parser.budget);b.assets.push_back(asset);
         const auto& rows=j.is_array()?j:j.at("messages");
         if(!rows.is_array()) throw std::invalid_argument("Cline history must be an array");
         for(std::size_t i=0;i<rows.size();++i) parser.parse(rows[i],0,"/"+std::to_string(i));
@@ -347,13 +521,16 @@ public:
     std::string kind()const override {return "copilot_export";}
     bool accepts(const fs::path& p)const override {
         if(!safe_regular(p) || p.extension()!=".json") return false;
-        try { const auto j=read_json(p,{});return j.is_object()&&(j.contains("requests")||j.contains("sessionId")||j.contains("messages")); }
+        // sessionId/messages is common to many native agents and is not proof
+        // of a VS Code export. Ambiguous legacy exports can be imported explicitly.
+        try { const auto j=read_json(p,{});return j.is_object()&&j.contains("requests"); }
+        catch(const ParseLimit&){throw;}
         catch(...) {return false;}
     }
     ImportBatch read(const fs::path& raw,const ReadOptions& o)const override {
-        const auto file=allowed(raw,o);ImportBatch b;init(b,file,kind(),o,true);DirectoryAsset asset;auto j=read_json(file,o,&asset);b.assets.push_back(asset);Parser parser(b,file,o);
-        parser.current.native_id=str(j,"sessionId",str(j,"session_id",file.stem().u8string()));
-        parser.current.title=str(j,"customTitle",str(j,"title",parser.current.native_id));
+        const auto file=allowed(raw,o);ImportBatch b;init(b,file,kind(),o,true);Parser parser(b,file,o);DirectoryAsset asset;auto j=read_json(file,o,&asset,&parser.budget);b.assets.push_back(asset);
+        parser.current.native_id=context_string(j,"sessionId",context_string(j,"session_id",file.stem().u8string()));
+        parser.current.title=context_string(j,"customTitle",context_string(j,"title",parser.current.native_id));
         if(j.contains("requests")) {
             const auto& rows=j.at("requests");
             if(!rows.is_array()) throw std::invalid_argument("Copilot requests must be an array");
@@ -369,11 +546,131 @@ public:
         return b;
     }
 };
+// Summaries retain their real JSON pointers and are labelled as summaries;
+// they never manufacture tool receipts or successful writes.
+std::string summary_text(const J& value,unsigned depth=0,std::size_t limit=max_string_bytes) {
+    if(depth>max_json_depth)throw ParseLimit("JSON_DEPTH_LIMIT_EXCEEDED");
+    if(value.is_string()) {
+        if(value.get_ref<const std::string&>().size()>limit)throw ParseLimit("JSON_METADATA_LIMIT_EXCEEDED");
+        return value.get<std::string>();
+    }
+    std::string out;
+    if(value.is_structured())for(const auto& child:value) {
+        auto text=summary_text(child,depth+1,limit);if(text.empty())continue;
+        if(text.size()+(out.empty()?0:1)>limit-out.size())throw ParseLimit("SUMMARY_TEXT_LIMIT_EXCEEDED");
+        if(!out.empty())out+='\n';
+        out+=text;
+    }
+    return out;
+}
+class DshAdapter final:public ISourceAdapter {
+public:
+    std::string kind()const override{return "dsh_session";}
+    bool accepts(const fs::path& p)const override {
+        if(!safe_regular(p)||p.extension()!=".json")return false;
+        try{const auto j=read_json(p,{});return j.contains("record")&&j["record"].is_object()&&j["record"].contains("rows")&&j["record"].contains("identity");}
+        catch(const ParseLimit&){throw;}
+        catch(...){return false;}
+    }
+    ImportBatch read(const fs::path& raw,const ReadOptions& o)const override {
+        const auto file=allowed(raw,o);ImportBatch b;init(b,file,kind(),o);b.source.agent="DeepSeek Harness (summary)";
+        Parser parser(b,file,o);DirectoryAsset asset;const auto j=read_json(file,o,&asset,&parser.budget);b.assets.push_back(asset);
+        const auto& record=j.at("record");const auto& rows=record.at("rows");const auto& identity=record.at("identity");
+        auto val=[&](const char* key){return rows.contains(key)&&rows[key].is_object()?rows[key].value("val",J()):J();};
+        J meta={{"session_id",context_string(identity,"id",file.stem().u8string())},{"title",summary_text(val("title"),0,max_metadata_bytes)},
+            {"cwd",summary_text(val("workingDirectory"),0,max_metadata_bytes)},{"createdAt",identity.value("createdAt",J())}};
+        if(str(meta,"cwd").empty())meta["cwd"]=context_string(identity,"cwd",file.parent_path().u8string());
+        parser.session(meta);
+        const auto goal=summary_text(val("goal")),outline=summary_text(val("turnOutline"));
+        if(!goal.empty())parser.emit(meta,0,"/record/rows/goal/val","summary",goal,{},{},{},"summary:goal");
+        if(!outline.empty())parser.emit(meta,0,"/record/rows/turnOutline/val","summary",outline,{},{},{},"summary:outline");
+        // Only actual message records can start a user turn; goals/outlines are metadata.
+        const auto messages=record.find("messages");
+        if(messages!=record.end()&&messages->is_array())for(std::size_t i=0;i<messages->size();++i)
+            parser.parse((*messages)[i],0,"/record/messages/"+std::to_string(i));
+        else b.diagnostics.push_back({file.u8string(),"SUMMARY_ONLY_NO_USER_MESSAGES",0});
+        return b;
+    }
+};
+enum class ConversationContainer { Envelope, Messages, Sessions, Session };
+bool message_record(const J& node) {
+    if(!node.is_object())return false;
+    const auto role=str(node,"role"),type=str(node,"type");
+    return ((role=="user"||role=="assistant"||role=="system"||role=="developer"||role=="tool"||role=="function")&&
+            (node.contains("content")||node.contains("text")))||
+        ((type=="user"||type=="assistant")&&node.contains("message"))||
+        type=="function_call"||type=="function_call_output";
+}
+std::string pointer_token(const std::string& key) {
+    std::string out;for(char c:key)out+=c=='~'?"~0":(c=='/'?"~1":std::string(1,c));return out;
+}
+// Only named conversation containers may be traversed. Settings/telemetry
+// subtrees are never searched for something that merely resembles a message.
+template<class Visitor>
+void walk_conversation(const J& node,const std::string& pointer,J context,ConversationContainer mode,const Visitor& visit,unsigned depth=0) {
+    if(depth>max_json_depth)throw ParseLimit("JSON_DEPTH_LIMIT_EXCEEDED");
+    if(node.is_object()&&(node.contains("operation")||nonconversation(str(node,"type"))))return;
+    if(mode==ConversationContainer::Sessions) {
+        if(node.is_object())for(auto it=node.begin();it!=node.end();++it) {
+            if(nonconversation(it.key())||!it.value().is_structured())continue;
+            auto next=context;next["session_id"]=it.key();
+            walk_conversation(it.value(),pointer+"/"+pointer_token(it.key()),std::move(next),ConversationContainer::Session,visit,depth+1);
+        }
+        else if(node.is_array())for(std::size_t i=0;i<node.size();++i)
+            walk_conversation(node[i],pointer+"/"+std::to_string(i),context,ConversationContainer::Session,visit,depth+1);
+        return;
+    }
+    if(node.is_array()) {
+        for(std::size_t i=0;i<node.size();++i)walk_conversation(node[i],pointer+"/"+std::to_string(i),context,ConversationContainer::Messages,visit,depth+1);
+        return;
+    }
+    if(!node.is_object())return;
+    for(const auto* key:{"sessionId","session_id","cwd","title","aiTitle","timestamp"})if(node.contains(key)&&!node[key].is_null()) {
+        if(std::string_view(key)=="timestamp"&&node[key].is_number_integer())context[key]=node[key];
+        else context[key]=context_string(node,key);
+    }
+    if(mode==ConversationContainer::Session)visit(node,pointer,context,true);
+    if(mode!=ConversationContainer::Envelope&&message_record(node)){visit(node,pointer,context,false);return;}
+    for(const auto* key:{"sessions","messages","message","history","conversation","conversations","turns"}) {
+        const auto it=node.find(key);if(it==node.end()||!it->is_structured())continue;
+        walk_conversation(*it,pointer+"/"+key,context,std::string_view(key)=="sessions"?ConversationContainer::Sessions:ConversationContainer::Messages,visit,depth+1);
+    }
+}
+bool conversation_json(const J& j) {
+    bool found=false;
+    walk_conversation(j,"",J::object(),ConversationContainer::Envelope,[&](const J&,const std::string&,const J&,bool session){if(!session)found=true;});
+    return found;
+}
+class JsonConversationAdapter final:public ISourceAdapter {
+    bool workbuddy_;
+public:
+    explicit JsonConversationAdapter(bool workbuddy):workbuddy_(workbuddy){}
+    std::string kind()const override{return workbuddy_?"workbuddy_history":"generic_json";}
+    bool accepts(const fs::path& p)const override {
+        if(!safe_regular(p)||p.extension()!=".json")return false;
+        if(workbuddy_)return p.filename()=="expert-history.json";
+        try{return conversation_json(read_json(p,{}));}catch(const ParseLimit&){throw;}catch(...){return false;}
+    }
+    ImportBatch read(const fs::path& raw,const ReadOptions& o)const override {
+        const auto file=allowed(raw,o);ImportBatch b;init(b,file,kind(),o);
+        if(workbuddy_)b.source.agent="WorkBuddy";
+        else if(b.source.agent==kind())b.source.agent="Generic JSON";
+        Parser parser(b,file,o);DirectoryAsset asset;const auto j=read_json(file,o,&asset,&parser.budget);b.assets.push_back(asset);
+        walk_conversation(j,"",J::object(),ConversationContainer::Envelope,[&](const J& node,const std::string& pointer,const J& context,bool session) {
+            if(session){if(workbuddy_)parser.session(context);return;}
+            auto row=node;for(auto it=context.begin();it!=context.end();++it)if(!row.contains(it.key()))row[it.key()]=it.value();
+            parser.parse(row,0,pointer);
+        });
+        if(b.events.empty())b.diagnostics.push_back({file.u8string(),"NO_READABLE_CONVERSATION: metadata only, unsupported or encrypted content",0});
+        return b;
+    }
+};
 struct Registration {
     Registration() {
         auto& r=AdapterRegistry::instance();
         r.add(std::make_unique<DesktopAdapter>());r.add(std::make_unique<ClineAdapter>());
-        r.add(std::make_unique<CopilotAdapter>());r.add(std::make_unique<CliAdapter>());
+        r.add(std::make_unique<DshAdapter>());r.add(std::make_unique<JsonConversationAdapter>(true));
+        r.add(std::make_unique<CopilotAdapter>());r.add(std::make_unique<JsonConversationAdapter>(false));r.add(std::make_unique<CliAdapter>());
     }
 } registration;
 }
@@ -395,9 +692,14 @@ std::vector<std::string> AdapterRegistry::kinds()const {
     std::vector<std::string> out;for(const auto& a:adapters_)out.push_back(a->kind());return out;
 }
 fs::path validate_source_path(const fs::path& path,const ReadOptions& options){return allowed(path,options);}
-std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptions& o) {
+std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptions& o,std::vector<Diagnostic>* diagnostics) {
     const auto root=allowed(raw,o);std::vector<SourceLocation> out;
-    if(safe_regular(root)){ReadOnlyFile verify(root,o.allow_unc);out.push_back({root,AdapterRegistry::instance().detect(root).kind()});return out;}
+    if(safe_regular(root)){
+        ReadOnlyFile verify(root,o.allow_unc);
+        try{out.push_back({root,AdapterRegistry::instance().detect(root).kind()});}
+        catch(const std::invalid_argument&){if(diagnostics)diagnostics->push_back({root.u8string(),"NO_READABLE_CONVERSATION: unsupported or encrypted file",0});}
+        return out;
+    }
     if(AdapterRegistry::instance().get("desktop_session").accepts(root)){out.push_back({root,"desktop_session"});return out;}
     for(auto it=fs::recursive_directory_iterator(root,fs::directory_options::skip_permission_denied);it!=fs::recursive_directory_iterator();++it) {
         const auto status=it->symlink_status();
@@ -412,7 +714,9 @@ std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptio
         try{ReadOnlyFile verify(path,o.allow_unc);out.push_back({path,AdapterRegistry::instance().detect(path).kind()});}
         catch(const std::invalid_argument&){}
     }
-    std::sort(out.begin(),out.end(),[](const auto& a,const auto& b){return a.path.u8string()<b.path.u8string();});return out;
+    std::sort(out.begin(),out.end(),[](const auto& a,const auto& b){return a.path.u8string()<b.path.u8string();});
+    if(out.empty()&&diagnostics)diagnostics->push_back({root.u8string(),"NO_READABLE_CONVERSATION: no readable session files; unsupported or encrypted stores are skipped",0});
+    return out;
 }
 ImportReport import_source(Store& store,const fs::path& raw,std::string kind,ReadOptions o) {
     const auto p=allowed(raw,o);
@@ -422,8 +726,10 @@ ImportReport import_source(Store& store,const fs::path& raw,std::string kind,Rea
     if(kind=="cline")kind="cline_task";
     if(kind=="desktop")kind="desktop_session";
     if(kind=="cli")kind="cli_jsonl";
+    if(kind=="dsh")kind="dsh_session";
+    if(kind=="workbuddy")kind="workbuddy_history";
     const auto& adapter=kind=="auto"?AdapterRegistry::instance().detect(p):AdapterRegistry::instance().get(kind);
-    const auto file=adapter.kind()=="desktop_session"?p/"transcript.jsonl":(adapter.kind()=="cline_task"&&safe_directory(p)?p/"api_conversation_history.json":p);
+    const auto file=adapter.kind()=="desktop_session"?desktop_transcript(p):(adapter.kind()=="cline_task"&&safe_directory(p)?p/"api_conversation_history.json":p);
     if(adapter.kind()=="cli_jsonl"||adapter.kind()=="desktop_session") {
         const auto sid=source_record_id(adapter.kind(),file);
         o.checkpoint=store.checkpoint(file.u8string(),sid,source_parser_version);
