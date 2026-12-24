@@ -17,6 +17,8 @@ public:
     std::string backend_label() const override;
     bool read_only_guard() const override;
     bool offline_mode() const override;
+    std::string theme_mode() override;
+    void set_theme_mode(std::string_view) override;
     std::vector<AgentSourceInfo> list_sources() override;
     std::vector<ProjectSummary> list_projects() override;
     std::uintmax_t total_logical_bytes() override;

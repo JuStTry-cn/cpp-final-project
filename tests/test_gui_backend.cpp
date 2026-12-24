@@ -25,6 +25,30 @@ void test_gui_backend(){
     const auto base=fs::temp_directory_path()/("agenttrace-backend-"+std::to_string(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
     fs::create_directory(base);
     struct Cleanup{fs::path p;~Cleanup(){std::error_code ec;fs::remove_all(p,ec);}}cleanup{base};
+    const auto theme_state=base/"theme-state";
+    {
+        RealGuiBackend backend(theme_state);check(backend.theme_mode()=="dark","default Obsidian theme");
+        backend.set_theme_mode("light");check(backend.theme_mode()=="light","live Studio theme");
+        const auto before=read(theme_state/"ui-settings.json");bool rejected=false;
+        try{backend.set_theme_mode("solarized");}catch(const std::invalid_argument&){rejected=true;}
+        check(rejected&&backend.theme_mode()=="light"&&read(theme_state/"ui-settings.json")==before,"invalid theme cannot mutate persisted settings");
+        check(backend.list_sources().empty(),"theme persistence never scans private sources");
+    }
+    {
+        RealGuiBackend backend(theme_state);check(backend.theme_mode()=="light","theme restored across backend restart");
+        const auto config=theme_state/"ui-settings.json",held=theme_state/"held-settings.json";
+        fs::rename(config,held);fs::create_directory(config);bool rejected=false;
+        try{backend.set_theme_mode("dark");}catch(const std::exception&){rejected=true;}
+        check(rejected&&backend.theme_mode()=="light","failed preference save restores live theme");
+        fs::remove(config);fs::rename(held,config);backend.set_theme_mode("dark");
+    }
+    {
+        RealGuiBackend backend(theme_state);check(backend.theme_mode()=="dark","return to dark persists");
+        auto settings=J::parse(read(theme_state/"ui-settings.json"));settings.erase("theme");
+        agenttrace::rules::save_state_document(theme_state,"ui-settings.json",settings.dump());
+    }
+    {RealGuiBackend backend(theme_state);check(backend.theme_mode()=="dark","legacy settings default to dark");}
+    {MockGuiBackend backend;backend.set_theme_mode("light");check(backend.theme_mode()=="light","demo theme changes only in memory");}
     const auto source=base/"source",state=base/"state",rules=base/"project",log=source/"transcript.jsonl",artifact=source/"artifacts"/"report.md";
     write(artifact,"synthetic report\n");write(source/"scratch"/"step.txt","synthetic process\n");
     std::vector<J> rows={
@@ -50,6 +74,7 @@ void test_gui_backend(){
         check(page1.keyword_hits[0].turn_id!=page2.keyword_hits[0].turn_id,"SearchQuery.offset must be honored");
         filters.query=u8"显";filters.offset=0;check(!backend.search(filters).ok,"NeedsScopeError must become UI feedback");
         const auto turn=backend.load_turn(page1.keyword_hits[0].turn_id);check(turn.ok&&!turn.conversation_log_path.empty(),"turn details");
+        check(std::any_of(turn.messages.begin(),turn.messages.end(),[](const auto& m){return m.role=="user"&&!m.text.empty();}),"role-separated reader preserves user text");
         check(!turn.candidate_artifacts.empty(),"candidate artifact");
         const auto key=turn.candidate_artifacts.front().file_key;
         auto evidence=backend.load_file_evidence(key,turn.turn_id);

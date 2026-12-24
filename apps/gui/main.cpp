@@ -3,6 +3,8 @@
 #include "agenttrace/rules.hpp"
 #include "real_backend.hpp"
 #include "gui_panels.hpp"
+#include "gui_theme.hpp"
+#include "agenttrace/store.hpp"
 #include <nlohmann/json.hpp>
 #include <chrono>
 #include <memory>
@@ -10,6 +12,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <d3d11.h>
+#include <dwmapi.h>
 #include <wrl/client.h>
 #include <imgui.h>
 #include <imgui_impl_win32.h>
@@ -17,6 +20,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -25,7 +29,14 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 namespace {
 using Microsoft::WRL::ComPtr;
 constexpr wchar_t window_class[] = L"AgentTraceDesktop";
-constexpr ImU32 panel = IM_COL32(24, 36, 57, 255);
+namespace theme=agenttrace::gui::theme;
+void titlebar_theme(HWND hwnd,bool light) {
+    const BOOL dark=light?FALSE:TRUE;
+    if(FAILED(DwmSetWindowAttribute(hwnd,20,&dark,sizeof(dark))))
+        (void)DwmSetWindowAttribute(hwnd,19,&dark,sizeof(dark));
+    const COLORREF caption=light?RGB(255,255,255):RGB(19,22,28);
+    (void)DwmSetWindowAttribute(hwnd,35,&caption,sizeof(caption));
+}
 
 LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
     if (ImGui_ImplWin32_WndProcHandler(hwnd, message, w, l)) return 1;
@@ -69,9 +80,8 @@ struct Graphics {
         }
         return false;
     }
-    // The smoke window is hidden. Read only our own back buffer, not the desktop.
-    // Require bright text pixels as well as the dark background, not just Present().
-    bool has_content() const {
+    // Inspect only our own hidden back buffer with theme-relative contrast.
+    bool has_content(const std::filesystem::path& dump = {}) const {
         ComPtr<ID3D11Texture2D> source, staging;
         if (FAILED(swap->GetBuffer(0, IID_PPV_ARGS(source.GetAddressOf())))) return false;
         D3D11_TEXTURE2D_DESC desc{};
@@ -84,17 +94,39 @@ struct Graphics {
         context->CopyResource(staging.Get(), source.Get());
         D3D11_MAPPED_SUBRESOURCE map{};
         if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) return false;
-        unsigned bright = 0, dark = 0;
+        struct Unmap { ID3D11DeviceContext* c; ID3D11Texture2D* t; ~Unmap(){c->Unmap(t,0);} } unmap{context.Get(),staging.Get()};
+        const auto luminance=[](unsigned r,unsigned g,unsigned b){return (r*54+g*183+b*19)/256;};
+        const auto canvas=theme::palette().canvas;
+        const auto base=luminance(canvas&255,(canvas>>8)&255,(canvas>>16)&255);
+        std::uint64_t contrasted=0,background=0;unsigned low=255,high=0;
         for (UINT y = 0; y < desc.Height; ++y) {
             const auto* row = static_cast<const unsigned char*>(map.pData) + y * map.RowPitch;
             for (UINT x = 0; x < desc.Width; ++x) {
-                const auto green = row[4 * x + 1];
-                if (green > 180) ++bright;
-                if (green < 60) ++dark;
+                const auto value=luminance(row[4*x],row[4*x+1],row[4*x+2]);
+                const auto distance=value>base?value-base:base-value;
+                if(distance>60)++contrasted;
+                if(distance<20)++background;
+                low=std::min(low,value);high=std::max(high,value);
             }
         }
-        context->Unmap(staging.Get(), 0);
-        return bright > 100 && dark > 100;
+        if(contrasted<100||background<std::uint64_t(desc.Width)*desc.Height/20||high-low<80)return false;
+        if(dump.empty())return true;
+        HANDLE output=CreateFileW(dump.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+        if(output==INVALID_HANDLE_VALUE)throw std::runtime_error("BMP_TARGET_EXISTS_OR_UNAVAILABLE");
+        struct Close {HANDLE h;~Close(){CloseHandle(h);}}close{output};
+        const auto write=[&](const void* data,DWORD length){DWORD n=0;if(!WriteFile(output,data,length,&n,nullptr)||n!=length)throw std::runtime_error("BMP_WRITE_FAILED");};
+        BITMAPFILEHEADER header{};BITMAPINFOHEADER info{};const auto row_bytes=desc.Width*4;
+        info.biSize=sizeof(info);info.biWidth=static_cast<LONG>(desc.Width);info.biHeight=static_cast<LONG>(desc.Height);
+        info.biPlanes=1;info.biBitCount=32;info.biCompression=BI_RGB;info.biSizeImage=row_bytes*desc.Height;
+        header.bfType=0x4D42;header.bfOffBits=sizeof(header)+sizeof(info);header.bfSize=header.bfOffBits+info.biSizeImage;
+        write(&header,sizeof(header));write(&info,sizeof(info));std::vector<unsigned char> bgra(row_bytes);
+        for(UINT y=desc.Height;y>0;--y){
+            const auto* row=static_cast<const unsigned char*>(map.pData)+(y-1)*map.RowPitch;
+            for(UINT x=0;x<desc.Width;++x){bgra[4*x]=row[4*x+2];bgra[4*x+1]=row[4*x+1];bgra[4*x+2]=row[4*x];bgra[4*x+3]=255;}
+            write(bgra.data(),row_bytes);
+        }
+        if(!FlushFileBuffers(output))throw std::runtime_error("BMP_FLUSH_FAILED");
+        return true;
     }
     bool resize(UINT w, UINT h) {
         if (view && width == w && height == h) return true;
@@ -112,7 +144,24 @@ struct Graphics {
 // Keep ranges and TTF bytes alive until ImGui destroys the font atlas.
 struct Fonts {
     ImVector<ImWchar> ranges;
-    std::vector<char> data;
+    std::map<std::wstring,std::vector<char>> files;
+    std::filesystem::path folder;
+    void* bytes(const wchar_t* name,int& length) {
+        auto& data=files[name];
+        if(data.empty()){
+            std::ifstream input(folder/name,std::ios::binary|std::ios::ate);const auto size=input.tellg();
+            if(size<=0||size>64*1024*1024)return nullptr;
+            data.resize(static_cast<std::size_t>(size));
+            if(!input.seekg(0).read(data.data(),size)){data.clear();return nullptr;}
+        }
+        length=static_cast<int>(data.size());return data.data();
+    }
+    ImFont* add(const wchar_t* name,float size,const ImWchar* glyphs,bool merge=false) {
+        int length=0;void* data=bytes(name,length);if(!data)return nullptr;
+        ImFontConfig config;config.FontDataOwnedByAtlas=false;config.FontNo=0;
+        config.OversampleH=2;config.OversampleV=1;config.MergeMode=merge;
+        return ImGui::GetIO().Fonts->AddFontFromMemoryTTF(data,length,size,&config,glyphs);
+    }
     bool load(float scale) {
         auto& atlas = *ImGui::GetIO().Fonts;
         ImFontGlyphRangesBuilder builder;
@@ -120,31 +169,20 @@ struct Fonts {
         builder.AddText(u8"离线只读本地工作台项目与来源全部会话对文件证据检索关键词输入轮次载入已启用未选择目录等待接入桌面插件导出命令行存储路径原始位置过程候选产物操作类型写成功失败仅读取仅提及安全自检通过内数据库欢迎使用不扫描任何个人记录版本复制准备就绪条视图将显示在这里暂无当前阶段功能测试中文显卡硬件软件渲染");
         builder.AddText(agenttrace::gui::ui_extra_glyphs());
         builder.AddText(agenttrace::gui::real_backend_glyphs());
-        builder.BuildRanges(&ranges);
-        wchar_t folder[MAX_PATH]{};
-        if (FAILED(SHGetFolderPathW(nullptr, CSIDL_FONTS, nullptr, SHGFP_TYPE_CURRENT, folder))) return false;
-        for (const auto* name : {L"msyh.ttc", L"simhei.ttf", L"simsun.ttc", L"Deng.ttf"}) {
-            std::ifstream file(std::filesystem::path(folder) / name, std::ios::binary | std::ios::ate);
-            const auto length = file.tellg();
-            if (length <= 0 || length > 64 * 1024 * 1024) continue;
-            data.resize(static_cast<size_t>(length));
-            if (!file.seekg(0).read(data.data(), length)) continue;
-            ImFontConfig cfg;
-            cfg.FontDataOwnedByAtlas = false;
-            cfg.FontNo = 0;
-            cfg.OversampleH = cfg.OversampleV = 1;
-            ImFont* font = atlas.AddFontFromMemoryTTF(data.data(), static_cast<int>(data.size()),
-                                                      17 * scale, &cfg, ranges.Data);
-            if (font && atlas.Build() && font->FindGlyphNoFallback(L'中') && font->FindGlyphNoFallback(L'文') &&
-                font->FindGlyphNoFallback(L'源')) {
-                bool complete = true;
-                const auto text = agenttrace::to_utf16(std::string(agenttrace::gui::ui_extra_glyphs()) + agenttrace::gui::real_backend_glyphs());
-                for (char16_t c : text) if (c > 32 && !font->FindGlyphNoFallback(static_cast<ImWchar>(c))) complete = false;
-                if (complete) return true;
-            }
-            atlas.Clear();
-        }
-        return false;
+        builder.AddText(u8"● · → USER ASSISTANT 深色主题 浅色主题");builder.BuildRanges(&ranges);
+        wchar_t path[MAX_PATH]{};
+        if(FAILED(SHGetFolderPathW(nullptr,CSIDL_FONTS,nullptr,SHGFP_TYPE_CURRENT,path)))return false;
+        folder=path;const wchar_t* body=L"msyh.ttc";int length=0;if(!bytes(body,length))return false;
+        const auto* heading=bytes(L"msyhbd.ttc",length)?L"msyhbd.ttc":body;
+        theme::fonts.body=add(body,15.5f*scale,ranges.Data);theme::fonts.heading=add(heading,18.5f*scale,ranges.Data);
+        theme::fonts.small=add(body,13.f*scale,ranges.Data);static const ImWchar ascii[]{0x20,0x7E,0};
+        theme::fonts.mono=add(L"consola.ttf",14.f*scale,ascii);
+        if(!theme::fonts.mono||!add(body,14.f*scale,ranges.Data,true))return false;
+        if(!theme::fonts.body||!theme::fonts.heading||!theme::fonts.small||!atlas.Build())return false;
+        const auto text=agenttrace::to_utf16(std::string(agenttrace::gui::ui_extra_glyphs())+agenttrace::gui::real_backend_glyphs()+u8"● · →");
+        for(auto* font:{theme::fonts.body,theme::fonts.heading,theme::fonts.small,theme::fonts.mono})
+            for(char16_t c:text)if(c>32&&!font->FindGlyphNoFallback(static_cast<ImWchar>(c)))return false;
+        ImGui::GetIO().FontDefault=theme::fonts.body;return true;
     }
 };
 
@@ -165,10 +203,18 @@ struct Ui {
         if (ImGui::GetCurrentContext()) ImGui::DestroyContext();
     }
 };
-int run(HWND window, bool smoke, bool force_warp, bool demo, const std::filesystem::path& state) {
+int run(HWND window, bool smoke, bool force_warp, bool demo, const std::filesystem::path& state,
+        const std::string& initial_theme,const std::filesystem::path& dump) {
     std::unique_ptr<agenttrace::gui::IGuiBackend> backend;
     if (demo) backend = std::make_unique<agenttrace::gui::MockGuiBackend>();
     else backend = std::make_unique<agenttrace::gui::RealGuiBackend>(state);
+    if(!initial_theme.empty())backend->set_theme_mode(initial_theme);
+    if(!dump.empty()) {
+        agenttrace::ProtectedRoots roots;
+        if(const auto* real=dynamic_cast<agenttrace::gui::RealGuiBackend*>(backend.get()))
+            roots=agenttrace::Store::inspect_protected_roots(real->state_directory()/"index.sqlite3");
+        agenttrace::validate_export_path(dump,roots);
+    }
     agenttrace::gui::GuiPanels panels(backend.get());
     Graphics graphics;
     if (!graphics.create(window, force_warp)) return 10;
@@ -181,12 +227,7 @@ int run(HWND window, bool smoke, bool force_warp, bool demo, const std::filesyst
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     const float scale = std::clamp(ImGui_ImplWin32_GetDpiScaleForHwnd(window), 1.f, 2.f);
     if (!ui.fonts.load(scale)) return 11;
-    auto& style = ImGui::GetStyle();
-    style.WindowPadding = {20, 18}; style.ItemSpacing = {12, 10}; style.FramePadding = {12, 9};
-    style.ChildRounding = 9; style.FrameRounding = 6; style.ScaleAllSizes(scale);
-    style.Colors[ImGuiCol_WindowBg] = ImGui::ColorConvertU32ToFloat4(IM_COL32(14, 23, 39, 255));
-    style.Colors[ImGuiCol_ChildBg] = ImGui::ColorConvertU32ToFloat4(panel);
-    style.Colors[ImGuiCol_Button] = ImGui::ColorConvertU32ToFloat4(IM_COL32(32, 93, 112, 255));
+    auto applied_theme=backend->theme_mode();theme::apply(applied_theme,scale);titlebar_theme(window,theme::light);
     ui.platform = ImGui_ImplWin32_Init(window);
     if (!ui.platform) return 12;
     ui.renderer = ImGui_ImplDX11_Init(graphics.device.Get(), graphics.context.Get());
@@ -201,23 +242,27 @@ int run(HWND window, bool smoke, bool force_warp, bool demo, const std::filesyst
         if (IsIconic(window)) { WaitMessage(); continue; }
         RECT r{}; GetClientRect(window, &r);
         if (!graphics.resize(r.right, r.bottom)) return 15;
+        const auto current_theme=backend->theme_mode();
+        if(current_theme!=applied_theme){applied_theme=current_theme;theme::apply(applied_theme,scale);titlebar_theme(window,theme::light);}
         ImGui_ImplDX11_NewFrame(); ImGui_ImplWin32_NewFrame(); ImGui::NewFrame();
         workspace(panels, window);
         ImGui::Render();
         auto* draw = ImGui::GetDrawData();
         if (!draw || draw->TotalVtxCount == 0) return 16;
-        const float clear[]{.06f, .09f, .15f, 1};
+        const auto canvas=ImGui::ColorConvertU32ToFloat4(theme::palette().canvas);
+        const float clear[]{canvas.x,canvas.y,canvas.z,1};
         graphics.context->OMSetRenderTargets(1, graphics.view.GetAddressOf(), nullptr);
         graphics.context->ClearRenderTargetView(graphics.view.Get(), clear);
         ImGui_ImplDX11_RenderDrawData(draw);
-        if (smoke && !graphics.has_content()) return 19;
+        if (smoke && !graphics.has_content(dump)) return 19;
         const HRESULT hr = graphics.swap->Present(1, 0);
         if (FAILED(hr) || FAILED(graphics.device->GetDeviceRemovedReason())) return 17;
         if (smoke) {
             if (const auto* real = dynamic_cast<agenttrace::gui::RealGuiBackend*>(backend.get())) {
                 const nlohmann::json report = {{"backend", "real"}, {"warp", graphics.warp},
                     {"vertices", draw->TotalVtxCount}, {"all_ui_glyphs", true}, {"back_buffer_pixels", true},
-                    {"width", graphics.width}, {"height", graphics.height}};
+                    {"width", graphics.width}, {"height", graphics.height},{"theme",applied_theme},
+                    {"font_stack",4},{"theme_colors",ImGuiCol_COUNT}};
                 agenttrace::rules::save_state_document(real->state_directory(), "smoke.json", report.dump(2));
             }
             return 0;
@@ -232,15 +277,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return 2;
     bool smoke = false, warp = false, demo = false;
-    std::filesystem::path state;
+    std::filesystem::path state,dump;
+    std::string initial_theme;
     for (int i = 1; i < argc; ++i) {
         if (std::wstring_view(argv[i]) == L"--smoke") smoke = true;
         else if (std::wstring_view(argv[i]) == L"--warp") warp = true;
         else if (std::wstring_view(argv[i]) == L"--demo") demo = true;
         else if (std::wstring_view(argv[i]) == L"--state-dir" && i + 1 < argc) state = argv[++i];
+        else if(std::wstring_view(argv[i])==L"--dump-bmp"&&i+1<argc)dump=argv[++i];
+        else if(std::wstring_view(argv[i])==L"--theme"&&i+1<argc) {
+            const std::wstring_view mode=argv[++i];
+            if(mode!=L"dark"&&mode!=L"light"){LocalFree(argv);return 2;}
+            initial_theme=mode==L"light"?"light":"dark";
+        }
         else { LocalFree(argv); return 2; }
     }
     LocalFree(argv);
+    if(!dump.empty()&&!smoke)return 2;
     bool owned_smoke_state = false;
     if (smoke && !demo && state.empty()) {
         state = std::filesystem::temp_directory_path() / ("AgentTrace-GuiSmoke-" +
@@ -269,12 +322,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (!wc.hIcon || !RegisterClassW(&wc)) return 3;
     const auto scale = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY));
     HWND window = CreateWindowExW(0, window_class, L"AgentTrace", WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, std::min(int(1120 * scale), GetSystemMetrics(SM_CXSCREEN)),
-        std::min(int(740 * scale), GetSystemMetrics(SM_CYSCREEN)), nullptr, nullptr, instance, nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, std::min(int(1560 * scale), GetSystemMetrics(SM_CXSCREEN)),
+        std::min(int(960 * scale), GetSystemMetrics(SM_CYSCREEN)-40), nullptr, nullptr, instance, nullptr);
     if (!window) return 4;
     int result = 18;
     std::string detail;
-    try { result = run(window, smoke, warp, demo, state); }
+    try { result = run(window, smoke, warp, demo, state,initial_theme,dump); }
     catch (const std::exception& e) { result = 20; detail = e.what(); }
     catch (...) { result = 20; }
     DestroyWindow(window);

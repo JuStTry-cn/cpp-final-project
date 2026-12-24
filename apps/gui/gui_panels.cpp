@@ -1,6 +1,7 @@
 #include "gui_panels.hpp"
 
 #include "imgui.h"
+#include "gui_theme.hpp"
 #include "win_dialogs.hpp"
 
 #include <algorithm>
@@ -18,39 +19,14 @@
 namespace agenttrace::gui {
 namespace {
 
-constexpr ImU32 col_ink = IM_COL32(232, 239, 251, 255);
-constexpr ImU32 col_muted = IM_COL32(153, 173, 201, 255);
-constexpr ImU32 col_dim = IM_COL32(108, 128, 158, 255);
-constexpr ImU32 col_mint = IM_COL32(92, 222, 199, 255);
-constexpr ImU32 col_blue = IM_COL32(137, 182, 255, 255);
-constexpr ImU32 col_amber = IM_COL32(242, 189, 105, 255);
-constexpr ImU32 col_rose = IM_COL32(246, 143, 152, 255);
-constexpr ImU32 col_panel = IM_COL32(21, 33, 54, 255);
-constexpr ImU32 col_panel_deep = IM_COL32(12, 21, 36, 255);
-constexpr ImU32 col_border = IM_COL32(48, 68, 99, 255);
-constexpr ImU32 col_selected = IM_COL32(38, 75, 108, 255);
-constexpr ImU32 col_hover = IM_COL32(33, 57, 86, 255);
-constexpr ImU32 col_primary = IM_COL32(40, 130, 148, 255);
-constexpr ImU32 col_primary_hover = IM_COL32(54, 155, 172, 255);
-constexpr ImU32 col_primary_active = IM_COL32(32, 108, 126, 255);
-constexpr ImU32 col_secondary = IM_COL32(38, 58, 88, 255);
-constexpr ImU32 col_secondary_hover = IM_COL32(52, 78, 116, 255);
-constexpr ImU32 col_secondary_active = IM_COL32(31, 48, 74, 255);
-constexpr ImU32 col_danger = IM_COL32(120, 48, 62, 255);
-constexpr ImU32 col_danger_hover = IM_COL32(152, 62, 78, 255);
-constexpr ImU32 col_danger_active = IM_COL32(96, 38, 50, 255);
-constexpr ImU32 col_add_bg = IM_COL32(22, 78, 58, 255);
-constexpr ImU32 col_add_fg = IM_COL32(170, 242, 200, 255);
-constexpr ImU32 col_del_bg = IM_COL32(88, 35, 45, 255);
-constexpr ImU32 col_del_fg = IM_COL32(255, 180, 186, 255);
-constexpr ImU32 col_meta_bg = IM_COL32(24, 41, 68, 255);
+const theme::Tokens& palette(){return theme::palette();}
 
 ImU32 with_alpha(ImU32 color, int alpha) {
     return (color & 0x00FFFFFFu) | (static_cast<ImU32>(alpha & 0xFF) << 24);
 }
 
 float ui_scale() {
-    return ImGui::GetFontSize() / 17.0f;
+    return theme::scale;
 }
 
 void text_color(ImU32 color, const char* text) {
@@ -213,95 +189,87 @@ void draw_text_elided(ImDrawList* draw_list, const ImVec2& pos, ImU32 color, con
     draw_list->AddText(pos, color, shown.c_str());
 }
 
-ImVec2 draw_badge_at(ImDrawList* draw_list, const ImVec2& pos, const char* label, ImU32 color) {
+ImVec2 draw_badge_at(ImDrawList* draw_list, const ImVec2& pos, const char* label, ImU32 color,ImFont* override_font=nullptr) {
+    theme::FontScope font(override_font?override_font:theme::fonts.small);
     const ImVec2 text_size = ImGui::CalcTextSize(label);
     const float s = ui_scale();
     const ImVec2 pad(6.0f * s, 2.0f * s);
     const ImVec2 size(text_size.x + pad.x * 2.0f, text_size.y + pad.y * 2.0f);
-    draw_list->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), with_alpha(color, 42),
+    draw_list->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), theme::pill_background(color),
                              size.y * 0.45f);
-    draw_list->AddRect(pos, ImVec2(pos.x + size.x, pos.y + size.y), with_alpha(color, 110),
-                       size.y * 0.45f, 0, 1.0f);
     draw_list->AddText(ImVec2(pos.x + pad.x, pos.y + pad.y), color, label);
     return size;
 }
 
-void badge(const char* label, ImU32 color) {
+void badge(const char* label, ImU32 color,ImFont* font=nullptr) {
     const ImVec2 pos = ImGui::GetCursorScreenPos();
-    const ImVec2 size = draw_badge_at(ImGui::GetWindowDrawList(), pos, label, color);
+    const ImVec2 size = draw_badge_at(ImGui::GetWindowDrawList(), pos, label, color,font);
     ImGui::Dummy(size);
 }
 
 ImU32 source_color(AgentSourceKind kind) {
     switch (kind) {
-    case AgentSourceKind::desktop_ide: return col_blue;
-    case AgentSourceKind::vscode_plugin: return col_mint;
-    case AgentSourceKind::cli: return col_amber;
-    case AgentSourceKind::manual_import: return col_muted;
+    case AgentSourceKind::desktop_ide: return palette().blue;
+    case AgentSourceKind::vscode_plugin: return palette().green;
+    case AgentSourceKind::cli: return palette().amber;
+    case AgentSourceKind::manual_import: return palette().sub;
     }
-    return col_muted;
+    return palette().sub;
 }
 
 ImU32 evidence_color(EvidenceStatus status) {
     switch (status) {
-    case EvidenceStatus::write_success: return col_mint;
-    case EvidenceStatus::write_failed: return col_rose;
-    case EvidenceStatus::read_only: return col_muted;
-    case EvidenceStatus::mention_only: return col_blue;
-    case EvidenceStatus::unknown: return col_amber;
+    case EvidenceStatus::write_success: return palette().green;
+    case EvidenceStatus::write_failed: return palette().red;
+    case EvidenceStatus::read_only: return palette().sub;
+    case EvidenceStatus::mention_only: return palette().blue;
+    case EvidenceStatus::unknown: return palette().amber;
     }
-    return col_amber;
+    return palette().amber;
 }
 
 ImU32 existence_color(DiskExistence existence) {
     switch (existence) {
-    case DiskExistence::exists: return col_mint;
-    case DiskExistence::missing: return col_rose;
-    case DiskExistence::unknown: return col_amber;
+    case DiskExistence::exists: return palette().green;
+    case DiskExistence::missing: return palette().red;
+    case DiskExistence::unknown: return palette().amber;
     }
-    return col_amber;
+    return palette().amber;
 }
 
 ImU32 tag_color(ManualTag tag) {
     switch (tag) {
-    case ManualTag::none: return col_muted;
-    case ManualTag::intermediate: return col_amber;
-    case ManualTag::final_deliverable: return col_mint;
+    case ManualTag::none: return palette().sub;
+    case ManualTag::intermediate: return palette().amber;
+    case ManualTag::final_deliverable: return palette().green;
     }
-    return col_muted;
+    return palette().sub;
 }
 
 ImU32 drift_color(RuleDriftStatus drift) {
     switch (drift) {
-    case RuleDriftStatus::in_sync: return col_mint;
-    case RuleDriftStatus::drifted: return col_amber;
-    case RuleDriftStatus::missing: return col_blue;
-    case RuleDriftStatus::unsupported: return col_muted;
+    case RuleDriftStatus::in_sync: return palette().green;
+    case RuleDriftStatus::drifted: return palette().amber;
+    case RuleDriftStatus::missing: return palette().blue;
+    case RuleDriftStatus::unsupported: return palette().sub;
     }
-    return col_muted;
+    return palette().sub;
 }
 
 ImU32 stage_color(RuleSyncStage stage) {
     switch (stage) {
-    case RuleSyncStage::idle: return col_muted;
-    case RuleSyncStage::preview_ready: return col_blue;
-    case RuleSyncStage::applied: return col_mint;
-    case RuleSyncStage::rolled_back: return col_blue;
-    case RuleSyncStage::failed: return col_rose;
+    case RuleSyncStage::idle: return palette().sub;
+    case RuleSyncStage::preview_ready: return palette().blue;
+    case RuleSyncStage::applied: return palette().green;
+    case RuleSyncStage::rolled_back: return palette().blue;
+    case RuleSyncStage::failed: return palette().red;
     }
-    return col_muted;
+    return palette().sub;
 }
 
 void section_title(const char* title) {
-    const float s = ui_scale();
-    const float line_height = ImGui::GetTextLineHeight();
-    const ImVec2 pos = ImGui::GetCursorScreenPos();
-    ImGui::GetWindowDrawList()->AddRectFilled(
-        ImVec2(pos.x, pos.y + line_height * 0.12f),
-        ImVec2(pos.x + 3.0f * s, pos.y + line_height * 0.88f), col_mint, 1.5f * s);
-    ImGui::Indent(9.0f * s);
-    text_color(col_ink, title);
-    ImGui::Unindent(9.0f * s);
+    theme::FontScope font(theme::fonts.heading);
+    text_color(palette().ink, title);
 }
 
 bool styled_button(const char* label, ImU32 base, ImU32 hovered, ImU32 active, bool enabled = true) {
@@ -316,15 +284,19 @@ bool styled_button(const char* label, ImU32 base, ImU32 hovered, ImU32 active, b
 }
 
 bool primary_button(const char* label, bool enabled = true) {
-    return styled_button(label, col_primary, col_primary_hover, col_primary_active, enabled);
+    ImGui::PushStyleColor(ImGuiCol_Text,palette().on_accent);
+    const auto pressed=styled_button(label, palette().accent, palette().accent_hover, palette().accent_active, enabled);
+    ImGui::PopStyleColor();return pressed;
 }
 
 bool secondary_button(const char* label, bool enabled = true) {
-    return styled_button(label, col_secondary, col_secondary_hover, col_secondary_active, enabled);
+    return styled_button(label, palette().elevated, palette().hover, palette().selected, enabled);
 }
 
 bool danger_button(const char* label, bool enabled = true) {
-    return styled_button(label, col_danger, col_danger_hover, col_danger_active, enabled);
+    ImGui::PushStyleColor(ImGuiCol_Text,palette().red);
+    const auto pressed=styled_button(label, palette().red_bg, palette().diff_del, palette().red_bg, enabled);
+    ImGui::PopStyleColor();return pressed;
 }
 
 bool small_secondary_button(const char* label, bool enabled = true) {
@@ -338,10 +310,12 @@ bool small_secondary_button(const char* label, bool enabled = true) {
 bool chip_button(const char* label, bool active, ImU32 color) {
     const float s = ui_scale();
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(9.0f * s, 4.0f * s));
-    const ImU32 base = active ? with_alpha(color, 140) : col_secondary;
-    const ImU32 hovered = active ? with_alpha(color, 175) : col_secondary_hover;
-    const ImU32 pressed = active ? with_alpha(color, 195) : col_secondary_active;
+    const ImU32 base = active ? palette().selected : palette().elevated;
+    const ImU32 hovered = palette().hover;
+    const ImU32 pressed = palette().selected;
+    ImGui::PushStyleColor(ImGuiCol_Text,active?color:palette().sub);
     const bool clicked = styled_button(label, base, hovered, pressed, true);
+    ImGui::PopStyleColor();
     ImGui::PopStyleVar();
     return clicked;
 }
@@ -371,13 +345,14 @@ void draw_highlighted_text(ImDrawList* draw_list, const ImVec2& pos, ImU32 color
     draw_list->AddRectFilled(ImVec2(cursor.x - 1.0f, cursor.y - 1.0f),
                              ImVec2(cursor.x + match_width + 1.0f,
                                     cursor.y + ImGui::GetTextLineHeight() + 1.0f),
-                             with_alpha(col_amber, 96), 2.0f);
-    draw_list->AddText(cursor, col_ink, matched.c_str());
+                             with_alpha(palette().amber, 96), 2.0f);
+    draw_list->AddText(cursor, palette().ink, matched.c_str());
     cursor.x += match_width;
     if (!suffix.empty()) draw_list->AddText(cursor, color, suffix.c_str());
 }
 
 void draw_diff_rows(const std::vector<DiffLine>& lines) {
+    theme::FontScope font(theme::fonts.mono);
     const float s = ui_scale();
     const float line_height = ImGui::GetTextLineHeight();
     const float row_height = line_height + 4.0f * s;
@@ -390,7 +365,7 @@ void draw_diff_rows(const std::vector<DiffLine>& lines) {
         if (line.kind == DiffLineKind::added) marker = "+ ";
         else if (line.kind == DiffLineKind::removed) marker = "- ";
         std::string text = std::string(marker) + escape_visible_text(line.text);
-        max_width = std::max(max_width, ImGui::CalcTextSize(text.c_str()).x + 20.0f * s);
+        max_width = std::max(max_width, ImGui::CalcTextSize(text.c_str()).x + 120.0f * s);
         shown.push_back(std::move(text));
     }
     float viewport_width = ImGui::GetContentRegionAvail().x;
@@ -399,24 +374,24 @@ void draw_diff_rows(const std::vector<DiffLine>& lines) {
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
     for (std::size_t i = 0; i < lines.size(); ++i) {
         const DiffLine& line = lines[i];
-        ImU32 foreground = col_muted;
+        ImU32 foreground = palette().sub;
         ImU32 background = 0;
         switch (line.kind) {
         case DiffLineKind::added:
-            foreground = col_add_fg;
-            background = col_add_bg;
+            foreground = palette().green;
+            background = palette().diff_add;
             break;
         case DiffLineKind::removed:
-            foreground = col_del_fg;
-            background = col_del_bg;
+            foreground = palette().red;
+            background = palette().diff_del;
             break;
         case DiffLineKind::context:
-            foreground = col_muted;
+            foreground = palette().sub;
             background = 0;
             break;
         case DiffLineKind::meta:
-            foreground = col_blue;
-            background = col_meta_bg;
+            foreground = palette().blue;
+            background = palette().blue_bg;
             break;
         }
         const ImVec2 row_pos = ImGui::GetCursorScreenPos();
@@ -425,56 +400,17 @@ void draw_diff_rows(const std::vector<DiffLine>& lines) {
                                      ImVec2(row_pos.x + content_width, row_pos.y + row_height),
                                      background);
         }
-        draw_list->AddText(ImVec2(row_pos.x + 8.0f * s, row_pos.y + 2.0f * s), foreground,
+        const auto gutter=line.kind==DiffLineKind::added?palette().green_bg:(line.kind==DiffLineKind::removed?palette().red_bg:palette().elevated);
+        draw_list->AddRectFilled(row_pos,ImVec2(row_pos.x+96*s,row_pos.y+row_height),gutter);
+        draw_list->AddText(ImVec2(row_pos.x+6*s,row_pos.y+2*s),palette().muted,line.old_line_no.c_str());
+        draw_list->AddText(ImVec2(row_pos.x+50*s,row_pos.y+2*s),palette().muted,line.new_line_no.c_str());
+        draw_list->AddLine(ImVec2(row_pos.x+96*s,row_pos.y),ImVec2(row_pos.x+96*s,row_pos.y+row_height),palette().border);
+        draw_list->AddText(ImVec2(row_pos.x + 108.0f * s, row_pos.y + 2.0f * s), foreground,
                            shown[i].c_str());
         ImGui::Dummy(ImVec2(content_width, row_height));
     }
     ImGui::PopStyleVar();
 }
-
-struct PanelStyle {
-    int color_count = 0;
-
-    void push_color(ImGuiCol index, ImU32 color) {
-        ImGui::PushStyleColor(index, color);
-        ++color_count;
-    }
-
-    PanelStyle() {
-        push_color(ImGuiCol_FrameBg, IM_COL32(16, 27, 46, 255));
-        push_color(ImGuiCol_FrameBgHovered, IM_COL32(25, 42, 68, 255));
-        push_color(ImGuiCol_FrameBgActive, IM_COL32(31, 52, 82, 255));
-        push_color(ImGuiCol_Border, col_border);
-        push_color(ImGuiCol_Header, col_selected);
-        push_color(ImGuiCol_HeaderHovered, IM_COL32(42, 80, 116, 255));
-        push_color(ImGuiCol_HeaderActive, IM_COL32(46, 92, 130, 255));
-        push_color(ImGuiCol_TableHeaderBg, IM_COL32(27, 42, 66, 255));
-        push_color(ImGuiCol_TableRowBg, IM_COL32(20, 32, 52, 255));
-        push_color(ImGuiCol_TableRowBgAlt, IM_COL32(24, 37, 60, 255));
-        push_color(ImGuiCol_TableBorderStrong, col_border);
-        push_color(ImGuiCol_TableBorderLight, IM_COL32(38, 55, 82, 255));
-        push_color(ImGuiCol_Button, col_secondary);
-        push_color(ImGuiCol_ButtonHovered, col_secondary_hover);
-        push_color(ImGuiCol_ButtonActive, col_secondary_active);
-        push_color(ImGuiCol_TextDisabled, col_dim);
-        push_color(ImGuiCol_CheckMark, col_mint);
-        push_color(ImGuiCol_PopupBg, IM_COL32(18, 30, 49, 250));
-        push_color(ImGuiCol_ModalWindowDimBg, IM_COL32(6, 12, 22, 175));
-        push_color(ImGuiCol_Separator, IM_COL32(43, 62, 91, 255));
-        push_color(ImGuiCol_ScrollbarBg, IM_COL32(14, 24, 40, 255));
-        push_color(ImGuiCol_ScrollbarGrab, IM_COL32(52, 76, 108, 255));
-        push_color(ImGuiCol_ScrollbarGrabHovered, IM_COL32(68, 98, 136, 255));
-        push_color(ImGuiCol_ScrollbarGrabActive, IM_COL32(80, 116, 158, 255));
-        push_color(ImGuiCol_TitleBgActive, IM_COL32(26, 43, 70, 255));
-    }
-
-    ~PanelStyle() {
-        if (color_count > 0) ImGui::PopStyleColor(color_count);
-    }
-
-    PanelStyle(const PanelStyle&) = delete;
-    PanelStyle& operator=(const PanelStyle&) = delete;
-};
 
 } // namespace
 
@@ -492,7 +428,8 @@ const char* ui_extra_glyphs() noexcept {
         u8"络统绪续维编缺网置职联聚能脚脱自至致色节英范草获落行补表被装要覆规视览言警计认讨议记论设访证评识"
         u8"词译试话询该详误说请诺读调责败贴资赖走起跑跨路车转轮软载辑输边过运近返进连述追退选逐通逻遵部配采"
         u8"重量钥钮链错键长闭问间队附除随雅零需静非靠面顶项顺须预题验骤骨黑鼠（），：；？"
-        u8"探测本机目录候选授权并扫描所选默认全部不勾选仅检查目录是否存在确认后读取会话适配器不可用取消暂无候选";
+        u8"探测本机目录候选授权并扫描所选默认全部不勾选仅检查目录是否存在确认后读取会话适配器不可用取消暂无候选"
+        u8"深色主题浅色主题导入重扫时间线命中轮次打开位置复制整轮脱敏导出存放路径详情完整记录用户助手新增新建受管区块来源分布逻辑体积概览本地索引●·→";
 }
 
 struct GuiPanels::Impl {
@@ -618,6 +555,7 @@ struct GuiPanels::Impl {
             notify_toolbar(false, u8"读取后端状态失败：未知异常");
         }
         reload_all();
+        for(const auto& session:results.sessions)if(!session.preview_turn_id.empty()){select_turn(session.preview_turn_id,true);break;}
         loaded = true;
     }
 
@@ -1114,7 +1052,7 @@ struct GuiPanels::Impl {
         const ImVec2 min = ImGui::GetItemRectMin();
         const ImVec2 max = ImGui::GetItemRectMax();
         ImGui::GetWindowDrawList()->AddRect(ImVec2(min.x + 1.0f, min.y + 1.0f),
-                                            ImVec2(max.x - 1.0f, max.y - 1.0f), col_border, 8.0f * ui_scale(),
+                                            ImVec2(max.x - 1.0f, max.y - 1.0f), palette().border, 8.0f * ui_scale(),
                                             0, 1.0f);
     }
 
@@ -1122,148 +1060,74 @@ struct GuiPanels::Impl {
         const float s = ui_scale();
         ImGui::Dummy(ImVec2(0.0f, 22.0f * s));
         ImGui::Indent(8.0f * s);
-        text_color(col_ink, title);
+        text_color(palette().ink, title);
         ImGui::Spacing();
-        wrapped_text(col_muted, body);
+        wrapped_text(palette().sub, body);
         ImGui::Unindent(8.0f * s);
     }
 
     void draw_main_tab(const char* label, int tab_index) {
-        const float s = ui_scale();
-        const bool active = active_tab == tab_index;
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(15.0f * s, 8.0f * s));
-        ImGui::PushStyleColor(ImGuiCol_Button, active ? col_primary : col_secondary);
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, active ? col_primary_hover : col_secondary_hover);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, active ? col_primary_active : col_secondary_active);
-        const bool pressed = ImGui::Button(label);
-        ImGui::PopStyleColor(3);
-        ImGui::PopStyleVar();
-        if (active) {
-            const ImVec2 min = ImGui::GetItemRectMin();
-            const ImVec2 max = ImGui::GetItemRectMax();
-            ImGui::GetWindowDrawList()->AddRectFilled(
-                ImVec2(min.x + 4.0f * s, max.y - 3.0f * s), ImVec2(max.x - 4.0f * s, max.y),
-                col_mint, 1.5f * s);
-        }
-        if (pressed && active_tab != tab_index) active_tab = tab_index;
+        if(chip_button(label,active_tab==tab_index,palette().accent_ink))active_tab=tab_index;
     }
+
 
     // -----------------------------------------------------------------------
     // Top bar
     // -----------------------------------------------------------------------
 
     void draw_top_bar() {
-        const float s = ui_scale();
-        ImGuiStyle& style = ImGui::GetStyle();
-
-        text_color(col_mint, "AgentTrace");
-        ImGui::SameLine(0.0f, 6.0f * s);
-        text_color(col_dim, "/");
-        ImGui::SameLine(0.0f, 6.0f * s);
-        text_color(col_ink, u8"本地工作台");
-        ImGui::SameLine(0.0f, 10.0f * s);
-        text_color_str(col_dim, backend_label_cache);
-
-        const char* guard_label = u8"源目录只读";
-        const char* offline_label = u8"零网络";
-        const float guard_w = ImGui::CalcTextSize(guard_label).x + 12.0f * s;
-        const float offline_w = ImGui::CalcTextSize(offline_label).x + 12.0f * s;
-        const float right_w = guard_w + offline_w + 8.0f * s;
-        const float window_width = ImGui::GetWindowWidth();
-        const float target_x = window_width - style.WindowPadding.x - right_w;
-        if (target_x > 120.0f * s) {
-            ImGui::SameLine(target_x);
-            badge(guard_label, read_only_guard_cache ? col_mint : col_amber);
-            ImGui::SameLine(0.0f, 8.0f * s);
-            badge(offline_label, offline_cache ? col_blue : col_amber);
-        } else {
-            ImGui::SameLine(0.0f, 8.0f * s);
-            badge(guard_label, read_only_guard_cache ? col_mint : col_amber);
-            ImGui::SameLine(0.0f, 6.0f * s);
-            badge(offline_label, offline_cache ? col_blue : col_amber);
-        }
-
-        ImGui::Spacing();
-        if (secondary_button(u8"探测本机 Agent")) {
-            const auto result = guarded([this]() {
-                agent_candidates = backend->probe_agent_directories();
-                for (auto& candidate : agent_candidates) candidate.selected = false;
-                request_agent_probe = true;
-                return ActionResult{true, {}};
-            });
-            if (!result.ok) notify_toolbar(false, result.message);
-        }
-        ImGui::SameLine();
-        if (secondary_button(u8"添加授权目录")) {
-            const win::DialogResult picked =
-                win::pick_folder(owner_hwnd, u8"选择要授权只读访问的会话根目录");
-            if (picked.ok) {
-                const ActionResult result = guarded([this, &picked]() {
-                    return backend->add_authorized_directory(picked.path_utf8);
-                });
-                if (result.ok) reload_all();
-                notify_toolbar(result.ok, result.message);
-            } else if (!picked.cancelled) {
-                notify_toolbar(false, picked.message);
+        const float s=ui_scale();const auto origin=ImGui::GetCursorScreenPos();
+        auto* draw=ImGui::GetWindowDrawList();
+        draw->AddRectFilled(origin,ImVec2(origin.x+28*s,origin.y+28*s),palette().accent,7*s);
+        draw->AddText(theme::fonts.heading,18.5f*s,ImVec2(origin.x+7*s,origin.y+2*s),palette().on_accent,"A");
+        ImGui::Dummy(ImVec2(28*s,30*s));ImGui::SameLine(0,9*s);
+        {theme::FontScope font(theme::fonts.heading);text_color(palette().ink,"AgentTrace");}
+        ImGui::SameLine(0,22*s);
+        draw_main_tab(u8"会话检索与产物溯源",0);ImGui::SameLine(0,4*s);
+        draw_main_tab(u8"RuleSync 规则统一管理",1);
+        const float actions_width=520*s;
+        if(ImGui::GetWindowWidth()-actions_width-14*s>ImGui::GetItemRectMax().x-ImGui::GetWindowPos().x+8*s)ImGui::SameLine(ImGui::GetWindowWidth()-actions_width-14*s);
+        else ImGui::Spacing();
+        {
+            theme::FontScope font(theme::fonts.small);
+            if(primary_button(u8"探测本机 Agent")) {
+                const auto result=guarded([this](){agent_candidates=backend->probe_agent_directories();for(auto& c:agent_candidates)c.selected=false;request_agent_probe=true;return ActionResult{true,{}};});
+                if(!result.ok)notify_toolbar(false,result.message);
             }
-        }
-        ImGui::SameLine();
-        if (secondary_button(u8"手动导入 JSON/目录")) {
-            ImGui::OpenPopup("##import_popup");
-        }
-        if (ImGui::BeginPopup("##import_popup")) {
-            if (ImGui::MenuItem(u8"选择 JSON 会话文件...")) {
-                const win::DialogResult picked =
-                    win::pick_open_json(owner_hwnd, u8"选择要只读导入的 JSON 会话文件");
-                if (picked.ok) {
-                    const ActionResult result = guarded([this, &picked]() {
-                        return backend->import_path(picked.path_utf8);
-                    });
-                    if (result.ok) reload_all();
-                    notify_toolbar(result.ok, result.message);
-                } else if (!picked.cancelled) {
-                    notify_toolbar(false, picked.message);
+            ImGui::SameLine(0,6*s);
+            if(secondary_button(u8"导入"))ImGui::OpenPopup("##import_popup");
+            if(ImGui::BeginPopup("##import_popup")) {
+                if(ImGui::MenuItem(u8"添加授权目录...")) {
+                    const auto picked=win::pick_folder(owner_hwnd,u8"选择要授权只读访问的会话根目录");
+                    if(picked.ok){const auto result=guarded([&](){return backend->add_authorized_directory(picked.path_utf8);});if(result.ok)reload_all();notify_toolbar(result.ok,result.message);}
+                    else if(!picked.cancelled)notify_toolbar(false,picked.message);
                 }
-                ImGui::CloseCurrentPopup();
-            }
-            if (ImGui::MenuItem(u8"选择会话或导出目录...")) {
-                const win::DialogResult picked =
-                    win::pick_folder(owner_hwnd, u8"选择要只读导入的会话或导出目录");
-                if (picked.ok) {
-                    const ActionResult result = guarded([this, &picked]() {
-                        return backend->import_path(picked.path_utf8);
-                    });
-                    if (result.ok) reload_all();
-                    notify_toolbar(result.ok, result.message);
-                } else if (!picked.cancelled) {
-                    notify_toolbar(false, picked.message);
+                if(ImGui::MenuItem(u8"选择 JSON 会话文件...")) {
+                    const auto picked=win::pick_open_json(owner_hwnd,u8"选择要只读导入的 JSON 会话文件");
+                    if(picked.ok){const auto result=guarded([&](){return backend->import_path(picked.path_utf8);});if(result.ok)reload_all();notify_toolbar(result.ok,result.message);}
+                    else if(!picked.cancelled)notify_toolbar(false,picked.message);
                 }
-                ImGui::CloseCurrentPopup();
+                if(ImGui::MenuItem(u8"选择会话或导出目录...")) {
+                    const auto picked=win::pick_folder(owner_hwnd,u8"选择要只读导入的会话或导出目录");
+                    if(picked.ok){const auto result=guarded([&](){return backend->import_path(picked.path_utf8);});if(result.ok)reload_all();notify_toolbar(result.ok,result.message);}
+                    else if(!picked.cancelled)notify_toolbar(false,picked.message);
+                }
+                ImGui::EndPopup();
             }
-            ImGui::EndPopup();
-        }
-        ImGui::SameLine();
-        if (secondary_button(u8"重新扫描索引")) {
-            const ActionResult result = guarded([this]() { return backend->rebuild_index(); });
-            if (result.ok) reload_all();
-            notify_toolbar(result.ok, result.message);
-        }
-        if (!toolbar_notice.empty() && !toolbar_notice_error) {
-            const float remaining = ImGui::GetContentRegionAvail().x;
-            if (remaining > 40.0f * s) {
-                ImGui::SameLine(0.0f, 10.0f * s);
-                text_color_str(col_mint, fit_text(toolbar_notice, remaining));
+            ImGui::SameLine(0,6*s);
+            if(secondary_button(u8"重扫")){const auto result=guarded([&](){return backend->rebuild_index();});if(result.ok)reload_all();notify_toolbar(result.ok,result.message);}
+            ImGui::SameLine(0,6*s);
+            if(secondary_button(theme::light?u8"深色":u8"浅色")) {
+                const auto result=guarded([&](){backend->set_theme_mode(theme::light?"dark":"light");return ActionResult{true,{}};});
+                if(!result.ok)notify_toolbar(false,result.message);
             }
+            if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",theme::light?u8"深色主题 / Obsidian Dark":u8"浅色主题 / Studio Light");
+            ImGui::SameLine(0,10*s);
+            badge(u8"● 源目录只读 · 零网络",read_only_guard_cache&&offline_cache?palette().green:palette().amber);
         }
-
-        ImGui::Spacing();
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * s, 6.0f * s));
-        draw_main_tab(u8"会话检索与产物溯源", 0);
-        ImGui::SameLine();
-        draw_main_tab(u8"RuleSync 规则统一管理", 1);
-        ImGui::PopStyleVar();
-        ImGui::Spacing();
+        ImGui::Spacing();ImGui::Separator();ImGui::Spacing();
     }
+
 
     void draw_error_banner() {
         std::string banner;
@@ -1276,11 +1140,11 @@ struct GuiPanels::Impl {
         const float s = ui_scale();
         const ImVec2 start = ImGui::GetCursorScreenPos();
         ImGui::Indent(10.0f * s);
-        wrapped_str(col_rose, u8"错误：" + banner);
+        wrapped_str(palette().red, u8"错误：" + banner);
         const ImVec2 end = ImGui::GetItemRectMax();
         ImGui::Unindent(10.0f * s);
         ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(start.x, start.y + 1.0f * s),
-                                                  ImVec2(start.x + 3.0f * s, end.y), col_rose,
+                                                  ImVec2(start.x + 3.0f * s, end.y), palette().red,
                                                   1.5f * s);
         ImGui::Spacing();
     }
@@ -1290,116 +1154,63 @@ struct GuiPanels::Impl {
     // -----------------------------------------------------------------------
 
     void draw_trace_tab() {
-        const float spacing = ImGui::GetStyle().ItemSpacing.x;
-        const ImVec2 available = ImGui::GetContentRegionAvail();
-        const float left_width = available.x * 0.22f;
-        const float middle_width = available.x * 0.38f;
-        float right_width = available.x - left_width - middle_width - spacing * 2.0f;
-        if (right_width < 200.0f) right_width = 200.0f;
-        const float height = available.y;
-
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * ui_scale(), 12.0f * ui_scale()));
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, col_panel);
-        ImGui::BeginChild("##trace_left", ImVec2(left_width, height),
-                          ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
-        draw_left_panel();
-        ImGui::EndChild();
-        ImGui::SameLine();
-        ImGui::BeginChild("##trace_middle", ImVec2(middle_width, height),
-                          ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
-        draw_middle_panel();
-        ImGui::EndChild();
-        ImGui::SameLine();
-        ImGui::BeginChild("##trace_right", ImVec2(right_width, height),
-                          ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
-        draw_right_panel();
-        ImGui::EndChild();
-        ImGui::PopStyleColor();
-        ImGui::PopStyleVar();
+        const float s=ui_scale();const auto available=ImGui::GetContentRegionAvail();
+        const float left=std::min(216*s,available.x*.18f),middle=available.x*.32f,right=available.x-left-middle-2*s;
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,ImVec2(s,0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(14*s,14*s));
+        const auto child=[&](const char* id,float width,ImU32 color,auto paint) {
+            ImGui::PushStyleColor(ImGuiCol_ChildBg,color);
+            ImGui::BeginChild(id,ImVec2(width,available.y),ImGuiChildFlags_AlwaysUseWindowPadding);
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,ImVec2(8*s,8*s));paint();ImGui::PopStyleVar();ImGui::EndChild();ImGui::PopStyleColor();
+        };
+        child("##trace_left",left,palette().sidebar,[&](){draw_left_panel();});
+        const auto a=ImGui::GetItemRectMax();ImGui::GetWindowDrawList()->AddLine(ImVec2(a.x,a.y-available.y),a,palette().border);
+        ImGui::SameLine(0,s);child("##trace_middle",middle,palette().canvas,[&](){draw_middle_panel();});
+        const auto b=ImGui::GetItemRectMax();ImGui::GetWindowDrawList()->AddLine(ImVec2(b.x,b.y-available.y),b,palette().border);
+        ImGui::SameLine(0,s);child("##trace_right",right,palette().surface,[&](){draw_right_panel();});
+        ImGui::PopStyleVar(2);
     }
 
-    void draw_project_row(int index, const char* title, std::size_t sessions, std::uintmax_t bytes) {
-        const float s = ui_scale();
-        const float line_height = ImGui::GetTextLineHeight();
-        const float row_height = line_height * 2.0f + 12.0f * s;
-        const ImVec2 pos = ImGui::GetCursorScreenPos();
-        const float width = ImGui::GetContentRegionAvail().x;
-        const bool selected = selected_project == index;
 
-        ImGui::PushID(index + 2);
-        const bool clicked = ImGui::Selectable("##project_row", selected, 0, ImVec2(width, row_height));
-        ImGui::PopID();
-
-        ImDrawList* draw_list = ImGui::GetWindowDrawList();
-        if (selected) {
-            draw_list->AddRectFilled(pos, ImVec2(pos.x + 3.0f * s, pos.y + row_height), col_mint,
-                                     1.5f * s);
-        }
-        const float text_x = pos.x + (selected ? 10.0f * s : 8.0f * s);
-        const float text_width = width - (text_x - pos.x) - 4.0f * s;
-        draw_text_elided(draw_list, ImVec2(text_x, pos.y + 4.0f * s), col_ink, title, text_width);
-        const std::string meta =
-            std::to_string(sessions) + u8" 个会话 / " + format_bytes(bytes);
-        draw_text_elided(draw_list, ImVec2(text_x, pos.y + line_height + 7.0f * s), col_muted, meta,
-                         text_width);
-        if (clicked) {
-            selected_project = index;
-            run_search();
-        }
+    void draw_project_row(int index,const char* title,std::size_t sessions,std::uintmax_t bytes) {
+        const float s=ui_scale();const auto pos=ImGui::GetCursorScreenPos();const auto width=ImGui::GetContentRegionAvail().x;
+        const bool selected=selected_project==index;auto* draw=ImGui::GetWindowDrawList();
+        ImGui::PushID(index+2);const bool clicked=ImGui::InvisibleButton("##project_row",ImVec2(width,53*s));ImGui::PopID();
+        if(selected||ImGui::IsItemHovered())draw->AddRectFilled(pos,ImVec2(pos.x+width,pos.y+53*s),selected?palette().selected:palette().hover,7*s);
+        if(selected)draw->AddRectFilled(ImVec2(pos.x,pos.y+8*s),ImVec2(pos.x+3*s,pos.y+45*s),palette().accent,1.5f*s);
+        draw_text_elided(draw,ImVec2(pos.x+11*s,pos.y+7*s),selected?palette().accent_ink:palette().ink,title,width-46*s);
+        {theme::FontScope font(theme::fonts.small);draw_text_elided(draw,ImVec2(pos.x+11*s,pos.y+29*s),palette().muted,format_bytes(bytes),width-20*s);}
+        draw_badge_at(draw,ImVec2(pos.x+width-34*s,pos.y+6*s),std::to_string(sessions).c_str(),selected?palette().accent_ink:palette().sub);
+        if(clicked){selected_project=index;run_search();}
     }
 
     void draw_left_panel() {
-        const float s = ui_scale();
-        section_title(u8"项目");
-        ImGui::Spacing();
-
-        std::size_t total_sessions = 0;
-        std::uintmax_t total_bytes = 0;
-        for (const auto& project : projects) {
-            total_sessions += project.session_count;
+        const float s=ui_scale();section_title(u8"项目");ImGui::Spacing();
+        std::size_t sessions=0;for(const auto& project:projects)sessions+=project.session_count;
+        const auto bytes=backend->total_logical_bytes();draw_project_row(-1,u8"全部项目",sessions,bytes);
+        for(std::size_t i=0;i<projects.size();++i)draw_project_row(static_cast<int>(i),projects[i].name.c_str(),projects[i].session_count,projects[i].bytes);
+        ImGui::Spacing();ImGui::Separator();ImGui::Spacing();section_title(u8"Agent 来源");ImGui::Spacing();
+        for(int i=0;i<agent_source_kind_count;++i){
+            const auto kind=static_cast<AgentSourceKind>(i);ImGui::PushID(i);
+            if(ImGui::Checkbox("##source",&filter_allow[i]))run_search();
+            ImGui::SameLine(0,9*s);
+            const auto pos=ImGui::GetCursorScreenPos();ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(pos.x+3*s,pos.y+9*s),3*s,source_color(kind));
+            ImGui::Dummy(ImVec2(10*s,18*s));ImGui::SameLine(0,4*s);text_color(palette().sub,agent_source_label(kind));ImGui::PopID();
         }
-        total_bytes = backend->total_logical_bytes();
-        draw_project_row(-1, u8"全部项目", total_sessions, total_bytes);
-        for (std::size_t index = 0; index < projects.size(); ++index) {
-            const ProjectSummary& project = projects[index];
-            draw_project_row(static_cast<int>(index), project.name.c_str(), project.session_count,
-                             project.bytes);
-        }
-
-        ImGui::Spacing();
-        ImGui::Separator();
-        ImGui::Spacing();
-        section_title(u8"Agent 来源筛选");
-        ImGui::Spacing();
-
-        for (int kind_index = 0; kind_index < agent_source_kind_count; ++kind_index) {
-            const AgentSourceKind kind = static_cast<AgentSourceKind>(kind_index);
-            ImGui::PushID(kind_index);
-            const bool changed = ImGui::Checkbox(agent_source_label(kind), &filter_allow[kind_index]);
-            if (changed) run_search();
-
-            std::uintmax_t category_bytes = 0;
-            for (const auto& source : sources) {
-                if (agent_source_index(source.kind) == kind_index) category_bytes += source.bytes;
-            }
-            if (category_bytes > 0) {
-                ImGui::SameLine(0.0f, 8.0f * s);
-                text_color_str(col_dim, format_bytes(category_bytes));
-            }
-
-            for (const auto& source : sources) {
-                if (agent_source_index(source.kind) != kind_index) continue;
-                ImGui::Indent(ImGui::GetFontSize() * 1.05f);
-                wrapped_str(col_muted, source.name);
-                wrapped_str(col_dim, source.root_path);
-                std::string size_line = u8"占用空间 " + format_bytes(source.bytes);
-                text_color_str(col_dim, size_line);
-                ImGui::Unindent(ImGui::GetFontSize() * 1.05f);
-                ImGui::Spacing();
-            }
-            ImGui::PopID();
-        }
+        if(ImGui::CollapsingHeader(u8"已授权来源"))for(const auto& source:sources){theme::FontScope font(theme::fonts.small);wrapped_str(palette().sub,source.name);wrapped_str(palette().muted,source.root_path);}
+        const float remaining=ImGui::GetContentRegionAvail().y;
+        if(remaining>116*s)ImGui::SetCursorPosY(ImGui::GetCursorPosY()+remaining-116*s);
+        ImGui::Spacing();ImGui::Separator();ImGui::Spacing();
+        {theme::FontScope font(theme::fonts.small);text_color(palette().muted,u8"逻辑体积");}
+        {theme::FontScope font(theme::fonts.heading);text_color_str(palette().ink,format_bytes(bytes));}
+        const auto bar=ImGui::GetCursorScreenPos();const auto width=ImGui::GetContentRegionAvail().x;auto* draw=ImGui::GetWindowDrawList();
+        draw->AddRectFilled(bar,ImVec2(bar.x+width,bar.y+4*s),palette().elevated,2*s);
+        std::uintmax_t sum=0;for(const auto& source:sources)sum+=source.bytes;
+        float x=bar.x;for(int i=0;i<agent_source_kind_count;++i){std::uintmax_t n=0;for(const auto& source:sources)if(agent_source_index(source.kind)==i)n+=source.bytes;
+            const auto part=sum?width*static_cast<float>(double(n)/sum):0;draw->AddRectFilled(ImVec2(x,bar.y),ImVec2(x+part,bar.y+4*s),source_color(static_cast<AgentSourceKind>(i)),2*s);x+=part;}
+        ImGui::Dummy(ImVec2(width,8*s));{theme::FontScope font(theme::fonts.small);text_color(palette().muted,u8"来源分布 · 本地只读索引");}
     }
+
 
     void draw_middle_panel() {
         const float s = ui_scale();
@@ -1430,13 +1241,13 @@ struct GuiPanels::Impl {
 
         ImGui::Spacing();
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f * s, 5.0f * s));
-        if (chip_button(u8"会话时间线", search_view == 0, col_primary)) search_view = 0;
+        if (chip_button(u8"时间线", search_view == 0, palette().accent)) search_view = 0;
         if (ImGui::IsItemHovered()) ImGui::SetTooltip(u8"跨 Agent 会话时间线");
         ImGui::SameLine(0.0f, 6.0f * s);
-        if (chip_button(u8"关键词命中", search_view == 1, col_primary)) search_view = 1;
+        if (chip_button(u8"命中轮次", search_view == 1, palette().accent)) search_view = 1;
         if (ImGui::IsItemHovered()) ImGui::SetTooltip(u8"关键词命中轮次");
         ImGui::SameLine(0.0f, 6.0f * s);
-        if (chip_button(u8"文件溯源", search_view == 2, col_primary)) search_view = 2;
+        if (chip_button(u8"文件溯源", search_view == 2, palette().accent)) search_view = 2;
         if (ImGui::IsItemHovered()) ImGui::SetTooltip(u8"项目文件溯源");
         ImGui::PopStyleVar();
 
@@ -1455,7 +1266,7 @@ struct GuiPanels::Impl {
         }
         section_title(view_title);
         ImGui::SameLine(0.0f, 8.0f * s);
-        text_color_str(col_dim, view_count);
+        text_color_str(palette().muted, view_count);
         if (search_offset > 0) {
             ImGui::SameLine();
             if (ImGui::SmallButton(u8"上一页")) { search_offset = search_offset >= 50 ? search_offset - 50 : 0; run_search(false); }
@@ -1467,7 +1278,7 @@ struct GuiPanels::Impl {
         ImGui::Spacing();
 
         if (!results.ok) {
-            wrapped_str(col_rose, results.error.empty() ? std::string(u8"检索失败") : results.error);
+            wrapped_str(palette().red, results.error.empty() ? std::string(u8"检索失败") : results.error);
             return;
         }
 
@@ -1479,145 +1290,39 @@ struct GuiPanels::Impl {
         else draw_file_table(table_size);
     }
 
+    void draw_result_card(const std::string& turn_id,const std::string& title,const std::string& snippet,
+                          const std::string& meta,AgentSourceKind kind,const std::string& agent,bool selected,const std::string& keyword={},const std::string& card_id={}) {
+        const float s=ui_scale();const auto pos=ImGui::GetCursorScreenPos();const auto width=ImGui::GetContentRegionAvail().x;
+        const float height=112*s;auto* draw=ImGui::GetWindowDrawList();
+        ImGui::PushID((card_id.empty()?turn_id:card_id).c_str());const bool clicked=ImGui::InvisibleButton("##result",ImVec2(width,height));
+        const auto bg=selected?palette().selected:(ImGui::IsItemHovered()?palette().hover:palette().surface);
+        draw->AddRectFilled(pos,ImVec2(pos.x+width,pos.y+height),bg,9*s);
+        draw->AddRect(pos,ImVec2(pos.x+width,pos.y+height),selected?palette().accent:palette().border,9*s,0,1);
+        draw_badge_at(draw,ImVec2(pos.x+12*s,pos.y+10*s),agent.c_str(),source_color(kind));
+        draw_text_elided(draw,ImVec2(pos.x+12*s,pos.y+39*s),palette().ink,title,width-24*s);
+        draw_highlighted_text(draw,ImVec2(pos.x+12*s,pos.y+64*s),palette().sub,snippet,keyword,width-24*s);
+        {theme::FontScope font(theme::fonts.small);draw_text_elided(draw,ImVec2(pos.x+12*s,pos.y+89*s),palette().muted,meta,width-24*s);}
+        if(clicked&&!turn_id.empty())select_turn(turn_id,true);
+        ImGui::PopID();ImGui::Dummy(ImVec2(0,3*s));
+    }
     void draw_timeline_table(const ImVec2& size) {
-        if (results.sessions.empty()) {
-            draw_empty_hint(u8"暂无会话", u8"尝试调整项目或 Agent 来源筛选，或清空搜索关键词。");
-            return;
-        }
-        const float s = ui_scale();
-        const float line_height = ImGui::GetTextLineHeight();
-        const float row_height = line_height * 3.0f + 18.0f * s;
-        const ImGuiTableFlags flags = ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
-                                      ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit |
-                                      ImGuiTableFlags_NoSavedSettings;
-        if (!ImGui::BeginTable("##timeline_table", 2, flags, size)) return;
-        ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn(u8"会话摘要 / 轮次", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn(u8"证据统计",
-                                ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoResize,
-                                112.0f * s);
-        ImGui::TableHeadersRow();
-
-        for (std::size_t index = 0; index < results.sessions.size(); ++index) {
-            const SessionSummary& session = results.sessions[index];
-            const bool selected = session.id == selected_session_id;
-            ImGui::PushID(static_cast<int>(index));
-            ImGui::TableNextRow(ImGuiTableRowFlags_None, row_height);
-            if (selected) ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, col_selected);
-            ImGui::TableNextColumn();
-
-            const ImVec2 cell_pos = ImGui::GetCursorScreenPos();
-            float cell_width = ImGui::GetContentRegionAvail().x;
-            if (cell_width < 20.0f * s) cell_width = 20.0f * s;
-            const bool clicked = ImGui::InvisibleButton("##row", ImVec2(cell_width, row_height));
-            if (ImGui::IsItemHovered() && !selected) {
-                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, col_hover);
-            }
-            if (clicked) select_turn(session.preview_turn_id, true);
-
-            ImDrawList* draw_list = ImGui::GetWindowDrawList();
-            const ImVec2 badge_pos(cell_pos.x, cell_pos.y + 2.0f * s);
-            const ImVec2 badge_size =
-                draw_badge_at(draw_list, badge_pos, agent_source_badge(session.source_kind),
-                              source_color(session.source_kind));
-            draw_text_elided(draw_list,
-                             ImVec2(badge_pos.x + badge_size.x + 6.0f * s,
-                                    badge_pos.y + (badge_size.y - line_height) * 0.5f),
-                             col_ink, session.title, cell_width - badge_size.x - 8.0f * s);
-            const float line2_y = badge_pos.y + badge_size.y + 4.0f * s;
-            draw_text_elided(draw_list, ImVec2(cell_pos.x, line2_y), col_muted, session.preview,
-                             cell_width);
-            const std::string meta = session.agent_name + u8" / " +
-                                     std::to_string(session.turn_count) + u8" 轮 / " +
-                                     session.timestamp;
-            draw_text_elided(draw_list, ImVec2(cell_pos.x, line2_y + line_height + 3.0f * s), col_dim,
-                             meta, cell_width);
-            ImGui::PopID();
-
-            ImGui::TableNextColumn();
-            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f * s, 3.0f * s));
-            const std::string ok_line = u8"成功写 " + std::to_string(session.write_success);
-            const std::string bad_line = u8"失败写 " + std::to_string(session.write_failed);
-            const std::string rest_line = u8"读 " + std::to_string(session.read_only) + u8"  提及 " +
-                                          std::to_string(session.mention_only);
-            text_color_str(col_mint, ok_line);
-            text_color_str(session.write_failed > 0 ? col_rose : col_muted, bad_line);
-            text_color_str(col_muted, rest_line);
-            ImGui::PopStyleVar();
-        }
-        ImGui::EndTable();
+        if(results.sessions.empty()){draw_empty_hint(u8"暂无会话",u8"添加授权目录，或探测本机 Agent 后选择要读取的来源。");return;}
+        ImGui::BeginChild("##timeline_cards",size);
+        for(const auto& session:results.sessions)draw_result_card(session.preview_turn_id,session.title,session.preview,
+            session.timestamp+u8" · "+std::to_string(session.turn_count)+u8" 轮 · 写入成功 "+std::to_string(session.write_success),
+            session.source_kind,session.agent_name,session.id==selected_session_id,search_query,session.id);
+        ImGui::EndChild();
     }
-
     void draw_keyword_table(const ImVec2& size) {
-        if (search_query.empty()) {
-            draw_empty_hint(u8"等待输入关键词",
-                            u8"输入任意中文或英文关键词后回车，可检索跨 Agent 轮次；支持两字短词。");
-            return;
-        }
-        if (results.keyword_hits.empty()) {
-            draw_empty_hint(u8"没有命中轮次",
-                            u8"未在当前项目与来源筛选下找到匹配关键词的轮次。");
-            return;
-        }
-        const float s = ui_scale();
-        const float line_height = ImGui::GetTextLineHeight();
-        const float row_height = line_height * 3.0f + 18.0f * s;
-        const std::string& keyword = search_query;
-        const ImGuiTableFlags flags = ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
-                                      ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit |
-                                      ImGuiTableFlags_NoSavedSettings;
-        if (!ImGui::BeginTable("##keyword_table", 2, flags, size)) return;
-        ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn(u8"命中轮次", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn(u8"来源 / 命中",
-                                ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoResize,
-                                104.0f * s);
-        ImGui::TableHeadersRow();
-
-        for (std::size_t index = 0; index < results.keyword_hits.size(); ++index) {
-            const KeywordHit& hit = results.keyword_hits[index];
-            const bool selected = hit.turn_id == selected_turn_id;
-            ImGui::PushID(static_cast<int>(index));
-            ImGui::TableNextRow(ImGuiTableRowFlags_None, row_height);
-            if (selected) ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, col_selected);
-            ImGui::TableNextColumn();
-
-            const ImVec2 cell_pos = ImGui::GetCursorScreenPos();
-            float cell_width = ImGui::GetContentRegionAvail().x;
-            if (cell_width < 20.0f * s) cell_width = 20.0f * s;
-            const bool clicked = ImGui::InvisibleButton("##row", ImVec2(cell_width, row_height));
-            if (ImGui::IsItemHovered() && !selected) {
-                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, col_hover);
-            }
-            if (clicked) select_turn(hit.turn_id, true);
-
-            ImDrawList* draw_list = ImGui::GetWindowDrawList();
-            const ImVec2 badge_pos(cell_pos.x, cell_pos.y + 2.0f * s);
-            const ImVec2 badge_size = draw_badge_at(draw_list, badge_pos,
-                                                    agent_source_badge(hit.source_kind),
-                                                    source_color(hit.source_kind));
-            draw_text_elided(draw_list,
-                             ImVec2(badge_pos.x + badge_size.x + 6.0f * s,
-                                    badge_pos.y + (badge_size.y - line_height) * 0.5f),
-                             col_ink, hit.session_title, cell_width - badge_size.x - 8.0f * s);
-            const float line2_y = badge_pos.y + badge_size.y + 4.0f * s;
-            draw_highlighted_text(draw_list, ImVec2(cell_pos.x, line2_y), col_muted, hit.snippet,
-                                  keyword, cell_width);
-            const std::string meta = hit.timestamp + u8" / " + hit.project_name;
-            draw_text_elided(draw_list, ImVec2(cell_pos.x, line2_y + line_height + 3.0f * s), col_dim,
-                             meta, cell_width);
-            ImGui::PopID();
-
-            ImGui::TableNextColumn();
-            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f * s, 3.0f * s));
-            const float column_width = ImGui::GetContentRegionAvail().x;
-            text_color_str(col_ink, fit_text(hit.agent_name, column_width));
-            text_color_str(col_muted, u8"轮次 #" + std::to_string(hit.turn_index));
-            text_color_str(col_blue, u8"命中 " + std::to_string(hit.match_count) + u8" 次");
-            ImGui::PopStyleVar();
-        }
-        ImGui::EndTable();
+        if(search_query.empty()){draw_empty_hint(u8"等待输入关键词",u8"搜索中文两字短词，或英文关键词。");return;}
+        if(results.keyword_hits.empty()){draw_empty_hint(u8"没有命中轮次",u8"尝试调整项目与来源筛选。");return;}
+        ImGui::BeginChild("##keyword_cards",size);
+        for(const auto& hit:results.keyword_hits)draw_result_card(hit.turn_id,hit.session_title,hit.snippet,
+            hit.timestamp+u8" · 轮次 #"+std::to_string(hit.turn_index)+u8" · 命中 "+std::to_string(hit.match_count),
+            hit.source_kind,hit.agent_name,hit.turn_id==selected_turn_id,search_query);
+        ImGui::EndChild();
     }
+
 
     void draw_file_table(const ImVec2& size) {
         if (results.files.empty()) {
@@ -1643,7 +1348,7 @@ struct GuiPanels::Impl {
             const bool selected = file.file_key == selected_file_key;
             ImGui::PushID(static_cast<int>(index));
             ImGui::TableNextRow(ImGuiTableRowFlags_None, row_height);
-            if (selected) ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, col_selected);
+            if (selected) ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, palette().selected);
             ImGui::TableNextColumn();
 
             const ImVec2 cell_pos = ImGui::GetCursorScreenPos();
@@ -1651,7 +1356,7 @@ struct GuiPanels::Impl {
             if (cell_width < 20.0f * s) cell_width = 20.0f * s;
             const bool clicked = ImGui::InvisibleButton("##row", ImVec2(cell_width, row_height));
             if (ImGui::IsItemHovered() && !selected) {
-                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, col_hover);
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, palette().hover);
             }
             if (clicked) {
                 if (!file.sample_turn_id.empty()) select_turn(file.sample_turn_id, false);
@@ -1665,9 +1370,9 @@ struct GuiPanels::Impl {
             const float line1_y = cell_pos.y + 3.0f * s;
             const float line2_y = line1_y + line_height + 4.0f * s;
             const float line3_y = line2_y + line_height + 4.0f * s;
-            draw_text_elided(draw_list, ImVec2(cell_pos.x, line1_y), col_ink, file.display_name,
+            draw_text_elided(draw_list, ImVec2(cell_pos.x, line1_y), palette().ink, file.display_name,
                              cell_width);
-            draw_text_elided(draw_list, ImVec2(cell_pos.x, line2_y), col_dim, file.path, cell_width);
+            draw_text_elided(draw_list, ImVec2(cell_pos.x, line2_y), palette().muted, file.path, cell_width);
 
             struct CountSegment {
                 std::string text;
@@ -1675,13 +1380,13 @@ struct GuiPanels::Impl {
             };
             std::vector<CountSegment> segments;
             segments.push_back(
-                CountSegment{u8"写成功 " + std::to_string(file.write_success), col_mint});
+                CountSegment{u8"写成功 " + std::to_string(file.write_success), palette().green});
             segments.push_back(CountSegment{
                 u8"失败写 " + std::to_string(file.write_failed),
-                file.write_failed > 0 ? col_rose : col_muted});
-            segments.push_back(CountSegment{u8"读 " + std::to_string(file.read_only), col_muted});
+                file.write_failed > 0 ? palette().red : palette().sub});
+            segments.push_back(CountSegment{u8"读 " + std::to_string(file.read_only), palette().sub});
             segments.push_back(
-                CountSegment{u8"提及 " + std::to_string(file.mention_only), col_blue});
+                CountSegment{u8"提及 " + std::to_string(file.mention_only), palette().blue});
             float x = cell_pos.x;
             const float max_x = cell_pos.x + cell_width;
             for (const auto& segment : segments) {
@@ -1699,108 +1404,62 @@ struct GuiPanels::Impl {
             const float column_width = ImGui::GetContentRegionAvail().x;
             const std::string activity_date =
                 file.last_activity.size() >= 10 ? file.last_activity.substr(0, 10) : file.last_activity;
-            text_color_str(col_dim, fit_text(activity_date, column_width));
+            text_color_str(palette().muted, fit_text(activity_date, column_width));
             ImGui::PopStyleVar();
         }
         ImGui::EndTable();
     }
 
     void draw_location_card() {
-        const float s = ui_scale();
-        card_begin();
-        text_color(col_ink, u8"存放位置");
-        ImGui::Spacing();
-
-        auto draw_path_row = [this](const char* label, const std::string& path,
-                                    const char* button_id) {
-            text_color(col_muted, label);
-            wrapped_str(col_dim, path.empty() ? std::string(u8"未记录") : path);
-            ImGui::PushID(button_id);
-            if (small_secondary_button(u8"打开所在文件夹", !path.empty())) {
-                const win::DialogResult result = win::reveal_in_explorer(owner_hwnd, path);
-                notify_trace(result.ok, result.message);
-            }
-            ImGui::PopID();
+        const float s=ui_scale();
+        const auto location=[&](const char* title,const std::string& path,const char* id) {
+            ImGui::PushID(id);ImGui::PushStyleColor(ImGuiCol_ChildBg,palette().elevated);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(10*s,9*s));
+            ImGui::BeginChild("##location",ImVec2(0,113*s),ImGuiChildFlags_AlwaysUseWindowPadding);
+            {theme::FontScope font(theme::fonts.small);text_color(palette().sub,title);}
+            {theme::FontScope font(theme::fonts.mono);const auto slash=path.find_last_of("/\\");const auto filename=slash==path.npos?path:path.substr(slash+1);
+             text_color_str(palette().ink,fit_text(path.empty()?u8"未记录":filename,ImGui::GetContentRegionAvail().x));
+             if(ImGui::IsItemHovered()&&!path.empty())ImGui::SetTooltip("%s",path.c_str());}
+            {theme::FontScope font(theme::fonts.small);if(small_secondary_button(u8"打开位置",!path.empty())){const auto result=win::reveal_in_explorer(owner_hwnd,path);notify_trace(result.ok,result.message);}}
+            ImGui::EndChild();ImGui::PopStyleVar();ImGui::PopStyleColor();ImGui::PopID();
         };
-
-        draw_path_row(u8"对话日志文件位置", turn.conversation_log_path, "log_folder");
-        ImGui::Spacing();
-
-        text_color(col_muted, u8"中间过程目录位置");
-        if (turn.intermediate_paths.empty()) {
-            text_color(col_dim, u8"未发现中间过程目录");
-        } else {
-            ImGui::PushID("scope_intermediate");
-            for (std::size_t index = 0; index < turn.intermediate_paths.size(); ++index) {
-                const std::string& path = turn.intermediate_paths[index];
-                ImGui::PushID(static_cast<int>(index));
-                wrapped_str(col_dim, path);
-                if (small_secondary_button(u8"打开所在文件夹")) {
-                    const win::DialogResult result = win::reveal_in_explorer(owner_hwnd, path);
-                    notify_trace(result.ok, result.message);
-                }
-                ImGui::PopID();
-            }
-            ImGui::PopID();
+        if(ImGui::BeginTable("##locations",3,ImGuiTableFlags_SizingStretchSame)) {
+            ImGui::TableNextColumn();location(u8"对话日志",turn.conversation_log_path,"log");
+            ImGui::TableNextColumn();location(u8"中间过程目录",turn.intermediate_paths.empty()?std::string():turn.intermediate_paths.front(),"process");
+            ImGui::TableNextColumn();location(u8"候选最终产物",turn.candidate_artifacts.empty()?std::string():turn.candidate_artifacts.front().path,"artifact");
+            ImGui::EndTable();
         }
-        ImGui::Spacing();
-
-        text_color(col_muted, u8"候选最终产物列表");
-        if (turn.candidate_artifacts.empty()) {
-            text_color(col_dim, u8"未发现候选最终产物");
-        } else {
-            ImGui::PushID("scope_candidates");
-            for (std::size_t index = 0; index < turn.candidate_artifacts.size(); ++index) {
-                const CandidateArtifact& artifact = turn.candidate_artifacts[index];
-                ImGui::PushID(static_cast<int>(index));
-                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f * s, 3.0f * s));
-                text_color(col_ink, artifact.display_name.c_str());
-                if (artifact.tag != ManualTag::none) {
-                    ImGui::SameLine(0.0f, 6.0f * s);
-                    badge(manual_tag_label(artifact.tag), tag_color(artifact.tag));
-                }
-                if (artifact.existence != DiskExistence::exists) {
-                    ImGui::SameLine(0.0f, 6.0f * s);
-                    badge(disk_existence_label(artifact.existence),
-                          existence_color(artifact.existence));
-                }
-                ImGui::PopStyleVar();
-                wrapped_str(col_dim, artifact.path);
-                if (small_secondary_button(u8"查看证据链")) {
-                    select_file(artifact.file_key, turn.turn_id);
-                    if (has_file && selected_file_key == artifact.file_key) {
-                        notify_trace(true, u8"已载入文件证据链：" + artifact.display_name);
-                    }
-                }
-                ImGui::SameLine();
-                if (small_secondary_button(u8"打开所在文件夹")) {
-                    const win::DialogResult result = win::reveal_in_explorer(owner_hwnd, artifact.path);
-                    notify_trace(result.ok, result.message);
-                }
-                ImGui::PopID();
-            }
-            ImGui::PopID();
+        if(ImGui::CollapsingHeader(u8"存放路径详情")) {
+            theme::FontScope font(theme::fonts.mono);wrapped_str(palette().sub,turn.conversation_log_path);
+            for(std::size_t i=0;i<turn.intermediate_paths.size();++i){const auto& path=turn.intermediate_paths[i];ImGui::PushID(static_cast<int>(i));ImGui::PushID("intermediate_path");
+                wrapped_str(palette().muted,path);if(small_secondary_button(u8"打开位置")){const auto result=win::reveal_in_explorer(owner_hwnd,path);notify_trace(result.ok,result.message);}
+                ImGui::PopID();ImGui::PopID();}
+            for(std::size_t i=0;i<turn.candidate_artifacts.size();++i){const auto& artifact=turn.candidate_artifacts[i];ImGui::PushID(static_cast<int>(i));
+                wrapped_str(palette().sub,artifact.path);badge(disk_existence_label(artifact.existence),existence_color(artifact.existence));
+                if(artifact.tag!=ManualTag::none){ImGui::SameLine();badge(manual_tag_label(artifact.tag),tag_color(artifact.tag));}
+                if(small_secondary_button(u8"查看证据链"))select_file(artifact.file_key,turn.turn_id);
+                ImGui::SameLine();if(small_secondary_button(u8"打开位置")){const auto result=win::reveal_in_explorer(owner_hwnd,artifact.path);notify_trace(result.ok,result.message);}
+                ImGui::PopID();}
         }
-        card_end();
     }
 
     void draw_turn_detail() {
-        section_title(u8"只读长文本轮次详情");
-        wrapped_text(col_dim, u8"只读查看，可使用鼠标选中复制；原始内容不会被修改。");
-        ImGui::Spacing();
-        const float box_height = ImGui::GetFontSize() * 8.0f;
-        if (turn_content_buf.empty()) turn_content_buf.push_back('\0');
-        ImGui::InputTextMultiline("##turn_content", turn_content_buf.data(), turn_content_buf.size(),
-                                  ImVec2(ImGui::GetContentRegionAvail().x, box_height),
-                                  ImGuiInputTextFlags_ReadOnly);
-        ImGui::Spacing();
-        if (primary_button(u8"复制整轮内容")) {
-            const win::DialogResult result = win::copy_text_to_clipboard(owner_hwnd, turn.content);
-            notify_trace(result.ok, result.message);
+        const float s=ui_scale();ImGui::Spacing();
+        for(std::size_t i=0;i<turn.messages.size();++i) {
+            const auto& message=turn.messages[i];ImGui::PushID(static_cast<int>(i));
+            badge(message.role=="user"?u8"USER · 用户":u8"ASSISTANT · 助手",message.role=="user"?palette().blue:palette().green);
+            std::vector<char> buffer(message.text.begin(),message.text.end());buffer.push_back('\0');
+            ImGui::PushStyleColor(ImGuiCol_FrameBg,message.role=="user"?palette().elevated:palette().surface);
+            ImGui::InputTextMultiline("##message",buffer.data(),buffer.size(),ImVec2(-1,(message.role=="user"?78:96)*s),ImGuiInputTextFlags_ReadOnly);
+            ImGui::PopStyleColor();ImGui::PopID();
         }
-        ImGui::SameLine();
-        if (secondary_button(u8"脱敏预览并导出 Markdown")) open_export_modal();
+        if(turn.messages.empty()||ImGui::CollapsingHeader(u8"完整记录与来源")) {
+            if(turn_content_buf.empty())turn_content_buf.push_back('\0');
+            theme::FontScope font(theme::fonts.mono);
+            ImGui::InputTextMultiline("##turn_content",turn_content_buf.data(),turn_content_buf.size(),ImVec2(-1,180*s),ImGuiInputTextFlags_ReadOnly);
+        }
     }
+
 
     void draw_evidence_section() {
         const float s = ui_scale();
@@ -1808,13 +1467,13 @@ struct GuiPanels::Impl {
         ImGui::Spacing();
         if (!has_file) {
             if (!file_error.empty()) {
-                wrapped_str(col_rose, file_error);
+                wrapped_str(palette().red, file_error);
                 ImGui::Spacing();
             }
             draw_empty_hint(u8"尚未选择文件",
                             u8"在中间列表或候选最终产物中选择文件，即可查看跨 Agent 证据链并手动打标。");
             ImGui::Spacing();
-            text_color(col_dim, u8"证据状态图例：");
+            text_color(palette().muted, u8"证据状态图例：");
             badge(evidence_status_label(EvidenceStatus::write_success),
                   evidence_color(EvidenceStatus::write_success));
             ImGui::SameLine(0.0f, 6.0f * s);
@@ -1832,36 +1491,36 @@ struct GuiPanels::Impl {
         }
 
         card_begin();
-        text_color(col_ink, file_evidence.display_name.c_str());
+        text_color(palette().ink, file_evidence.display_name.c_str());
         ImGui::SameLine(0.0f, 6.0f * s);
         badge(disk_existence_label(file_evidence.existence),
               existence_color(file_evidence.existence));
         ImGui::SameLine(0.0f, 6.0f * s);
         badge(manual_tag_label(file_evidence.tag), tag_color(file_evidence.tag));
-        wrapped_str(col_dim, file_evidence.path);
-        wrapped_str(col_muted, file_evidence.disk_state);
+        {theme::FontScope mono(theme::fonts.mono);wrapped_str(palette().muted, file_evidence.path);}
+        wrapped_str(palette().sub, file_evidence.disk_state);
         if (!file_evidence.turn_id.empty()) {
             std::string context = u8"证据上下文轮次：" + file_evidence.turn_id;
-            text_color_str(col_dim, context);
+            text_color_str(palette().muted, context);
         }
         ImGui::Spacing();
-        text_color(col_muted, u8"人工标签");
-        if (chip_button(u8"中间过程", file_evidence.tag == ManualTag::intermediate, col_amber)) {
+        text_color(palette().sub, u8"人工标签");
+        if (chip_button(u8"中间过程", file_evidence.tag == ManualTag::intermediate, palette().amber)) {
             apply_file_tag(ManualTag::intermediate);
         }
         ImGui::SameLine(0.0f, 6.0f * s);
-        if (chip_button(u8"最终交付", file_evidence.tag == ManualTag::final_deliverable, col_mint)) {
+        if (chip_button(u8"最终交付", file_evidence.tag == ManualTag::final_deliverable, palette().green)) {
             apply_file_tag(ManualTag::final_deliverable);
         }
         ImGui::SameLine(0.0f, 6.0f * s);
-        if (chip_button(u8"清除标记", file_evidence.tag == ManualTag::none, col_muted)) {
+        if (chip_button(u8"清除标记", file_evidence.tag == ManualTag::none, palette().sub)) {
             apply_file_tag(ManualTag::none);
         }
         card_end();
         ImGui::Spacing();
 
         if (file_evidence.timeline.empty()) {
-            text_color(col_dim, u8"暂无证据记录，无法形成跨 Agent 证据链。");
+            text_color(palette().muted, u8"暂无证据记录，无法形成跨 Agent 证据链。");
             return;
         }
 
@@ -1892,12 +1551,12 @@ struct GuiPanels::Impl {
                 const float text_y = badge_pos.y + (badge_size.y - line_height) * 0.5f;
                 const float remaining = cell_pos.x + cell_width - text_x;
                 const std::string head = event.agent_name + u8" / " + event.tool_name;
-                draw_text_elided(draw_list, ImVec2(text_x, text_y), col_ink, head, remaining);
+                draw_text_elided(draw_list, ImVec2(text_x, text_y), palette().ink, head, remaining);
                 const float line2_y = badge_pos.y + badge_size.y + 4.0f * s;
-                draw_text_elided(draw_list, ImVec2(cell_pos.x, line2_y), col_dim, event.timestamp,
+                draw_text_elided(draw_list, ImVec2(cell_pos.x, line2_y), palette().muted, event.timestamp,
                                  cell_width);
                 draw_text_elided(draw_list, ImVec2(cell_pos.x, line2_y + line_height + 3.0f * s),
-                                 col_muted, event.summary, cell_width);
+                                 palette().sub, event.summary, cell_width);
 
                 ImGui::TableNextColumn();
                 const ImVec2 status_pos = ImGui::GetCursorScreenPos();
@@ -1918,7 +1577,7 @@ struct GuiPanels::Impl {
     void draw_right_panel() {
         const float s = ui_scale();
         if (!trace_notice.empty() && !trace_notice_error) {
-            wrapped_str(col_mint, trace_notice);
+            wrapped_str(palette().green, trace_notice);
             ImGui::Spacing();
         }
         if (has_turn) {
@@ -1926,11 +1585,14 @@ struct GuiPanels::Impl {
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f * s, 4.0f * s));
             badge(agent_source_badge(turn.source_kind), source_color(turn.source_kind));
             ImGui::SameLine(0.0f, 6.0f * s);
-            text_color(col_ink, fit_text(turn.session_title, ImGui::GetContentRegionAvail().x).c_str());
+            text_color(palette().ink, fit_text(turn.session_title, ImGui::GetContentRegionAvail().x).c_str());
             ImGui::PopStyleVar();
             const std::string meta = turn.project_name + u8" / " + turn.agent_name + u8" / 轮次 #" +
                                      std::to_string(turn.turn_index) + u8" / " + turn.timestamp;
-            wrapped_str(col_muted, meta);
+            wrapped_str(palette().sub, meta);
+            ImGui::Spacing();
+            if(secondary_button(u8"复制整轮")){const auto result=win::copy_text_to_clipboard(owner_hwnd,turn.content);notify_trace(result.ok,result.message);}
+            ImGui::SameLine();if(primary_button(u8"脱敏导出 MD"))open_export_modal();
             ImGui::Spacing();
             draw_location_card();
             ImGui::Spacing();
@@ -1962,7 +1624,7 @@ struct GuiPanels::Impl {
         const float total_height = available.y;
 
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * s, 11.0f * s));
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, col_panel);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, palette().surface);
         ImGui::BeginChild("##rules_left", ImVec2(left_width, total_height),
                           ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
         draw_rules_left();
@@ -1996,28 +1658,32 @@ struct GuiPanels::Impl {
         ImGuiStyle& style = ImGui::GetStyle();
         section_title(u8"模块化规则片段");
         ImGui::SameLine(0.0f, 10.0f * s);
-        if (primary_button(u8"新增片段")) add_snippet();
+        if (primary_button(u8"+ 新建")) add_snippet();
         if (!rules_notice.empty()) {
             const float width = ImGui::GetContentRegionAvail().x;
             if (width > 40.0f * s) {
-                text_color_str(rules_notice_error ? col_rose : col_mint,
+                text_color_str(rules_notice_error ? palette().red : palette().green,
                                fit_text(rules_notice, width));
             }
         }
 
         const float list_height = std::max(140.0f * s,
                                            ImGui::GetContentRegionAvail().y * 0.34f);
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, col_panel_deep);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, palette().canvas);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * s, 7.0f * s));
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f * s, 5.0f * s));
         ImGui::BeginChild("##snippet_list", ImVec2(0.0f, list_height),
                           ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
         if (snippets.empty()) {
-            wrapped_text(col_dim, u8"暂无规则片段，点击「新增片段」开始编辑。");
+            wrapped_text(palette().muted, u8"暂无规则片段，点击「新增片段」开始编辑。");
         } else {
             for (std::size_t index = 0; index < snippets.size(); ++index) {
                 const bool is_selected = selected_snippet == static_cast<int>(index);
                 const bool has_draft = snippet_drafts.find(snippets[index].id) != snippet_drafts.end();
+                const auto row_start=ImGui::GetCursorScreenPos();
+                const auto row_extent=ImGui::GetContentRegionAvail().x;
+                ImGui::GetWindowDrawList()->AddRectFilled(row_start,ImVec2(row_start.x+row_extent,row_start.y+39*s),is_selected?palette().selected:palette().surface,7*s);
+                ImGui::Dummy(ImVec2(0,3*s));ImGui::Indent(7*s);
                 ImGui::PushID(static_cast<int>(index));
                 bool enabled = snippets[index].enabled;
                 if (ImGui::Checkbox("##snippet_enabled", &enabled)) {
@@ -2039,8 +1705,8 @@ struct GuiPanels::Impl {
                 const float row_width = ImGui::GetContentRegionAvail().x;
                 const std::string shown = fit_text(snippets[index].title, row_width - 4.0f * s);
                 const std::string label = shown + "##snippet_row";
-                ImU32 title_color = snippets[index].enabled ? col_ink : col_dim;
-                if (has_draft) title_color = col_amber;
+                ImU32 title_color = snippets[index].enabled ? palette().ink : palette().muted;
+                if (has_draft) title_color = palette().amber;
                 ImGui::PushStyleColor(ImGuiCol_Text, title_color);
                 const bool clicked = ImGui::Selectable(label.c_str(), is_selected, 0,
                                                        ImVec2(row_width, 0.0f));
@@ -2049,7 +1715,7 @@ struct GuiPanels::Impl {
                     selected_snippet = static_cast<int>(index);
                     load_snippet_into_editor();
                 }
-                ImGui::PopID();
+                ImGui::PopID();ImGui::Unindent(7*s);ImGui::Dummy(ImVec2(0,4*s));
             }
         }
         ImGui::EndChild();
@@ -2060,15 +1726,20 @@ struct GuiPanels::Impl {
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_ChildBg,palette().elevated);
+        ImGui::BeginChild("##managed_block_note",ImVec2(0,78*s),ImGuiChildFlags_AlwaysUseWindowPadding);
+        {theme::FontScope font(theme::fonts.small);text_color(palette().accent_ink,u8"受管区块");
+         wrapped_text(palette().sub,u8"只同步受管区块，区块外内容保留。先预览 Diff，再确认写入。");}
+        ImGui::EndChild();ImGui::PopStyleColor();ImGui::Spacing();
         section_title(u8"编辑片段");
         ImGui::Spacing();
 
         if (selected_snippet < 0 || selected_snippet >= static_cast<int>(snippets.size())) {
-            wrapped_text(col_dim, u8"请选择左侧片段，或点击「新增片段」。");
+            wrapped_text(palette().muted, u8"请选择左侧片段，或点击「新增片段」。");
             return;
         }
 
-        text_color(col_muted, u8"片段标题");
+        text_color(palette().sub, u8"片段标题");
         ImGui::SetNextItemWidth(-1.0f);
         if (input_text_string("##snippet_title", snippet_title)) {
             snippet_dirty = true;
@@ -2076,7 +1747,7 @@ struct GuiPanels::Impl {
             invalidate_sync_preview(true);
         }
         ImGui::Spacing();
-        text_color(col_muted, u8"片段正文");
+        text_color(palette().sub, u8"片段正文");
         const float remaining = ImGui::GetContentRegionAvail().y;
         const float button_row_height = ImGui::GetFrameHeight();
         float body_height = remaining - button_row_height - style.ItemSpacing.y - 2.0f * s;
@@ -2090,7 +1761,7 @@ struct GuiPanels::Impl {
         if (primary_button(u8"保存修改", snippet_dirty)) save_current_snippet();
         ImGui::SameLine();
         if (snippet_dirty) {
-            badge(u8"未保存草稿", col_amber);
+            badge(u8"未保存草稿", palette().amber);
             ImGui::SameLine(0.0f, 6.0f * s);
         }
         if (danger_button(u8"删除片段")) {
@@ -2121,7 +1792,7 @@ struct GuiPanels::Impl {
             ImGui::EndPopup();
         }
         ImGui::SameLine(0.0f, 10.0f * s);
-        text_color_str(col_dim, u8"已勾选 " + std::to_string(selected_editable_count()) +
+        text_color_str(palette().muted, u8"已勾选 " + std::to_string(selected_editable_count()) +
                                     u8" 个同步目标 / 点击行聚焦并切换预览文件");
         ImGui::Spacing();
 
@@ -2154,7 +1825,7 @@ struct GuiPanels::Impl {
             const bool focused = selected_target == static_cast<int>(index);
             ImGui::PushID(static_cast<int>(index));
             ImGui::TableNextRow(ImGuiTableRowFlags_None, row_height);
-            if (focused) ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, col_selected);
+            if (focused) ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, palette().selected);
 
             ImGui::TableNextColumn();
             bool checked = target.selected;
@@ -2185,7 +1856,7 @@ struct GuiPanels::Impl {
             const bool clicked = ImGui::InvisibleButton("##target_focus",
                                                         ImVec2(cell_width, row_height));
             if (ImGui::IsItemHovered() && !focused) {
-                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, col_hover);
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, palette().hover);
                 ImGui::SetTooltip("%s", (target.path + u8"  [" + target.format_label + u8"]").c_str());
             }
             if (clicked) {
@@ -2201,8 +1872,8 @@ struct GuiPanels::Impl {
                 }
             }
             ImDrawList* draw_list = ImGui::GetWindowDrawList();
-            const ImU32 name_color = target.editable ? col_ink : col_dim;
-            const ImU32 path_color = target.editable ? col_dim : with_alpha(col_dim, 150);
+            const ImU32 name_color = target.editable ? palette().ink : palette().muted;
+            const ImU32 path_color = target.editable ? palette().muted : with_alpha(palette().muted, 150);
             const float text_y = cell_pos.y + 5.0f * s;
             const float name_width = ImGui::CalcTextSize(target.display_name.c_str()).x;
             const bool show_path = cell_width - name_width - 14.0f * s > 24.0f * s;
@@ -2210,6 +1881,7 @@ struct GuiPanels::Impl {
                              cell_width);
             if (show_path) {
                 const float path_x = cell_pos.x + name_width + 10.0f * s;
+                theme::FontScope mono(theme::fonts.mono);
                 draw_text_elided(draw_list, ImVec2(path_x, text_y), path_color, target.path,
                                  cell_pos.x + cell_width - path_x);
             }
@@ -2218,7 +1890,7 @@ struct GuiPanels::Impl {
             ImVec2 scope_pos = ImGui::GetCursorScreenPos();
             scope_pos.y += 5.0f * s;
             draw_badge_at(ImGui::GetWindowDrawList(), scope_pos, rule_scope_label(target.scope),
-                          target.scope == RuleScope::global ? col_blue : col_mint);
+                          target.scope == RuleScope::global ? palette().blue : palette().green);
 
             ImGui::TableNextColumn();
             ImVec2 drift_pos = ImGui::GetCursorScreenPos();
@@ -2261,11 +1933,11 @@ struct GuiPanels::Impl {
         ImGui::SameLine(0.0f, 7.0f * s);
         {
             const float message_width = ImGui::GetContentRegionAvail().x;
-            text_color_str(display_stage == RuleSyncStage::failed ? col_rose : col_muted,
+            text_color_str(display_stage == RuleSyncStage::failed ? palette().red : palette().sub,
                            fit_text(display_message, message_width));
         }
         if (sync_status.can_rollback && !sync_status.last_target_name.empty()) {
-            text_color_str(col_dim, fit_text(u8"上次同步：" + sync_status.last_target_name + u8" / " +
+            text_color_str(palette().muted, fit_text(u8"上次同步：" + sync_status.last_target_name + u8" / " +
                                                  sync_status.last_time,
                                              ImGui::GetContentRegionAvail().x));
         }
@@ -2305,36 +1977,38 @@ struct GuiPanels::Impl {
                 }
                 ImGui::EndCombo();
             }
-            text_color_str(col_dim, fit_text(u8"目标：" + selected_preview.target_name + u8" / " +
+            text_color_str(palette().muted, fit_text(u8"目标：" + selected_preview.target_name + u8" / " +
                                                  selected_preview.target_path,
                                              ImGui::GetContentRegionAvail().x));
-            wrapped_str(col_muted, u8"前 SHA-256  " + selected_preview.before_sha256);
-            wrapped_str(col_muted, u8"后 SHA-256  " + selected_preview.after_sha256);
+            {theme::FontScope mono(theme::fonts.mono);
+             const auto hashes=selected_preview.before_sha256.substr(0,12)+"  →  "+selected_preview.after_sha256.substr(0,12);
+             badge(hashes.c_str(),palette().sub,theme::fonts.mono);
+             if(ImGui::IsItemHovered())ImGui::SetTooltip("before SHA-256: %s\nafter SHA-256:  %s",selected_preview.before_sha256.c_str(),selected_preview.after_sha256.c_str());}
             if (!selected_preview.managed_block_note.empty()) {
-                wrapped_str(col_dim, u8"受管区块说明：" + selected_preview.managed_block_note);
+                wrapped_str(palette().muted, u8"受管区块说明：" + selected_preview.managed_block_note);
             }
             if (selected_preview.up_to_date) {
-                text_color(col_mint, u8"没有差异：该目标内容与启用片段一致。");
+                text_color(palette().green, u8"没有差异：该目标内容与启用片段一致。");
             } else {
-                text_color_str(col_blue, u8"变更统计：+" + std::to_string(selected_preview.added_lines) +
+                text_color_str(palette().blue, u8"变更统计：+" + std::to_string(selected_preview.added_lines) +
                                              u8" 新增行 / -" +
                                              std::to_string(selected_preview.removed_lines) +
                                              u8" 删除行");
             }
         } else if (snippet_dirty) {
-            wrapped_text(col_amber, u8"当前片段有未保存的修改，请先保存后再生成预览 Diff。");
+            wrapped_text(palette().amber, u8"当前片段有未保存的修改，请先保存后再生成预览 Diff。");
         } else if (sync_preview_invalidated) {
-            wrapped_text(col_amber,
+            wrapped_text(palette().amber,
                          u8"目标选择或规则片段已变更，请重新生成预览 Diff 后再确认同步。");
         } else {
-            text_color(col_dim, u8"点击「生成预览 Diff」查看整批受影响文件的逐行差异。");
+            text_color(palette().muted, u8"点击「生成预览 Diff」查看整批受影响文件的逐行差异。");
         }
         ImGui::PopStyleVar();
 
         ImGui::Spacing();
         ImVec2 diff_size = ImGui::GetContentRegionAvail();
         if (diff_size.y < 60.0f * s) diff_size.y = 60.0f * s;
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, col_panel_deep);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, palette().canvas);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 4.0f * s));
         ImGui::BeginChild("##diff_lines", diff_size,
                           ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
@@ -2351,13 +2025,13 @@ struct GuiPanels::Impl {
             } else {
                 ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
                 ImGui::Indent(8.0f * s);
-                text_color(col_dim, u8"该文件没有差异。");
+                text_color(palette().muted, u8"该文件没有差异。");
                 ImGui::Unindent(8.0f * s);
             }
         } else {
             ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
             ImGui::Indent(8.0f * s);
-            text_color(col_dim, u8"暂无可显示的 Diff 内容。");
+            text_color(palette().muted, u8"暂无可显示的 Diff 内容。");
             ImGui::Unindent(8.0f * s);
         }
         ImGui::EndChild();
@@ -2379,23 +2053,23 @@ struct GuiPanels::Impl {
         ImGui::SetNextWindowSizeConstraints(ImVec2(620.0f * s, 0.0f), ImVec2(720.0f * s, 4000.0f * s));
         if (!ImGui::BeginPopupModal(modal_id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
         if (!export_preview.ok) {
-            wrapped_str(col_rose,
+            wrapped_str(palette().red,
                         export_preview.error.empty() ? std::string(u8"无法生成导出预览")
                                                      : export_preview.error);
         } else {
-            wrapped_text(col_ink, u8"脱敏预览（只读快照，导出只使用该预览快照）");
+            wrapped_text(palette().ink, u8"脱敏预览（只读快照，导出只使用该预览快照）");
             const std::string info = u8"已脱敏 " + std::to_string(export_preview.redacted_items) +
                                      u8" 处敏感信息；导出内容保持只读来源不变。";
-            wrapped_str(col_muted, info);
+            wrapped_str(palette().sub, info);
             if (export_preview_buf.empty()) export_preview_buf.push_back('\0');
             ImGui::InputTextMultiline("##export_preview", export_preview_buf.data(),
                                       export_preview_buf.size(), ImVec2(560.0f * s, 220.0f * s),
                                       ImGuiInputTextFlags_ReadOnly);
-            wrapped_str(col_dim, u8"建议文件名：" + export_preview.suggested_filename);
-            wrapped_str(col_dim, u8"预览快照标识：" + export_preview.preview_id);
+            wrapped_str(palette().muted, u8"建议文件名：" + export_preview.suggested_filename);
+            wrapped_str(palette().muted, u8"预览快照标识：" + export_preview.preview_id);
         }
         if (!export_modal_notice.empty()) {
-            wrapped_str(export_modal_notice_error ? col_rose : col_mint, export_modal_notice);
+            wrapped_str(export_modal_notice_error ? palette().red : palette().green, export_modal_notice);
         }
         ImGui::Spacing();
         if (export_preview.ok) {
@@ -2442,21 +2116,21 @@ struct GuiPanels::Impl {
         if (!ImGui::BeginPopupModal(modal_id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
         const bool has_plan = has_sync_preview && !sync_preview.plan_token.empty() &&
                               sync_preview.changed_files > 0;
-        wrapped_text(col_ink, u8"即将按当前预览计划写入以下目标文件的受管区块：");
+        wrapped_text(palette().ink, u8"即将按当前预览计划写入以下目标文件的受管区块：");
         if (!has_plan) {
-            wrapped_text(col_amber, u8"当前没有可确认的预览计划，请先生成预览 Diff。");
+            wrapped_text(palette().amber, u8"当前没有可确认的预览计划，请先生成预览 Diff。");
         } else {
             for (const auto& file : sync_preview.files) {
                 if (file.up_to_date) continue;
-                wrapped_str(col_muted, std::string(u8"- ") + file.target_name + "  /  " +
+                wrapped_str(palette().sub, std::string(u8"- ") + file.target_name + "  /  " +
                                            file.target_path + "  (+" +
                                            std::to_string(file.added_lines) + " / -" +
                                            std::to_string(file.removed_lines) + ")");
             }
         }
-        wrapped_text(col_amber,
+        wrapped_text(palette().amber,
                      u8"异常时会尝试倒序补偿，不承诺跨文件强原子；非受管区块内容保持逐字节不变。");
-        wrapped_text(col_dim, u8"确认时仅提交当前 plan_token，不会重新计算或写入未预览的文件。");
+        wrapped_text(palette().muted, u8"确认时仅提交当前 plan_token，不会重新计算或写入未预览的文件。");
         ImGui::Spacing();
         if (primary_button(u8"确认并同步", has_plan)) {
             apply_sync_confirmed();
@@ -2477,7 +2151,7 @@ struct GuiPanels::Impl {
         ImGui::SetNextWindowSizeConstraints(ImVec2(720.0f * s, 0.0f), ImVec2(840.0f * s, 4000.0f * s));
         if (!ImGui::BeginPopupModal(modal_id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
         if (!has_restore_preview || !restore_preview.ok || restore_preview.restore_plan_token.empty()) {
-            wrapped_text(col_amber, u8"反向 Diff 预览已失效，请重新点击「回滚上次同步」。");
+            wrapped_text(palette().amber, u8"反向 Diff 预览已失效，请重新点击「回滚上次同步」。");
             ImGui::Spacing();
             if (secondary_button(u8"关闭")) {
                 invalidate_restore_preview();
@@ -2486,11 +2160,11 @@ struct GuiPanels::Impl {
             ImGui::EndPopup();
             return;
         }
-        wrapped_text(col_ink, u8"以下为反向 Diff 预览，确认后将按 restore_plan_token 回滚：");
-        wrapped_str(col_muted, u8"批次 " + restore_preview.batch_id + u8" / " +
+        wrapped_text(palette().ink, u8"以下为反向 Diff 预览，确认后将按 restore_plan_token 回滚：");
+        wrapped_str(palette().sub, u8"批次 " + restore_preview.batch_id + u8" / " +
                                     restore_preview.message);
         const float content_width = 680.0f * s;
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, col_panel_deep);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, palette().canvas);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * s, 8.0f * s));
         ImGui::BeginChild("##restore_files", ImVec2(content_width, 360.0f * s),
                           ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
@@ -2499,21 +2173,21 @@ struct GuiPanels::Impl {
             ImGui::PushID(static_cast<int>(index));
             std::string heading = file.target_name + "  [+" + std::to_string(file.added_lines) +
                                   " / -" + std::to_string(file.removed_lines) + "]";
-            text_color_str(col_ink, heading);
-            wrapped_str(col_dim, file.target_path);
-            wrapped_str(col_muted, u8"前 SHA-256  " + file.before_sha256);
-            wrapped_str(col_muted, u8"后 SHA-256  " + file.after_sha256);
-            if (!file.managed_block_note.empty()) wrapped_str(col_dim, file.managed_block_note);
+            text_color_str(palette().ink, heading);
+            wrapped_str(palette().muted, file.target_path);
+            wrapped_str(palette().sub, u8"前 SHA-256  " + file.before_sha256);
+            wrapped_str(palette().sub, u8"后 SHA-256  " + file.after_sha256);
+            if (!file.managed_block_note.empty()) wrapped_str(palette().muted, file.managed_block_note);
             const float row_h = ImGui::GetTextLineHeight() + 4.0f * s;
             float diff_height = static_cast<float>(file.lines.size()) * row_h + 12.0f * s;
             if (diff_height < 56.0f * s) diff_height = 56.0f * s;
             if (diff_height > 150.0f * s) diff_height = 150.0f * s;
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, col_panel);
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, palette().surface);
             ImGui::BeginChild("##restore_diff", ImVec2(0.0f, diff_height),
                               ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
                               ImGuiWindowFlags_HorizontalScrollbar);
             if (file.lines.empty()) {
-                text_color(col_dim, u8"该文件没有差异。");
+                text_color(palette().muted, u8"该文件没有差异。");
             } else {
                 draw_diff_rows(file.lines);
             }
@@ -2529,7 +2203,7 @@ struct GuiPanels::Impl {
         ImGui::EndChild();
         ImGui::PopStyleVar();
         ImGui::PopStyleColor();
-        wrapped_text(col_amber,
+        wrapped_text(palette().amber,
                      u8"确认后将调用 apply_restore_batch(batch_id, restore_plan_token) 写入上述反向变更；异常时会尝试倒序补偿，不承诺跨文件强原子。");
         ImGui::Spacing();
         if (danger_button(u8"确认回滚")) {
@@ -2553,9 +2227,9 @@ struct GuiPanels::Impl {
         }
         ImGui::SetNextWindowSizeConstraints(ImVec2(450.0f * s, 0.0f), ImVec2(600.0f * s, 4000.0f * s));
         if (!ImGui::BeginPopupModal(modal_id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
-        wrapped_text(col_ink,
+        wrapped_text(palette().ink,
                      (u8"确认删除规则片段「" + pending_delete_title + u8"」？").c_str());
-        wrapped_text(col_amber,
+        wrapped_text(palette().amber,
                      u8"此操作会改变后续生成的规则内容，但不会自动写入目标文件。");
         ImGui::Spacing();
         if (danger_button(u8"确认删除")) {
@@ -2573,7 +2247,7 @@ struct GuiPanels::Impl {
         if (request_agent_probe) { ImGui::OpenPopup(modal_id); request_agent_probe = false; }
         ImGui::SetNextWindowSizeConstraints(ImVec2(680.0f*s, 0), ImVec2(920.0f*s, 1000.0f*s));
         if (!ImGui::BeginPopupModal(modal_id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
-        wrapped_text(col_muted, u8"默认全部不勾选。仅检查目录是否存在，确认授权后读取会话。");
+        wrapped_text(palette().sub, u8"默认全部不勾选。仅检查目录是否存在，确认授权后读取会话。");
         ImGui::BeginChild("##agent_candidates", ImVec2(760.0f*s, 400.0f*s), true);
         for (auto& candidate : agent_candidates) {
             ImGui::PushID(candidate.id.c_str());
@@ -2582,13 +2256,13 @@ struct GuiPanels::Impl {
             ImGui::Checkbox(candidate.name.c_str(), &candidate.selected);
             if (!available) ImGui::EndDisabled();
             ImGui::SameLine();
-            text_color(available ? col_mint : col_dim, disk_existence_label(candidate.existence));
-            wrapped_str(col_muted, candidate.path);
-            wrapped_str(col_dim, std::string(u8"适配器：") + candidate.adapter_kind);
-            if (!candidate.diagnostic.empty()) wrapped_str(col_amber, candidate.diagnostic);
+            text_color(available ? palette().green : palette().muted, disk_existence_label(candidate.existence));
+            wrapped_str(palette().sub, candidate.path);
+            wrapped_str(palette().muted, std::string(u8"适配器：") + candidate.adapter_kind);
+            if (!candidate.diagnostic.empty()) wrapped_str(palette().amber, candidate.diagnostic);
             ImGui::Separator(); ImGui::PopID();
         }
-        if (agent_candidates.empty()) wrapped_text(col_dim, u8"暂无候选目录");
+        if (agent_candidates.empty()) wrapped_text(palette().muted, u8"暂无候选目录");
         ImGui::EndChild();
         std::vector<std::string> selected;
         for (const auto& candidate : agent_candidates) if (candidate.selected && candidate.existence == DiskExistence::exists) selected.push_back(candidate.id);
@@ -2615,11 +2289,10 @@ struct GuiPanels::Impl {
 
     void draw() {
         if (backend == nullptr) {
-            text_color(col_muted, u8"未连接数据后端");
+            text_color(palette().sub, u8"未连接数据后端");
             return;
         }
         ensure_loaded();
-        PanelStyle panel_style;
         draw_top_bar();
         draw_error_banner();
         if (active_tab == 0) draw_trace_tab();

@@ -93,13 +93,14 @@ struct RealGuiBackend::Impl {
     std::map<std::string, agenttrace::ExportPreview> exports;
     std::map<std::string, rr::SyncPlan> plans, restores;
     RuleSyncStatus status;
+    std::string theme="dark";
     std::optional<AgentProbeRoots> probe_roots;
     std::map<std::string,AgentDirectoryCandidate> probed;
     std::vector<fs::path> source_roots() const { return store->protected_roots().source_roots; }
     void invalidate() { plans.clear(); restores.clear(); status.stage = RuleSyncStage::idle; }
     void persist() {
         J j = {{"schema", 1}, {"authorized", J::array()}, {"inputs", J::array()}, {"rule_roots", J::array()}, {"snippets", J::array()},
-               {"last_batch_id", status.last_batch_id}};
+               {"last_batch_id", status.last_batch_id},{"theme",theme}};
         for (const auto& p : authorized) j["authorized"].push_back(p.u8string());
         for (const auto& p : rescan_paths) j["inputs"].push_back(p.u8string());
         for (const auto& item : rule_roots) j["rule_roots"].push_back({{"path", item.first.u8string()}, {"global", item.second == RuleScope::global}});
@@ -212,6 +213,7 @@ RealGuiBackend::RealGuiBackend(fs::path state, ProtectedRoots roots, std::option
     if (fs::exists(fs::symlink_status(config))) {
         const auto j = J::parse(rr::read_state_document(impl_->state, "ui-settings.json"));
         if (j.at("schema") != 1) throw std::runtime_error("UI_SETTINGS_SCHEMA_MISMATCH");
+        if(j.contains("theme")&&j["theme"].is_string()&&(j["theme"]=="dark"||j["theme"]=="light"))impl_->theme=j["theme"];
         for (const auto& p : j.at("authorized")) { auto root = fs::u8path(p.get<std::string>()); validate_no_links(root, true); impl_->authorized.push_back(root); }
         if (j.contains("inputs")) for (const auto& p : j.at("inputs")) {
             auto input = fs::u8path(p.get<std::string>()); validate_no_links(input, true);
@@ -232,6 +234,13 @@ const fs::path& RealGuiBackend::state_directory() const noexcept { return impl_-
 std::string RealGuiBackend::backend_label() const { return u8"本地真实索引 / SQLite WAL"; }
 bool RealGuiBackend::read_only_guard() const { return true; }
 bool RealGuiBackend::offline_mode() const { return true; }
+std::string RealGuiBackend::theme_mode() {return impl_->theme;}
+void RealGuiBackend::set_theme_mode(std::string_view mode) {
+    if(mode!="dark"&&mode!="light")throw std::invalid_argument("INVALID_THEME_MODE");
+    if(impl_->theme==mode)return;
+    const auto previous=impl_->theme;impl_->theme=std::string(mode);
+    try{impl_->persist();}catch(...){impl_->theme=previous;throw;}
+}
 std::uintmax_t RealGuiBackend::total_logical_bytes() { return impl_->store->stats().logical_bytes; }
 std::vector<AgentSourceInfo> RealGuiBackend::list_sources() {
     std::vector<AgentSourceInfo> out;
@@ -430,6 +439,7 @@ TurnDetail RealGuiBackend::load_turn(std::string_view id) {
         view.turn_index=detail->turn.ordinal;view.timestamp=detail->turn.timestamp;
         view.conversation_log_path=detail->source_paths.empty()?session->source_path:detail->source_paths.front();
         for(const auto& e:detail->events) {
+            if((e.role=="user"||e.role=="assistant")&&!e.text.empty())view.messages.push_back({e.role,e.text});
             view.content+="["+e.role+(e.tool_name.empty()?"":" / "+e.tool_name)+"]\n"+e.text;
             if(!e.arguments.empty())view.content+="\n"+e.arguments;
             view.content+="\nSource: "+e.source_path+":"+std::to_string(e.source_offset)+e.json_pointer+"\n\n";

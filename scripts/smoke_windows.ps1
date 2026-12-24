@@ -27,16 +27,28 @@ function Check-Cli([string]$Dir, [string]$Argument, [string]$Needle) {
 function Check-Absent([string]$Path) {
     if (Test-Path -LiteralPath $Path) { throw "Refusing to touch existing item: $Path" }
 }
-function Check-RealGui([string]$Dir, [string]$Name, [string]$Extra = '') {
+function Check-RealGui([string]$Dir, [string]$Name, [string]$Extra = '', [string]$Theme = 'dark') {
     $guiState = Join-Path $root ('gui-state-' + $Name)
     Check-Absent $guiState
-    Run-Checked (Join-Path $Dir 'AgentTrace.exe') ('--smoke --state-dir "' + $guiState + '" ' + $Extra)
+    $bmp = Join-Path $root ('gui-' + $Name + '.bmp')
+    Check-Absent $bmp
+    Run-Checked (Join-Path $Dir 'AgentTrace.exe') ('--smoke --state-dir "' + $guiState + '" --theme ' + $Theme + ' --dump-bmp "' + $bmp + '" ' + $Extra)
     $receipt = Get-Content -Raw -LiteralPath (Join-Path $guiState 'smoke.json') | ConvertFrom-Json
     if ($receipt.backend -ne 'real' -or $receipt.vertices -le 0 -or !$receipt.all_ui_glyphs -or !$receipt.back_buffer_pixels) {
         throw "Real GUI rendering receipt failed: $Name"
     }
     if ($Extra -eq '--warp' -and !$receipt.warp) { throw 'Forced WARP was not used' }
-    Write-Output ('PASS real GUI ' + $Name + ': vertices=' + $receipt.vertices + ', glyphs/pixels=True, WARP=' + $receipt.warp)
+    if ($receipt.theme -ne $Theme -or $receipt.font_stack -ne 4 -or $receipt.theme_colors -lt 55) { throw 'Theme/font stack receipt failed' }
+    $bitmap = [IO.File]::ReadAllBytes($bmp)
+    if ($bitmap.Length -lt 54 -or $bitmap[0] -ne 66 -or $bitmap[1] -ne 77 -or
+        [BitConverter]::ToInt32($bitmap,18) -ne $receipt.width -or [BitConverter]::ToInt32($bitmap,22) -ne $receipt.height -or
+        [BitConverter]::ToUInt16($bitmap,28) -ne 32 -or [BitConverter]::ToUInt32($bitmap,2) -ne $bitmap.Length) { throw 'Invalid DX11 BMP' }
+    if ($Theme -eq 'light') {
+        Run-Checked (Join-Path $Dir 'AgentTrace.exe') ('--smoke --state-dir "' + $guiState + '" ' + $Extra)
+        $restored = Get-Content -Raw -LiteralPath (Join-Path $guiState 'smoke.json') | ConvertFrom-Json
+        if ($restored.theme -ne 'light') { throw 'Initial theme was not restored from settings' }
+    }
+    Write-Output ('PASS real GUI ' + $Name + ': theme=' + $Theme + ', vertices=' + $receipt.vertices + ', four fonts/glyphs/pixels/BMP=True, WARP=' + $receipt.warp)
 }
 function Check-RulesCli([string]$Dir) {
     $area = Join-Path $root 'rules-cli'
@@ -81,7 +93,11 @@ Check-RulesCli $root
 Run-Checked (Join-Path $root 'AgentTrace.exe') '--smoke'
 Check-RealGui $root 'hardware'
 Check-RealGui $root 'warp' '--warp'
+Check-RealGui $root 'studio-hardware' '' 'light'
+Check-RealGui $root 'studio-warp' '--warp' 'light'
 Run-Checked (Join-Path $root 'AgentTrace.exe') '--smoke --demo'
+Run-Checked (Join-Path $root 'AgentTrace.exe') '--smoke --theme invalid' 2
+Run-Checked (Join-Path $root 'AgentTrace.exe') '--dump-bmp invalid.bmp' 2
 foreach ($path in $links + @($reg, $target)) { Check-Absent $path }
 $uninstall = Join-Path $target 'Uninstall.exe'
 $sentinel = Join-Path $target '用户文件.txt'

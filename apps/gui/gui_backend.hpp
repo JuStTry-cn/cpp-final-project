@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -246,6 +247,7 @@ struct EvidenceEvent {
     std::string summary;
 };
 
+struct TurnMessage { std::string role, text; };
 struct TurnDetail {
     bool ok = true;
     std::string error;
@@ -259,6 +261,7 @@ struct TurnDetail {
     std::size_t turn_index = 0;
     std::string timestamp;
     std::string content;
+    std::vector<TurnMessage> messages;
     std::string conversation_log_path;
     std::vector<std::string> intermediate_paths;
     std::vector<CandidateArtifact> candidate_artifacts;
@@ -386,6 +389,8 @@ public:
     virtual std::string backend_label() const = 0;
     virtual bool read_only_guard() const = 0;
     virtual bool offline_mode() const = 0;
+    virtual std::string theme_mode() { return "dark"; }
+    virtual void set_theme_mode(std::string_view) {}
     virtual std::vector<AgentSourceInfo> list_sources() = 0;
     virtual std::vector<ProjectSummary> list_projects() = 0;
     virtual std::uintmax_t total_logical_bytes() {
@@ -460,6 +465,11 @@ public:
 
 class MockGuiBackend final : public IGuiBackend {
 public:
+    std::string theme_mode() override { return theme_mode_; }
+    void set_theme_mode(std::string_view mode) override {
+        if(mode!="dark"&&mode!="light")throw std::invalid_argument("INVALID_THEME_MODE");
+        theme_mode_=std::string(mode);
+    }
     MockGuiBackend() { seed_demo_data(); }
 
     std::string backend_label() const override { return u8"演示数据 / MockGuiBackend"; }
@@ -642,6 +652,11 @@ public:
                 detail.turn_index = turn.turn_index;
                 detail.timestamp = turn.timestamp;
                 detail.content = turn.content;
+                const auto assistant=turn.content.find(u8"助手：");
+                if(assistant!=std::string::npos) {
+                    detail.messages.push_back({"user",turn.content.substr(0,assistant)});
+                    detail.messages.push_back({"assistant",turn.content.substr(assistant)});
+                }
                 detail.conversation_log_path = session.conversation_log_path;
                 detail.intermediate_paths = session.intermediate_paths;
                 for (const auto& artifact : session.artifacts) {
@@ -1076,6 +1091,7 @@ public:
     }
 
 private:
+    std::string theme_mode_="dark";
     struct MockTurn {
         std::string turn_id;
         std::size_t turn_index = 0;
