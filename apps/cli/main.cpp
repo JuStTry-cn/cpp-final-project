@@ -172,7 +172,7 @@ int run(const std::vector<std::string>& all) {
     const std::set<std::string> commands={"scan","import","search","trace","locate","tag","export","bench"};
     if(!commands.count(command))throw std::invalid_argument("Unknown command; see --help");
     validate_arguments(command,a);
-    ProtectedRoots protected_paths;ReadOptions source_options;std::vector<SourceLocation> scanned_sources;
+    ProtectedRoots protected_paths;ReadOptions source_options;std::vector<SourceLocation> scanned_sources;std::size_t scan_errors=0;
     if(a.options.count("--workspace-root")){const auto root=fs::absolute(fs::u8path(a.option("--workspace-root"))).lexically_normal();protected_paths.workspace_roots.push_back(root);source_options.workspace_roots.push_back(root);}
     if(a.options.count("--rule-root"))protected_paths.rule_roots.push_back(fs::absolute(fs::u8path(a.option("--rule-root"))).lexically_normal());
     if(a.options.count("--state-root"))protected_paths.state_roots.push_back(fs::absolute(fs::u8path(a.option("--state-root"))).lexically_normal());
@@ -193,15 +193,22 @@ int run(const std::vector<std::string>& all) {
         if(command=="scan") {
             std::vector<Diagnostic> diagnostics;
             scanned_sources=discover_sources(fs::u8path(a.positional[0]),source_options,&diagnostics);
-            for(const auto& d:diagnostics)std::cout<<"diagnostic="<<d.message<<'\n';
+            for(const auto& d:diagnostics) {
+                if(d.error)++scan_errors;
+                std::cout<<"diagnostic="<<d.message<<" path="<<redact(d.source_path)<<'\n';
+            }
         }
     }
     if(command=="import"){a.count(1);print_report(import_source(store,fs::u8path(a.positional[0]),a.option("--kind","auto"),source_options));}
     if(command=="scan") {
-        const auto& locations=scanned_sources;int errors=0;
+        const auto& locations=scanned_sources;auto errors=scan_errors;
         for(const auto& location:locations) {
             std::cout<<"source="<<location.kind<<" path="<<location.path.u8string()<<'\n';
-            try{print_report(import_source(store,location.path,location.kind,source_options));}
+            try{
+                const auto report=import_source(store,location.path,location.kind,source_options);
+                print_report(report);
+                for(const auto& d:report.diagnostics)if(d.error)++errors;
+            }
             catch(const std::exception& e){std::cerr<<location.path.u8string()<<": "<<redact(e.what())<<'\n';++errors;}
         }
         std::cout<<"discovered="<<locations.size()<<" errors="<<errors<<'\n';if(errors)return 1;

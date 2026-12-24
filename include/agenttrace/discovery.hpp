@@ -1,5 +1,6 @@
 #pragma once
 #include <filesystem>
+#include "agenttrace/models.hpp"
 #include <string>
 #include <vector>
 
@@ -12,6 +13,7 @@ struct AgentDirectory {
 // Only a known profile directory itself may be a local junction. Its parents,
 // resolved target and every suffix component must independently pass no-links.
 std::filesystem::path resolve_profile_directory(const std::filesystem::path& profile);
-std::vector<AgentDirectory> discover_local_agents(const std::filesystem::path& container);
+std::vector<AgentDirectory> discover_local_agents(const std::filesystem::path& container,
+                                                  std::vector<Diagnostic>* diagnostics = nullptr);
 bool skip_agent_directory(const std::filesystem::path& path);
 }

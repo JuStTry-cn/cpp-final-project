@@ -1,3 +1,4 @@
+#include "agenttrace/directory_walk.hpp"
 #include "agenttrace/rules.hpp"
 #include "agenttrace/core.hpp"
 #include <nlohmann/json.hpp>
@@ -75,16 +76,19 @@ struct Fixture {
 ApplyOptions confirmed() { ApplyOptions o; o.confirmed = true; return o; }
 std::map<std::string, std::string> tree(const fs::path& root) {
     std::map<std::string, std::string> result;
-    for (const auto& e : fs::recursive_directory_iterator(root)) {
-        const auto key = e.path().lexically_relative(root).generic_u8string();
-        if (e.is_directory()) result[key + "/"] = "directory";
-        else result[key] = read(e.path()) + "|mtime=" + std::to_string(fs::last_write_time(e.path()).time_since_epoch().count());
-    }
+    agenttrace::walk_directory(root, [&](const fs::path& path, fs::file_status status, unsigned) {
+        const auto key = path.lexically_relative(root).generic_u8string();
+        if (fs::is_directory(status)) result[key + "/"] = "directory";
+        else result[key] = read(path) + "|mtime=" + std::to_string(fs::last_write_time(path).time_since_epoch().count());
+        return fs::is_directory(status);
+    }, agenttrace::require_complete_walk);
     return result;
 }
 void no_target_temps(const fs::path& project) {
-    for (const auto& e : fs::recursive_directory_iterator(project))
-        RULE_CHECK(e.path().filename().u8string().rfind(".agenttrace-", 0) != 0);
+    agenttrace::walk_directory(project, [](const fs::path& path, fs::file_status status, unsigned) {
+        RULE_CHECK(path.filename().u8string().rfind(".agenttrace-", 0) != 0);
+        return fs::is_directory(status);
+    }, agenttrace::require_complete_walk);
 }
 std::vector<std::string> raw_lines(const std::string& text) {
     std::vector<std::string> out;
@@ -385,7 +389,10 @@ void spawn_crash(const Fixture& f, TransactionStage stage, std::size_t index) {
 }
 std::string only_batch(const fs::path& state) {
     std::vector<std::string> batches;
-    for (const auto& e : fs::directory_iterator(state / "rules_journal")) if (e.is_directory()) batches.push_back(e.path().filename().u8string());
+    agenttrace::walk_directory(state / "rules_journal", [&](const fs::path& path, fs::file_status status, unsigned) {
+        if (fs::is_directory(status)) batches.push_back(path.filename().u8string());
+        return false;
+    }, agenttrace::require_complete_walk);
     RULE_CHECK(batches.size() == 1); return batches[0];
 }
 void test_crash_recovery() {

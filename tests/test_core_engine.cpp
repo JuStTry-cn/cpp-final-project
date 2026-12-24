@@ -1,3 +1,4 @@
+#include "agenttrace/directory_walk.hpp"
 #include "test_junction.hpp"
 #include "agenttrace/core.hpp"
 #include "agenttrace/sources.hpp"
@@ -26,6 +27,7 @@
 #else
 #include <fcntl.h>
 #include <sys/wait.h>
+#include <sys/fsuid.h>
 #include <unistd.h>
 #endif
 namespace {
@@ -37,6 +39,7 @@ void regression_adapters(); void regression_search(); void regression_evidence()
 void regression_final_review();
 void regression_agent_families();
 void regression_migrated_container();
+void regression_partial_scan();
 void regression_adapter_boundaries();
 struct Temp {
     fs::path path;
@@ -54,10 +57,11 @@ fs::path fixtures() {
 }
 std::map<std::string,std::string> source_snapshot(const fs::path& root) {
     std::map<std::string,std::string> result;
-    for(const auto& entry:fs::recursive_directory_iterator(root)) {
-        const auto key=entry.path().lexically_relative(root).generic_u8string();
-        result[key]=entry.is_directory()?"directory":sha256(read(entry.path()))+":"+std::to_string(fs::last_write_time(entry.path()).time_since_epoch().count());
-    }
+    walk_directory(root,[&](const fs::path& path,fs::file_status status,unsigned) {
+        const auto key=path.lexically_relative(root).generic_u8string();
+        result[key]=fs::is_directory(status)?"directory":sha256(read(path))+":"+std::to_string(fs::last_write_time(path).time_since_epoch().count());
+        return fs::is_directory(status);
+    },require_complete_walk);
     return result;
 }
 SessionRecord native(const Store& s,const std::string& id) {
@@ -199,6 +203,7 @@ void test_core_adapters() {
     regression_adapters();
     regression_agent_families();
     regression_migrated_container();
+    regression_partial_scan();
     regression_adapter_boundaries();
     Temp temp;Store store(temp.path/"index.sqlite3");
     const auto kinds=AdapterRegistry::instance().kinds();REQUIRE(kinds.size()==7);
@@ -421,6 +426,65 @@ int run_cli(std::vector<std::string> args) {
     if(pid==0){const int sink=::open("/dev/null",O_RDWR);::dup2(sink,STDOUT_FILENO);::dup2(sink,STDERR_FILENO);::close(sink);std::vector<char*> argv;for(auto& arg:args)argv.push_back(arg.data());argv.push_back(nullptr);::execv(argv[0],argv.data());::_exit(127);}
     int status=0;if(::waitpid(pid,&status,0)!=pid)throw std::runtime_error("wait failed");return WIFEXITED(status)?WEXITSTATUS(status):99;
 #endif
+}
+void regression_partial_scan() {
+    Temp temp;
+    const auto root=temp.path/"rotating",good=root/"a.jsonl",bad=root/"b.jsonl",other=root/"nested/c.jsonl";
+    const std::string event=R"({"role":"user","content":"synthetic scan"})" "\n";
+    write(good,event);write(bad,event);write(other,event);
+    const auto original=source_snapshot(root);
+    const auto verify_partial=[&]() {
+        std::vector<Diagnostic> diagnostics;
+        const auto locations=discover_sources(root,{},&diagnostics);
+        REQUIRE(locations.size()==2&&locations[0].path==good&&locations[1].path==other);
+        REQUIRE(diagnostics.size()==1&&diagnostics.front().error);
+        REQUIRE(fs::u8path(diagnostics.front().source_path)==bad);
+        Store store(":memory:");
+        for(const auto& source:locations)import_source(store,source.path,source.kind);
+        REQUIRE(store.stats().sessions==2&&store.stats().turns==2);
+    };
+#ifdef _WIN32
+    struct Held {
+        HANDLE handle;
+        explicit Held(const fs::path& file,DWORD share):handle(CreateFileW(file.c_str(),GENERIC_WRITE,share,nullptr,OPEN_EXISTING,0,nullptr)) {
+            REQUIRE(handle!=INVALID_HANDLE_VALUE);
+        }
+        ~Held(){CloseHandle(handle);}
+    };
+    {
+        Held producer(good,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE);
+        Held exclusive(bad,0);
+        verify_partial();
+        const auto db=temp.path/"state/partial.sqlite3";
+        // A partial CLI scan signals errors=1 but must still commit both good logs.
+        REQUIRE(run_cli({"scan",root.u8string(),"--db",db.u8string()})==1);
+        REQUIRE(Store(db).stats().sessions==2);
+    }
+    std::cout<<"PASS Windows writer sharing + exclusive lock: two sessions, one diagnostic, CLI kept both\n";
+#else
+    // Even a root-run WSL test must see a real EACCES. Drop only this thread's
+    // filesystem UID for the read-only probe; keep the DB entirely in memory.
+    fs::permissions(temp.path,fs::perms::others_exec,fs::perm_options::add);
+    for(const auto& dir:{root,other.parent_path()})fs::permissions(dir,fs::perms::others_read|fs::perms::others_exec,fs::perm_options::add);
+    for(const auto& file:{good,other})fs::permissions(file,fs::perms::others_read,fs::perm_options::add);
+    fs::permissions(bad,fs::perms::none);
+    {
+        struct FsUid { int saved=::setfsuid(::geteuid()==0?65534: ::geteuid()); ~FsUid(){::setfsuid(saved);} } guard;
+        verify_partial();
+    }
+    fs::permissions(bad,fs::perms::owner_read|fs::perms::owner_write);
+    std::cout<<"PASS Linux unreadable file: two sessions and one diagnostic\n";
+#endif
+    REQUIRE(source_snapshot(root)==original);
+    // Simulate WorkBuddy rotating a queued child before its iterator opens.
+    const auto departed=root/"departed";fs::create_directory(departed);
+    std::size_t lost=0,readable=0;
+    walk_directory(root,[&](const fs::path& path,fs::file_status status,unsigned) {
+        if(path==departed)fs::remove(path);
+        if(path==good||path==other)++readable;
+        return fs::is_directory(status);
+    },[&](const fs::path& path,const char*){REQUIRE(path==departed);++lost;});
+    REQUIRE(readable==2&&lost==1);
 }
 void regression_migrated_container() {
     Temp temp;

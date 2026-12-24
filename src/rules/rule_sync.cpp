@@ -1,3 +1,4 @@
+#include "agenttrace/directory_walk.hpp"
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00
 #endif
@@ -716,8 +717,10 @@ std::vector<RuleFile> discover_rules(const DiscoveryOptions& options, const std:
         no_links(root / ".clinerules");
         if (fs::is_directory(root / ".clinerules")) {
             std::vector<fs::path> extra;
-            for (const auto& e : fs::directory_iterator(root / ".clinerules"))
-                if (e.path().extension() == ".md") extra.push_back(fs::path(".clinerules") / e.path().filename());
+            walk_directory(root / ".clinerules", [&](const fs::path& path, fs::file_status, unsigned) {
+                if (path.extension() == ".md") extra.push_back(fs::path(".clinerules") / path.filename());
+                return false;
+            }, require_complete_walk);
             std::sort(extra.begin(), extra.end());
             for (const auto& rel : extra) if (!selected_cline.count(rel)) candidates.emplace_back(rel, false);
         }
@@ -735,8 +738,10 @@ std::vector<RuleFile> discover_rules(const DiscoveryOptions& options, const std:
         no_links(root / ".qoder/rules");
         if (fs::is_directory(root / ".qoder/rules")) {
             std::vector<fs::path> extra;
-            for (const auto& e : fs::directory_iterator(root / ".qoder/rules"))
-                if (e.path().extension() == ".md") extra.push_back(fs::path(".qoder/rules") / e.path().filename());
+            walk_directory(root / ".qoder/rules", [&](const fs::path& path, fs::file_status, unsigned) {
+                if (path.extension() == ".md") extra.push_back(fs::path(".qoder/rules") / path.filename());
+                return false;
+            }, require_complete_walk);
             std::sort(extra.begin(), extra.end());
             for (const auto& rel : extra) if (!selected_qoder.count(rel)) candidates.emplace_back(rel, false);
         }
@@ -939,10 +944,11 @@ std::vector<RecoveryResult> RuleSync::recover_interrupted_batches() const {
         if (!fs::exists(journal)) return results;
         require_private(state_dir_); require_private(journal); StateLock lock(journal);
         std::vector<fs::path> batches;
-        for (const auto& e : fs::directory_iterator(journal)) {
-            no_links(e.path());
-            if (e.is_directory()) batches.push_back(e.path());
-        }
+        walk_directory(journal, [&](const fs::path& path, fs::file_status status, unsigned) {
+            no_links(path);
+            if (fs::is_directory(status)) batches.push_back(path);
+            return false;
+        }, require_complete_walk);
         std::sort(batches.begin(), batches.end());
         for (const auto& batch : batches) {
             RecoveryResult r; r.batch_id = path_text(batch.filename());

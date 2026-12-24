@@ -74,7 +74,7 @@ struct FileEvidence {
     std::uint64_t source_offset = 0;
 };
 struct UserTag { RecordId file_key; std::string tag; };
-struct Diagnostic { std::string source_path, message; std::uint64_t offset = 0; };
+struct Diagnostic { std::string source_path, message; std::uint64_t offset = 0; bool error = false; };
 struct StreamCheckpoint {
     std::string source_path, identity, boundary_fingerprint;
     std::uint64_t committed_offset = 0;

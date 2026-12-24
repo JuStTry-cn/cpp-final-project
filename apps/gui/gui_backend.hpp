@@ -132,9 +132,43 @@ enum class DiffLineKind { context, added, removed, meta };
 // View-Model structs (plain data; safe to copy between frames).
 // ---------------------------------------------------------------------------
 
+// Byte-preserving for UTF-8: only ASCII whitespace/control bytes are folded.
+// Do not apply this to the actual transcript, export snapshot or rule diff.
+inline std::string single_line_text(std::string_view input) {
+    std::string result;
+    result.reserve(input.size());
+    bool gap = false;
+    for (unsigned char c : input) {
+        if (c <= 32 || c == 127) { gap = !result.empty(); continue; }
+        if (gap) result.push_back(' ');
+        gap = false;
+        result.push_back(static_cast<char>(c));
+    }
+    return result;
+}
+
+struct NoticeLine {
+    std::string code, text;
+    bool error = false;
+};
 struct ActionResult {
     bool ok = false;
     std::string message;
+    std::vector<NoticeLine> details{};
+    std::size_t imported = 0, errors = 0;
+};
+struct CompactNotice {
+    static constexpr float height = 38.0f; // logical pixels
+    std::string summary;
+    std::vector<NoticeLine> details;
+    bool error = false;
+    bool visible() const { return !summary.empty(); }
+    void show(const ActionResult& result) {
+        summary = single_line_text(result.message);
+        details = result.details;
+        error = !result.ok;
+    }
+    void clear() { summary.clear(); details.clear(); error = false; }
 };
 
 struct AgentSourceInfo {

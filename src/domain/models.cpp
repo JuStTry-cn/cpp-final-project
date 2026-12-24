@@ -160,7 +160,11 @@ struct ReadOnlyFile::Impl {
 ReadOnlyFile::ReadOnlyFile(const fs::path& raw,bool allow_unc):impl_(std::make_unique<Impl>()) {
     impl_->allow_unc=allow_unc;impl_->path=safe_absolute(raw);validate_no_links(impl_->path,false,allow_unc);
 #ifdef _WIN32
-    impl_->handle=CreateFileW(impl_->path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    // Sharing allows the producer to append/rotate without granting us write access.
+    // OPEN_REPARSE_POINT prevents a swapped final link from being followed.
+    impl_->handle=CreateFileW(impl_->path.c_str(),GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
     if(impl_->handle==INVALID_HANDLE_VALUE)io_error("SOURCE_OPEN_FAILED");
     if(!GetFileInformationByHandle(impl_->handle,&impl_->original)||
        (impl_->original.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))io_error("SOURCE_NOT_REGULAR");

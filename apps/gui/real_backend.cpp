@@ -1,3 +1,4 @@
+#include "agenttrace/directory_walk.hpp"
 #include "real_backend.hpp"
 #include "agenttrace/store.hpp"
 #include "agenttrace/sources.hpp"
@@ -18,6 +19,48 @@ namespace fs = std::filesystem;
 namespace rr = agenttrace::rules;
 using J = nlohmann::json;
 std::string error_text(const std::exception& e) { return agenttrace::redact(e.what()); }
+std::string diagnostic_label(const std::string& code) {
+    if(code=="COMPRESSED_ZSTD_UNSUPPORTED")return u8"已跳过 Zstd 压缩日志";
+    if(code=="SUMMARY_ONLY_NO_USER_MESSAGES")return u8"仅含摘要无用户消息";
+    if(code=="SOURCE_OPEN_FAILED")return u8"无法打开文件";
+    if(code=="RECORD_INCOMPLETE_DEFERRED")return u8"等待写入完成";
+    if(code=="DIRECTORY_CHANGED_DURING_SCAN"||code=="DIRECTORY_ENTRY_UNAVAILABLE")return u8"目录变动";
+    return code;
+}
+// Aggregate structured diagnostics, not already formatted banners. Retain every
+// original code, path and offset for the scrolling detail view.
+struct ScanSummary {
+    ActionResult result;
+    void add(const Diagnostic& d) {
+        auto code=d.message.substr(0,d.message.find_first_of(": \r\n"));
+        if(code.empty())code="SCAN_FAILED";
+        if(d.error)++result.errors;
+        auto text=single_line_text(agenttrace::redact(d.message));
+        if(!d.source_path.empty()) text+="  |  "+single_line_text(agenttrace::redact(d.source_path))+":"+std::to_string(d.offset);
+        result.details.push_back({std::move(code),std::move(text),d.error});
+    }
+    void merge(const ActionResult& part,const std::string& name) {
+        if(!part.ok&&!part.errors) { add({name,part.message,0,true});return; }
+        result.imported+=part.imported;
+        result.errors+=part.errors;
+        result.details.push_back({{},single_line_text(name)+"  |  "+part.message,!part.ok});
+        for(const auto& line:part.details)result.details.push_back({line.code,single_line_text(name)+"  |  "+line.text,line.error});
+    }
+    ActionResult finish() {
+        result.ok=result.errors==0;
+        result.message=u8"扫描完成：已收录 "+std::to_string(result.imported);
+        if(result.errors)result.message+=u8" · 失败 "+std::to_string(result.errors);
+        std::map<std::pair<bool,std::string>,std::size_t> groups;
+        for(const auto& line:result.details)if(!line.code.empty())++groups[{!line.error,line.code}];
+        std::size_t shown=0;
+        for(const auto& [key,count]:groups) {
+            if(shown==3){result.message+=u8" · 其他 "+std::to_string(groups.size()-shown)+u8" 类";break;}
+            result.message+=u8" · "+single_line_text(diagnostic_label(key.second))+u8" ×"+std::to_string(count);
+            ++shown;
+        }
+        return std::move(result);
+    }
+};
 std::string uid(std::string_view prefix) {
     static std::uint64_t counter = 0;
     return stable_id(prefix, std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ":" + std::to_string(++counter));
@@ -193,15 +236,18 @@ struct RealGuiBackend::Impl {
         std::vector<Diagnostic> discovery_diagnostics;
         if (directory) locations = discover_sources(path, options, &discovery_diagnostics);
         else locations.push_back({path, AdapterRegistry::instance().detect(path).kind()});
-        std::size_t count = 0, errors = 0; std::string diagnostics;
-        for(const auto& d:discovery_diagnostics)diagnostics+="\n"+d.message;
+        ScanSummary summary;
+        for(const auto& d:discovery_diagnostics)summary.add(d);
         for (const auto& location : locations) {
             try {
-                const auto report = import_source(*store, location.path, location.kind, options); ++count;
-                for (const auto& d : report.diagnostics) diagnostics += "\n" + d.message;
-            } catch (const std::exception& e) { ++errors; diagnostics += "\n" + error_text(e); }
+                const auto report = import_source(*store, location.path, location.kind, options);
+                ++summary.result.imported;
+                for (const auto& d : report.diagnostics) summary.add(d);
+            } catch (const std::exception& e) {
+                summary.add({location.path.u8string(),error_text(e),0,true});
+            }
         }
-        return {errors == 0, u8"只读扫描完成：来源 " + std::to_string(count) + u8"，失败 " + std::to_string(errors) + diagnostics};
+        return summary.finish();
     }
 };
 RealGuiBackend::RealGuiBackend(fs::path state, ProtectedRoots roots, std::optional<AgentProbeRoots> probe_roots) : impl_(std::make_unique<Impl>()) {
@@ -307,7 +353,8 @@ std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_agent_directories() {
 }
 std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_custom_directory(std::string_view raw) {
     std::vector<AgentDirectoryCandidate> out;
-    for(const auto& found:discover_local_agents(fs::u8path(raw))) {
+    std::vector<Diagnostic> issues;
+    for(const auto& found:discover_local_agents(fs::u8path(raw),&issues)) {
         // Preserve the default candidate ID and junction provenance when a custom
         // container also contains that exact real directory.
         auto prior=std::find_if(impl_->probed.begin(),impl_->probed.end(),[&](const auto& entry){
@@ -318,6 +365,12 @@ std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_custom_directory(std:
         item.path=found.path.u8string();item.id=stable_id("custom-agent",item.path);
         item.name=found.name;item.adapter_kind=found.adapter_kind;item.existence=DiskExistence::exists;
         impl_->probed.emplace(item.id,item);out.push_back(std::move(item));
+    }
+    if(!issues.empty()) {
+        AgentDirectoryCandidate warning;warning.name=u8"部分目录不可用";
+        warning.id=stable_id("probe-diagnostic",raw);warning.path=std::string(raw);
+        warning.diagnostic=issues.front().message+u8" ×"+std::to_string(issues.size());
+        out.push_back(std::move(warning));
     }
     return out;
 }
@@ -331,12 +384,12 @@ ActionResult RealGuiBackend::scan_agent_candidates(const std::vector<std::string
             if(it==impl_->probed.end()||!selected.insert(id).second||it->second.existence!=DiskExistence::exists)
                 throw std::invalid_argument("AGENT_CANDIDATE_INVALID_OR_UNAVAILABLE");
         }
-        bool ok=true;std::string message;
+        ScanSummary summary;
         for(const auto& id:ids) {
-            const auto result=add_authorized_directory(impl_->probed.at(id).path);
-            ok=ok&&result.ok;message+=impl_->probed.at(id).name+": "+result.message+"\n";
+            const auto& candidate=impl_->probed.at(id);
+            summary.merge(add_authorized_directory(candidate.path),candidate.name);
         }
-        return {ok,message};
+        return summary.finish();
     }catch(const std::exception& e){return {false,error_text(e)};}
 }
 ActionResult RealGuiBackend::import_path(std::string_view path) {
@@ -375,9 +428,11 @@ ActionResult RealGuiBackend::add_rule_directory(std::string_view raw, RuleScope 
 }
 ActionResult RealGuiBackend::rebuild_index() {
     try {
-        std::string message; bool success = true; const auto inputs = impl_->rescan_paths;
-        for (const auto& p : inputs) { const auto r = impl_->import_one(p, false); success &= r.ok; if (!message.empty()) message += "\n"; message += r.message; }
-        return {success, message.empty() ? u8"暂无授权来源；请先添加目录或导入文件" : message};
+        const auto inputs = impl_->rescan_paths;
+        if(inputs.empty())return {true,u8"暂无授权来源；请先添加目录或导入文件"};
+        ScanSummary summary;
+        for(const auto& p:inputs)summary.merge(import_path(p.u8string()),agenttrace::redact(p.u8string()));
+        return summary.finish();
     } catch (const std::exception& e) { return {false, error_text(e)}; }
 }
 SearchResults RealGuiBackend::search(const SearchFilters& filters) {
@@ -600,20 +655,18 @@ ActionResult RealGuiBackend::set_rule_snippet_enabled(std::string_view id,bool e
 std::vector<RuleTarget> RealGuiBackend::list_rule_targets() {
     const auto fragments=impl_->fragments(impl_->snippets);auto options=impl_->discovery();
     for(const auto& root:impl_->rule_roots) {
-        const auto directory=root.first/".clinerules";validate_no_links(directory,true);
-        if(fs::is_directory(fs::symlink_status(directory)))for(const auto& entry:fs::directory_iterator(directory))
-            if(entry.path().extension()==".md") {
-                const auto relative=fs::path(".clinerules")/entry.path().filename();
-                if(std::find(options.selected_clinerules.begin(),options.selected_clinerules.end(),relative)==options.selected_clinerules.end())
-                    options.selected_clinerules.push_back(relative);
-            }
-        const auto qoder=root.first/".qoder/rules";validate_no_links(qoder,true);
-        if(fs::is_directory(fs::symlink_status(qoder)))for(const auto& entry:fs::directory_iterator(qoder))
-            if(entry.path().extension()==".md") {
-                const auto relative=fs::path(".qoder/rules")/entry.path().filename();
-                if(std::find(options.selected_qoder_rules.begin(),options.selected_qoder_rules.end(),relative)==options.selected_qoder_rules.end())
-                    options.selected_qoder_rules.push_back(relative);
-            }
+        const auto collect=[&](const fs::path& relative_dir,std::vector<fs::path>& selected) {
+            const auto directory=root.first/relative_dir;validate_no_links(directory,true);
+            std::error_code ec;
+            if(!fs::is_directory(fs::symlink_status(directory,ec)))return;
+            walk_directory(directory,[&](const fs::path& path,fs::file_status,unsigned) {
+                const auto relative=relative_dir/path.filename();
+                if(path.extension()==".md"&&std::find(selected.begin(),selected.end(),relative)==selected.end())selected.push_back(relative);
+                return false;
+            },require_complete_walk);
+        };
+        collect(".clinerules",options.selected_clinerules);
+        collect(".qoder/rules",options.selected_qoder_rules);
     }
     std::vector<RuleTarget> out;
     for(const auto& file:rr::discover_rules(options,fragments)) {

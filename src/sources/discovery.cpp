@@ -1,3 +1,4 @@
+#include "agenttrace/directory_walk.hpp"
 #include "agenttrace/discovery.hpp"
 #include "agenttrace/models.hpp"
 #include <algorithm>
@@ -119,7 +120,7 @@ bool skip_agent_directory(const fs::path& path) {
            (name.size() >= 9 && name.rfind("dawn", 0) == 0 && name.compare(name.size()-5, 5, "cache") == 0);
 }
 
-std::vector<AgentDirectory> discover_local_agents(const fs::path& container) {
+std::vector<AgentDirectory> discover_local_agents(const fs::path& container, std::vector<Diagnostic>* diagnostics) {
     local_only(container);
     const auto root = container.lexically_normal();
     validate_no_links(root);
@@ -147,17 +148,16 @@ std::vector<AgentDirectory> discover_local_agents(const fs::path& container) {
     if (!match(root)) {
         // Bounded metadata walk. Never follow links found inside a custom container.
         std::size_t visited = 0;
-        for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied);
-             it != fs::recursive_directory_iterator(); ++it) {
+        auto issue = [&](const fs::path& path, const char* code) {
+            if (diagnostics) diagnostics->push_back({path.u8string(),code,0,true});
+        };
+        walk_directory(root, [&](const fs::path& path, fs::file_status status, unsigned depth) {
             if (++visited > 50000) throw std::runtime_error("CONTAINER_TOO_LARGE_SELECT_NARROWER_ROOT");
-            if (it.depth() >= 5) it.disable_recursion_pending();
-            std::error_code ec;
-            const auto status = it->symlink_status(ec);
-            if (ec || !fs::is_directory(status) || skip_agent_directory(it->path())) { it.disable_recursion_pending(); continue; }
-            try { validate_no_links(it->path()); }
-            catch (const std::exception&) { it.disable_recursion_pending(); continue; }
-            if (match(it->path())) it.disable_recursion_pending();
-        }
+            if (!fs::is_directory(status) || skip_agent_directory(path)) return false;
+            try { validate_no_links(path); }
+            catch (const std::exception&) { issue(path,"DIRECTORY_ACCESS_REFUSED"); return false; }
+            return !match(path) && depth < 5;
+        }, issue);
     }
     std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.path < b.path; });
     return out;

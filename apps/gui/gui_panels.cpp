@@ -51,7 +51,8 @@ void wrapped_str(ImU32 color, const std::string& text) {
     wrapped_text(color, text.c_str());
 }
 
-std::string fit_text(const std::string& text, float max_width) {
+std::string fit_text(std::string_view input, float max_width) {
+    const auto text = single_line_text(input);
     if (max_width <= 0.0f) return {};
     if (ImGui::CalcTextSize(text.c_str()).x <= max_width) return text;
     const char* ellipsis = "...";
@@ -325,7 +326,7 @@ void draw_highlighted_text(ImDrawList* draw_list, const ImVec2& pos, ImU32 color
     if (max_width <= 0.0f) return;
     const std::string shown = fit_text(text, max_width);
     const std::string lowered_shown = lower_ascii_copy(shown);
-    const std::string lowered_keyword = lower_ascii_copy(keyword);
+    const std::string lowered_keyword = lower_ascii_copy(single_line_text(keyword));
     const std::size_t match = lowered_keyword.empty()
                                   ? std::string::npos
                                   : lowered_shown.find(lowered_keyword);
@@ -334,8 +335,8 @@ void draw_highlighted_text(ImDrawList* draw_list, const ImVec2& pos, ImU32 color
         return;
     }
     const std::string prefix = shown.substr(0, match);
-    const std::string matched = shown.substr(match, keyword.size());
-    const std::string suffix = shown.substr(match + keyword.size());
+    const std::string matched = shown.substr(match, lowered_keyword.size());
+    const std::string suffix = shown.substr(match + lowered_keyword.size());
     ImVec2 cursor = pos;
     if (!prefix.empty()) {
         draw_list->AddText(cursor, color, prefix.c_str());
@@ -430,6 +431,7 @@ const char* ui_extra_glyphs() noexcept {
         u8"重量钥钮链错键长闭问间队附除随雅零需静非靠面顶项顺须预题验骤骨黑鼠（），：；？"
         u8"探测本机目录候选授权并扫描所选默认全部不勾选仅检查目录是否存在确认后读取会话适配器不可用取消暂无候选"
         u8"选择自定义目录探测（如）解析自联接目录探测全局规则目录授权归档未发现可用候选已添加到列表成功请勾选后授权并扫描所选"
+        u8"查看详情×关闭诊断信息明细已跳过压缩日志仅含摘要无用户消息扫描完成已收录失败无法打开文件等待写入完成目录变动其他类部分不可用错误提示"
         u8"深色主题浅色主题导入重扫时间线命中轮次打开位置复制整轮脱敏导出存放路径详情完整记录用户助手新增新建受管区块来源分布逻辑体积概览本地索引●·→";
 }
 
@@ -447,8 +449,8 @@ struct GuiPanels::Impl {
     bool read_only_guard_cache = true;
     bool offline_cache = true;
 
-    std::string toolbar_notice;
-    bool toolbar_notice_error = false;
+    CompactNotice toolbar_notice;
+    bool request_details = false;
     bool request_agent_probe = false;
     std::string probe_message;
     std::vector<AgentDirectoryCandidate> agent_candidates, global_profiles;
@@ -527,8 +529,7 @@ struct GuiPanels::Impl {
     }
 
     void notify_toolbar(bool ok, const std::string& message) {
-        toolbar_notice = message;
-        toolbar_notice_error = !ok;
+        toolbar_notice.show({ok, message});
     }
 
     void notify_trace(bool ok, const std::string& message) {
@@ -609,6 +610,7 @@ struct GuiPanels::Impl {
             results.error = u8"检索失败：未知异常";
             results.notice = results.error;
         }
+        if (!results.ok) notify_toolbar(false, results.error);
     }
 
     void load_snippet_into_editor() {
@@ -1101,23 +1103,23 @@ struct GuiPanels::Impl {
             if(ImGui::BeginPopup("##import_popup")) {
                 if(ImGui::MenuItem(u8"添加授权目录...")) {
                     const auto picked=win::pick_folder(owner_hwnd,u8"选择要授权只读访问的会话根目录");
-                    if(picked.ok){const auto result=guarded([&](){return backend->add_authorized_directory(picked.path_utf8);});if(result.ok)reload_all();notify_toolbar(result.ok,result.message);}
+                    if(picked.ok){const auto result=guarded([&](){return backend->add_authorized_directory(picked.path_utf8);});if(result.ok||result.imported)reload_all();toolbar_notice.show(result);}
                     else if(!picked.cancelled)notify_toolbar(false,picked.message);
                 }
                 if(ImGui::MenuItem(u8"选择 JSON 会话文件...")) {
                     const auto picked=win::pick_open_json(owner_hwnd,u8"选择要只读导入的 JSON 会话文件");
-                    if(picked.ok){const auto result=guarded([&](){return backend->import_path(picked.path_utf8);});if(result.ok)reload_all();notify_toolbar(result.ok,result.message);}
+                    if(picked.ok){const auto result=guarded([&](){return backend->import_path(picked.path_utf8);});if(result.ok||result.imported)reload_all();toolbar_notice.show(result);}
                     else if(!picked.cancelled)notify_toolbar(false,picked.message);
                 }
                 if(ImGui::MenuItem(u8"选择会话或导出目录...")) {
                     const auto picked=win::pick_folder(owner_hwnd,u8"选择要只读导入的会话或导出目录");
-                    if(picked.ok){const auto result=guarded([&](){return backend->import_path(picked.path_utf8);});if(result.ok)reload_all();notify_toolbar(result.ok,result.message);}
+                    if(picked.ok){const auto result=guarded([&](){return backend->import_path(picked.path_utf8);});if(result.ok||result.imported)reload_all();toolbar_notice.show(result);}
                     else if(!picked.cancelled)notify_toolbar(false,picked.message);
                 }
                 ImGui::EndPopup();
             }
             ImGui::SameLine(0,6*s);
-            if(secondary_button(u8"重扫")){const auto result=guarded([&](){return backend->rebuild_index();});if(result.ok)reload_all();notify_toolbar(result.ok,result.message);}
+            if(secondary_button(u8"重扫")){const auto result=guarded([&](){return backend->rebuild_index();});if(result.ok||result.imported)reload_all();toolbar_notice.show(result);}
             ImGui::SameLine(0,6*s);
             if(secondary_button(theme::light?u8"深色":u8"浅色")) {
                 const auto result=guarded([&](){backend->set_theme_mode(theme::light?"dark":"light");return ActionResult{true,{}};});
@@ -1132,23 +1134,50 @@ struct GuiPanels::Impl {
 
 
     void draw_error_banner() {
-        std::string banner;
-        if (active_tab == 0 && !results.ok && !results.error.empty()) {
-            banner = results.error;
-        } else if (toolbar_notice_error && !toolbar_notice.empty()) {
-            banner = toolbar_notice;
+        if (!toolbar_notice.visible()) return;
+        const float s=ui_scale(), height=CompactNotice::height*s;
+        const auto color=toolbar_notice.error?palette().red:palette().green;
+        const auto origin=ImGui::GetCursorScreenPos();
+        const float width=ImGui::GetContentRegionAvail().x;
+        // The summary is drawn, not laid out as wrapped text. Reserve one row
+        // regardless of the number of diagnostics or the length of a path.
+        theme::FontScope font(theme::fonts.small);
+        auto* draw=ImGui::GetWindowDrawList();
+        draw->AddRectFilled(origin,{origin.x+width,origin.y+height},theme::pill_background(color),6*s);
+        const float buttons=164*s;
+        draw_text_elided(draw,{origin.x+10*s,origin.y+(height-ImGui::GetFontSize())*.5f},
+                         color,toolbar_notice.summary,width-buttons-20*s);
+        ImGui::PushID("toolbar_notice");
+        ImGui::SetCursorScreenPos({origin.x+width-buttons,origin.y+5*s});
+        if (ImGui::Button(u8"查看详情",{78*s,28*s})) request_details=true;
+        ImGui::SameLine(0,6*s);
+        if (ImGui::Button(u8"× 关闭",{72*s,28*s})) toolbar_notice.clear();
+        ImGui::PopID();
+        ImGui::SetCursorScreenPos(origin);
+        ImGui::Dummy({width,height});
+    }
+
+    void draw_notice_details() {
+        const char* id=u8"诊断详情##notice_details";
+        if (request_details) { ImGui::OpenPopup(id); request_details=false; }
+        const auto display=ImGui::GetIO().DisplaySize;
+        const float s=ui_scale();
+        ImGui::SetNextWindowSize({std::min(display.x*.9f,840*s),std::min(display.y*.8f,520*s)},ImGuiCond_Appearing);
+        if (!ImGui::BeginPopupModal(id,nullptr,ImGuiWindowFlags_NoSavedSettings)) return;
+        ImGui::BeginChild("##diagnostic_lines",{0,-ImGui::GetFrameHeightWithSpacing()},
+                          ImGuiChildFlags_Borders,ImGuiWindowFlags_HorizontalScrollbar);
+        text_color_str(palette().ink,toolbar_notice.summary);
+        ImGui::Separator();
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(toolbar_notice.details.size()));
+        while (clipper.Step()) for (int i=clipper.DisplayStart;i<clipper.DisplayEnd;++i) {
+            const auto& line=toolbar_notice.details[static_cast<std::size_t>(i)];
+            text_color_str(line.error?palette().red:palette().sub,
+                std::to_string(i+1)+(line.error?u8"  错误  ":u8"  提示  ")+line.text);
         }
-        if (banner.empty()) return;
-        const float s = ui_scale();
-        const ImVec2 start = ImGui::GetCursorScreenPos();
-        ImGui::Indent(10.0f * s);
-        wrapped_str(palette().red, u8"错误：" + banner);
-        const ImVec2 end = ImGui::GetItemRectMax();
-        ImGui::Unindent(10.0f * s);
-        ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(start.x, start.y + 1.0f * s),
-                                                  ImVec2(start.x + 3.0f * s, end.y), palette().red,
-                                                  1.5f * s);
-        ImGui::Spacing();
+        ImGui::EndChild();
+        if (ImGui::Button(u8"关闭")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
     }
 
     // -----------------------------------------------------------------------
@@ -1300,7 +1329,7 @@ struct GuiPanels::Impl {
         const auto bg=selected?palette().selected:(ImGui::IsItemHovered()?palette().hover:palette().surface);
         draw->AddRectFilled(pos,ImVec2(pos.x+width,pos.y+height),bg,9*s);
         draw->AddRect(pos,ImVec2(pos.x+width,pos.y+height),selected?palette().accent:palette().border,9*s,0,1);
-        draw_badge_at(draw,ImVec2(pos.x+12*s,pos.y+10*s),agent.c_str(),source_color(kind));
+        draw_badge_at(draw,ImVec2(pos.x+12*s,pos.y+10*s),fit_text(agent,width-36*s).c_str(),source_color(kind));
         draw_text_elided(draw,ImVec2(pos.x+12*s,pos.y+39*s),palette().ink,title,width-24*s);
         draw_highlighted_text(draw,ImVec2(pos.x+12*s,pos.y+64*s),palette().sub,snippet,keyword,width-24*s);
         {theme::FontScope font(theme::fonts.small);draw_text_elided(draw,ImVec2(pos.x+12*s,pos.y+89*s),palette().muted,meta,width-24*s);}
@@ -2312,7 +2341,7 @@ struct GuiPanels::Impl {
         for (const auto& candidate : agent_candidates) if (candidate.selected && candidate.existence == DiskExistence::exists) selected.push_back(candidate.id);
         if (primary_button(u8"授权并扫描所选", !selected.empty())) {
             const auto result = guarded([this, &selected]() { return backend->scan_agent_candidates(selected); });
-            reload_all(); notify_toolbar(result.ok, result.message); ImGui::CloseCurrentPopup();
+            reload_all(); toolbar_notice.show(result); ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
         if (secondary_button(u8"取消")) ImGui::CloseCurrentPopup();
@@ -2320,6 +2349,7 @@ struct GuiPanels::Impl {
     }
 
     void draw_modals() {
+        draw_notice_details();
         draw_agent_probe_modal();
         draw_export_modal();
         draw_sync_confirm_modal();
@@ -2365,7 +2395,7 @@ void GuiPanels::set_backend(IGuiBackend* backend) {
     impl_->file_error.clear();
     impl_->trace_notice.clear();
     impl_->toolbar_notice.clear();
-    impl_->toolbar_notice_error = false;
+    impl_->request_details = false;
     impl_->rules_notice.clear();
     impl_->snippet_drafts.clear();
     impl_->invalidate_sync_preview(false);

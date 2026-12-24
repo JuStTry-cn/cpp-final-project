@@ -27,6 +27,34 @@ void test_gui_backend(){
     const auto base=fs::temp_directory_path()/("agenttrace-backend-"+std::to_string(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
     fs::create_directory(base);
     struct Cleanup{fs::path p;~Cleanup(){std::error_code ec;fs::remove_all(p,ec);}}cleanup{base};
+    {
+        check(single_line_text(" \r\n\tA  B   \r\n中文 \t  C  ")=="A B 中文 C","card title, preview and tabs become one line");
+        check(single_line_text("\r\n  \t").empty(),"whitespace-only card");
+        check(single_line_text(u8"矩阵\n\n显存🚀")==u8"矩阵 显存🚀","UTF-8 remains intact");
+        const auto folder=base/"scan-diagnostics";
+        for(int i=0;i<18;++i)write(folder/("compressed-"+std::to_string(i)+".zstd"),"unused");
+        for(int i=0;i<11;++i)write(folder/("summary-"+std::to_string(i)+".json"),
+            R"({"record":{"identity":{},"rows":{"title":{"val":"summary"}}}})");
+        RealGuiBackend backend(base/"diagnostics-state");
+        const auto result=backend.add_authorized_directory(folder.u8string());
+        check(result.ok&&result.errors==0&&result.imported==11,"skips and summaries are informational");
+        check(result.message.find(u8"已跳过 Zstd 压缩日志 ×18")!=std::string::npos&&
+              result.message.find(u8"仅含摘要无用户消息 ×11")!=std::string::npos,"duplicate diagnostics aggregated");
+        check(result.message.find_first_of("\r\n\t")==std::string::npos&&result.details.size()==29,"one line, all individual details retained");
+        CompactNotice notice;notice.show(result);
+        check(notice.visible()&&!notice.error&&notice.details.size()==29&&notice.height==38,"compact banner state");
+        check(std::any_of(notice.details.begin(),notice.details.end(),[](const auto& line){return line.text.find("compressed-17.zstd")!=std::string::npos;}),"path in detail");
+        notice.clear();check(!notice.visible()&&notice.details.empty(),"dismiss clears summary and details");
+        const auto partial=base/"partial";
+        for(const auto& name:{"a.jsonl","z.jsonl"})write(partial/name,R"({"role":"user","content":"ok"})" "\n");
+        write(partial/"api_conversation_history.json","not valid JSON");
+        const auto mixed=backend.add_authorized_directory(partial.u8string());
+        check(!mixed.ok&&mixed.errors==1&&mixed.imported==2&&mixed.details.size()==1&&mixed.details[0].error,"bad import isolated, two good sessions committed");
+        const auto refreshed=backend.rebuild_index();notice.show(refreshed);
+        check(notice.error&&refreshed.errors==1&&notice.summary.find(u8"×18")!=std::string::npos&&notice.summary.find(u8"×11")!=std::string::npos,"rescan keeps aggregates and separate errors");
+        check(notice.summary.find_first_of("\n\r")==std::string::npos,"no multiline banner after refresh");
+        std::cout<<"PASS compact notices: 18 + 11 diagnostics, details, dismissal, partial success and single-line cards\n";
+    }
     const auto theme_state=base/"theme-state";
     {
         RealGuiBackend backend(theme_state);check(backend.theme_mode()=="dark","default Obsidian theme");

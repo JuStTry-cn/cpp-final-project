@@ -1,3 +1,4 @@
+#include "agenttrace/directory_walk.hpp"
 #include "agenttrace/sources.hpp"
 #include "agenttrace/discovery.hpp"
 #include "agenttrace/store.hpp"
@@ -478,26 +479,26 @@ public:
         b.inventory_refresh=true;b.assets.clear();
         std::set<std::string> seen;
         std::uint64_t total=0;
-        for(auto it=fs::recursive_directory_iterator(dir,fs::directory_options::skip_permission_denied);it!=fs::recursive_directory_iterator();++it) {
-            if(skip_agent_directory(it->path())) {it.disable_recursion_pending();continue;}
-            const auto status=it->symlink_status();
-            if(fs::is_symlink(status)){it.disable_recursion_pending();b.diagnostics.push_back({it->path().u8string(),"INVENTORY_LINK_REFUSED",0});continue;}
+        auto issue=[&](const fs::path& p,const char* code){b.diagnostics.push_back({p.u8string(),code,0,true});};
+        walk_directory(dir,[&](const fs::path& raw_path,fs::file_status status,unsigned){
+            if(skip_agent_directory(raw_path))return false;
+            if(fs::is_symlink(status)){issue(raw_path,"INVENTORY_LINK_REFUSED");return false;}
             try {
-                const auto path=allowed(it->path(),options);
-                if(!fs::is_regular_file(status))continue;
+                const auto path=allowed(raw_path,options);
+                if(fs::is_directory(status))return true;
+                if(!fs::is_regular_file(status))return false;
                 ReadOnlyFile entry(path,options.allow_unc);const auto id=entry.identity();
-                if(!seen.insert(id).second)continue;
+                if(seen.count(id))return false;
+                entry.verify_unchanged();
+                seen.insert(id);
                 total+=entry.size();b.assets.push_back({stable_id("asset",id),path.u8string(),entry.size()});
                 if(path.filename()!="transcript.jsonl") {
                     auto file=describe_file(path.u8string());file.logical_bytes=entry.size();
                     refresh_existence(file,{dir});b.files.push_back(std::move(file));
                 }
-                entry.verify_unchanged();
-            } catch(const std::exception&) {
-                it.disable_recursion_pending(); // In particular, never enter a refused NTFS junction.
-                b.diagnostics.push_back({it->path().u8string(),"INVENTORY_ENTRY_REFUSED",0});
-            }
-        }
+            } catch(const std::exception&) {issue(raw_path,"INVENTORY_ENTRY_REFUSED");}
+            return false;
+        },issue);
         if(b.incremental&&b.sessions.empty())b.sessions=o.prior_sessions;
         for(auto& session:b.sessions)session.logical_bytes=total;
         return b;
@@ -710,31 +711,36 @@ std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptio
         catch(const std::invalid_argument&){if(diagnostics)diagnostics->push_back({root.u8string(),"NO_READABLE_CONVERSATION: unsupported or encrypted file",0});}
         return out;
     }
-    if(AdapterRegistry::instance().get("desktop_session").accepts(root)){out.push_back({root,"desktop_session"});return out;}
-    for(auto it=fs::recursive_directory_iterator(root,fs::directory_options::skip_permission_denied);it!=fs::recursive_directory_iterator();++it) {
-        if(skip_agent_directory(it->path())) {it.disable_recursion_pending();continue;}
-        // Reject a linked root at entry; isolate refused descendants so unrelated
-        // local sessions in a large container remain available.
-        fs::path path;
-        try { path=allowed(it->path(),o); }
-        catch(const std::exception&) {
-            it.disable_recursion_pending();
-            if(diagnostics)diagnostics->push_back({it->path().u8string(),"SCAN_LINK_OR_ACCESS_REFUSED",0});
-            continue;
+    const auto issue=[&](const fs::path& p,const char* code){
+        if(diagnostics)diagnostics->push_back({p.u8string(),code,0,true});
+    };
+    const auto desktop=[&](const fs::path& path){
+        try {return AdapterRegistry::instance().get("desktop_session").accepts(path);}
+        catch(const std::exception&){issue(path,"DESKTOP_TRANSCRIPT_UNAVAILABLE");return false;}
+    };
+    if(desktop(root)){out.push_back({root,"desktop_session"});return out;}
+    walk_directory(root,[&](const fs::path& raw_path,fs::file_status status,unsigned){
+        if(skip_agent_directory(raw_path))return false;
+        if(fs::is_symlink(status)){issue(raw_path,"SCAN_LINK_OR_ACCESS_REFUSED");return false;}
+        try {
+            const auto path=allowed(raw_path,o);
+            if(fs::is_directory(status)) {
+                if(!desktop(path))return true;
+                out.push_back({path,"desktop_session"});
+            } else if(fs::is_regular_file(status)&&path.filename()!="transcript.jsonl"&&!compressed(path)&&
+                      (path.extension()==".jsonl"||path.extension()==".json")) {
+                ReadOnlyFile verify(path,o.allow_unc);
+                try {out.push_back({path,AdapterRegistry::instance().detect(path).kind()});}
+                catch(const std::invalid_argument&) {} // Non-conversation JSON is normal.
+            }
+        } catch(const std::exception& e) {
+            // Keep paths separate and never forward raw parser content to diagnostics.
+            issue(raw_path,std::string_view(e.what())=="SOURCE_OPEN_FAILED"?"SOURCE_OPEN_FAILED":"SCAN_LINK_OR_ACCESS_REFUSED");
         }
-        const auto status=it->symlink_status();
-        if(fs::is_symlink(status)){it.disable_recursion_pending();continue;}
-        if(fs::is_directory(status)) {
-            if(AdapterRegistry::instance().get("desktop_session").accepts(path)){out.push_back({path,"desktop_session"});it.disable_recursion_pending();}
-            continue;
-        }
-        if(!fs::is_regular_file(status)||path.filename()=="transcript.jsonl"||compressed(path))continue;
-        if(path.extension()!=".jsonl"&&path.extension()!=".json")continue;
-        try{ReadOnlyFile verify(path,o.allow_unc);out.push_back({path,AdapterRegistry::instance().detect(path).kind()});}
-        catch(const std::invalid_argument&){}
-    }
+        return false;
+    },issue);
     std::sort(out.begin(),out.end(),[](const auto& a,const auto& b){return a.path.u8string()<b.path.u8string();});
-    if(out.empty()&&diagnostics)diagnostics->push_back({root.u8string(),"NO_READABLE_CONVERSATION: no readable session files; unsupported or encrypted stores are skipped",0});
+    if(out.empty()&&diagnostics&&diagnostics->empty())diagnostics->push_back({root.u8string(),"NO_READABLE_CONVERSATION: no readable session files; unsupported or encrypted stores are skipped",0});
     return out;
 }
 ImportReport import_source(Store& store,const fs::path& raw,std::string kind,ReadOptions o) {
