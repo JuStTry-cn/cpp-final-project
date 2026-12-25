@@ -50,6 +50,8 @@ protected:
         test("a single-file import stays limited to that file",&GuiBackendUnitTest::single_file_import);
         test("rule snippets survive a restart",&GuiBackendUnitTest::saved_snippets);
         test("rule files are opened, edited and restored",&GuiBackendUnitTest::rule_file_editing);
+        test("existing rule files are found and explained",&GuiBackendUnitTest::rule_directory_search);
+        test("only rule files are writable in a session source",&GuiBackendUnitTest::rules_in_read_only_source);
         test("a sync is reported even if settings cannot be saved",&GuiBackendUnitTest::unsaved_settings_warning);
         test("overlapping sources and selective removal",&GuiBackendUnitTest::overlapping_sources);
         test("empty and failed sources stay protected",&GuiBackendUnitTest::empty_and_failed_sources);
@@ -64,6 +66,8 @@ private:
     void background_scan();
     void workspace_authorization();
     void saved_theme();
+    void rule_directory_search();
+    void rules_in_read_only_source();
     void trace_export_and_rules();
     void session_order();
     void hit_order();
@@ -255,8 +259,7 @@ void GuiBackendUnitTest::workspace_authorization() {
         const auto turn=before.timeline.at(0).turn_id;
         const auto preview=backend.preview_markdown(turn);
         check(preview.ok&&!backend.export_markdown(preview.preview_id,(project/"out.md").u8string()).ok&&
-              !backend.add_rule_directory(project.u8string(),RuleScope::project).ok&&!fs::exists(project/"out.md")&&read(file)=="pixel",
-              "one click protects export and rule writes");
+              !fs::exists(project/"out.md")&&read(file)=="pixel","one click protects against exports");
         check(backend.update_workspace_roots({},{project.u8string()}).ok&&backend.authorize_workspace_for_path(project.u8string()).ok&&
               backend.list_workspace_roots()==std::vector<std::string>{project.u8string()},"directory grants itself");
         check(backend.update_workspace_roots({},{project.u8string()}).ok,"remove before auto grant");
@@ -383,9 +386,7 @@ void GuiBackendUnitTest::trace_export_and_rules() {
         check(!backend.export_markdown(preview.preview_id,(source/"new.md").u8string()).ok,"source export guard");
         check(!backend.export_markdown(preview.preview_id,(state/"new.md").u8string()).ok,"state export guard");
         check(!backend.add_authorized_directory(base.u8string()).ok,"cannot authorize a root containing state");
-        check(!backend.add_rule_directory(source.u8string(),RuleScope::project).ok,"rule writes cannot target source tree");
         check(backend.update_workspace_roots({rules.u8string()},{}).ok,"grant external workspace");
-        check(!backend.add_rule_directory(rules.u8string(),RuleScope::project).ok,"workspace cannot become RuleSync write root");
         check(!backend.export_markdown(preview.preview_id,(rules/"new.md").u8string()).ok,"workspace export guard");
         check(backend.update_workspace_roots({},{rules.u8string()}).ok,"remove external workspace");
         check(backend.add_rule_directory(rules.u8string(),RuleScope::project).ok,"explicit rule root");
@@ -512,6 +513,81 @@ void GuiBackendUnitTest::saved_snippets() {
         fresh.id="caller-selected-new-id";check(!restarted.save_rule_snippet(fresh).ok,"unknown update ID may not upsert");
     }
 }
+void GuiBackendUnitTest::rule_directory_search() {
+    const auto home=base/"home",agents=base/"agents",project=base/"project",plain=base/"plain",state=base/"state";
+    write(home/".gemini/GEMINI.md","gemini\n");fs::create_directories(home/".claude");
+    write(agents/"codex-home/AGENTS.md","codex\n");write(agents/"codex-home/sessions/empty.jsonl","");
+    write(project/"CLAUDE.md","project\n");write(project/".clinerules/team.md","team\n");fs::create_directories(plain);
+    TestJunction codex(home/".codex",agents/"codex-home");check(codex.created,"linked profile");
+    // Two known projects; only one of them has rule files.
+    std::string log;
+    for(const auto& root:{project,plain})
+        log+=J({{"type","user"},{"sessionId",root.filename().u8string()},{"cwd",root.u8string()},
+            {"message",{{"role","user"},{"content","synthetic"}}}}).dump()+"\n";
+    write(agents/"logs/chat.jsonl",log);
+    RealGuiBackend backend(state,{},AgentProbeRoots{home,{},{}});
+    check(backend.add_authorized_directory(agents.u8string()).ok,"authorize the whole agent folder");
+    auto found=backend.probe_rule_directories();
+    const auto get=[&](const std::string& name) {
+        for(const auto& item:found)if(item.name==name)return item;
+        throw std::runtime_error("missing candidate "+name);
+    };
+    const auto gemini=get(".gemini"),linked=get(".codex"),claude=get(".claude"),course=get("project");
+    check(found.size()==4&&found.back().name==".claude"&&claude.files.empty()&&claude.blocked.empty(),"folders with rule files come first");
+    check(gemini.files==std::vector<std::string>{"GEMINI.md"}&&gemini.blocked.empty()&&!gemini.added,"profile rule file is found");
+    check(course.scope==RuleScope::project&&course.files==std::vector<std::string>{"CLAUDE.md",".clinerules"},"known project is found");
+    check(linked.files==std::vector<std::string>{"AGENTS.md"}&&linked.blocked.empty()&&linked.note.find(agents.u8string())!=std::string::npos&&
+          !linked.diagnostic.empty()&&gemini.note.empty(),"a file inside a session source is shown with its limits");
+    check(backend.list_rule_targets().empty(),"searching grants nothing");
+    const auto overlap=backend.add_rule_directory(state.u8string(),RuleScope::project);
+    check(!overlap.ok&&overlap.message.find("RULE_ROOT")==std::string::npos&&!backend.add_rule_directory(base.u8string(),RuleScope::project).ok,
+          "program data stays protected");
+    check(backend.add_rule_directory(gemini.path,RuleScope::global).ok,"authorize the found folder");
+    const auto targets=backend.list_rule_targets();
+    check(targets.front().display_name=="GEMINI.md"&&targets.front().drift!=RuleDriftStatus::missing&&
+          backend.load_rule_file(targets.front().id).text=="gemini\n","the existing file is listed first");
+    check(std::all_of(targets.begin()+1,targets.end(),[](const auto& t){return t.drift==RuleDriftStatus::missing&&
+          t.path.find(".codex")==std::string::npos;}),"no offers in agent folders that do not exist");
+    found=backend.probe_rule_directories();
+    check(get(".gemini").added&&!get("project").added,"authorized folder is marked");
+    check(read(agents/"codex-home/AGENTS.md")=="codex\n","protected rule file untouched");
+}
+void GuiBackendUnitTest::rules_in_read_only_source() {
+    const auto source=base/"agents",profile=source/"codex-home",work=base/"work",state=base/"state";
+    const std::string event=R"({"role":"user","content":"synthetic"})" "\n";
+    const auto log=profile/"sessions/chat.jsonl",notes=profile/"notes.md";
+    write(profile/"AGENTS.md","old\n");write(log,event);write(notes,"private\n");write(source/"AGENTS.md","outer\n");write(work/"CLAUDE.md","work\n");
+    const auto id=[](RealGuiBackend& gui,const fs::path& path) {
+        for(const auto& target:gui.list_rule_targets())
+            if(agenttrace::path_within(fs::u8path(target.path),path)&&agenttrace::path_within(path,fs::u8path(target.path)))return target;
+        throw std::runtime_error("missing target "+path.u8string());
+    };
+    {
+        RealGuiBackend gui(state,{},AgentProbeRoots{});
+        check(gui.add_authorized_directory(source.u8string()).ok&&gui.update_workspace_roots({work.u8string()},{}).ok,"authorize source and workspace");
+        const auto added=gui.add_rule_directory(profile.u8string(),RuleScope::global);
+        check(added.ok&&added.message.find(u8"只能修改规则文件")!=std::string::npos,"explicit authorization states its limits");
+        auto target=id(gui,profile/"AGENTS.md");
+        check(target.editable&&!id(gui,profile/".github/copilot-instructions.md").editable,"rule file only; no new folders in a source");
+        const auto open=gui.load_rule_file(target.id);
+        const auto saved=gui.save_rule_file(target.id,"new\n",open.version);if(!saved.ok)throw std::runtime_error(saved.message);
+        check(read(profile/"AGENTS.md")=="new\n"&&read(log)==event&&read(notes)=="private\n"&&read(source/"AGENTS.md")=="outer\n","only the chosen file changed");
+        check(std::distance(fs::directory_iterator(profile),fs::directory_iterator())==3,"no temporary files are left behind");
+        check(gui.add_rule_directory(work.u8string(),RuleScope::project).ok,"workspace rule directory");
+        target=id(gui,work/"CLAUDE.md");
+        check(gui.set_rule_target_selected(target.id,true).ok,"select workspace rule");
+        const auto plan=gui.preview_rule_sync({target.id},gui.list_rule_snippets());
+        check(plan.ok&&gui.apply_rule_sync(plan.plan_token).ok&&read(work/"CLAUDE.md").find("AGENTTRACE:BEGIN")!=std::string::npos,"sync in a workspace");
+        const auto roots=agenttrace::Store::inspect_protected_roots(state/"index.sqlite3");
+        rejects([&]{agenttrace::validate_export_path(profile/"export.md",roots);});
+        rejects([&]{agenttrace::validate_export_path(work/"export.md",roots);});
+        check(gui.save_rule_file(id(gui,profile/"AGENTS.md").id,"newer\n",gui.load_rule_file(id(gui,profile/"AGENTS.md").id).version).ok,"save again");
+    }
+    RealGuiBackend gui(state,{},AgentProbeRoots{});
+    const auto batch=gui.rule_sync_status().last_batch_id;const auto restore=gui.preview_restore_batch(batch);
+    check(restore.ok&&gui.apply_restore_batch(batch,restore.restore_plan_token).ok&&read(profile/"AGENTS.md")=="new\n","rollback after a restart");
+    check(gui.rebuild_index().ok&&read(log)==event,"sessions are still read normally");
+}
 void GuiBackendUnitTest::rule_file_editing() {
     const auto project=base/"project";
     write(project/"AGENTS.md","# Rules\r\nkeep\r\n");write(project/"CLAUDE.md","<!-- AGENTTRACE:BEGIN -->\nno end\n");
@@ -610,7 +686,8 @@ void GuiBackendUnitTest::overlapping_sources() {
         check(backend.list_authorized_sources().size()==1&&backend.rebuild_index().imported==1,"reopened scan retains child only");
         check(backend.remove_authorized_source(work.u8string()).ok&&backend.list_authorized_sources().empty()&&
               backend.rebuild_index().imported==0&&backend.search(SearchFilters{}).sessions.size()==1,"removal preserves indexed history");
-        check(!backend.add_rule_directory(work.u8string(),RuleScope::project).ok&&read(log)==event,"source remains protected");
+        const auto added=backend.add_rule_directory(work.u8string(),RuleScope::project);
+        check(added.ok&&added.message.find(u8"其他文件仍然只读")!=std::string::npos&&read(log)==event,"source remains protected");
     }
     RealGuiBackend reopened(state);
     check(reopened.list_authorized_sources().empty()&&reopened.rebuild_index().imported==0,"no authorizations resurrected from Store");
@@ -630,7 +707,7 @@ void GuiBackendUnitTest::empty_and_failed_sources() {
     {
         agenttrace::Store cli_store(empty_state/"index.sqlite3");const auto roots=cli_store.protected_roots();
         check(std::any_of(roots.source_roots.begin(),roots.source_roots.end(),[&](const auto& r){return agenttrace::path_within(empty,r)&&agenttrace::path_within(r,empty);}),"GUI empty source authorization visible to CLI Store");
-        RealGuiBackend reopened(empty_state);check(!reopened.add_rule_directory(empty.u8string(),RuleScope::project).ok,"empty source remains read-only after restart");
+        RealGuiBackend reopened(empty_state);check(reopened.add_rule_directory(empty.u8string(),RuleScope::project).message.find(u8"其他文件仍然只读")!=std::string::npos,"empty source remains read-only after restart");
     }
     const auto failed_source=base/"gui-failed-source",failed_state=base/"gui-failed-state";
     write(failed_source/"api_conversation_history.json","invalid synthetic JSON");
@@ -675,7 +752,7 @@ void GuiBackendUnitTest::migrated_profile() {
     check(gui.list_sources().size()==1&&same(fs::u8path(gui.list_sources().front().root_path),live),"authorize real sessions only");
     check(read(log_path)==demo,"read-only target unchanged");
     RealGuiBackend local(profile/"AppData/Local/AgentTrace",{},AgentProbeRoots{profile,{},{}});
-    const auto rules_found=local.probe_global_rule_directories();
+    const auto rules_found=local.probe_rule_directories();
     const auto dir=std::find_if(rules_found.begin(),rules_found.end(),[](const auto& item){return item.name==".codex";});
     check(dir!=rules_found.end()&&same(fs::u8path(dir->path),codex)&&!dir->diagnostic.empty(),"global menu resolves to narrow real profile");
     check(local.list_rule_targets().empty(),"rule probe does not grant permissions");
@@ -723,10 +800,11 @@ void GuiBackendUnitTest::relocated_folders() {
     check(sources.size()==2&&sources[0].name.find(u8"已变为链接")!=std::string::npos&&sources[1].name=="other","unavailable source is marked");
     gui.set_theme_mode("light");
     check(gui.add_rule_directory(project.u8string(),RuleScope::project).ok,"settings remain writable");
-    check(!gui.add_rule_directory(moved.u8string(),RuleScope::project).ok||[&]{
+    {
         const auto targets=gui.list_rule_targets();
-        return std::none_of(targets.begin(),targets.end(),[&](const auto& t){return t.editable&&agenttrace::path_within(fs::u8path(t.path),moved);});
-    }(),"new location of a protected source stays read-only");
+        check(std::none_of(targets.begin(),targets.end(),[&](const auto& t){return t.editable&&agenttrace::path_within(fs::u8path(t.path),moved);}),
+              "new location of a protected source stays read-only");
+    }
     const auto targets=gui.list_rule_targets();
     const auto broken=std::find_if(targets.begin(),targets.end(),[&](const auto& t){return t.path==rules.u8string();});
     check(broken!=targets.end()&&!broken->editable,"linked rule root is listed as unavailable");

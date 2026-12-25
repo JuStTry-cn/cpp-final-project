@@ -138,6 +138,7 @@ protected:
         test("second-file failure and after-replace reverse compensation", &RuleSyncUnitTest::injected_failure);
         test("preview SHA-256 and manual restore conflicts", &RuleSyncUnitTest::conflicts);
         test("read-only source tree zero writes + path confinement", &RuleSyncUnitTest::read_only_sources);
+        test("rule files in a read-only tree need explicit access", &RuleSyncUnitTest::read_only_exceptions);
         test("state lock + last-moment external edit refusal", &RuleSyncUnitTest::state_lock_and_checkpoint_conflict);
         test("real process crash at 4 stages + missing-file recovery", &RuleSyncUnitTest::crash_recovery);
         test("failed preparation leaves nothing to recover", &RuleSyncUnitTest::failed_preparation);
@@ -166,6 +167,7 @@ private:
     void injected_failure();
     void conflicts();
     void read_only_sources();
+    void read_only_exceptions();
     void state_lock_and_checkpoint_conflict();
     void crash_recovery();
     void failed_preparation();
@@ -412,9 +414,10 @@ void RuleSyncUnitTest::state_lock_and_checkpoint_conflict() {
     DiscoveryOptions o; o.project_roots = {project_path(base)};
     o.selected_target_paths = std::vector<fs::path>{project_path(base) / "AGENTS.md", project_path(base) / "CLAUDE.md",
         project_path(base) / "GEMINI.md", project_path(base) / ".github/copilot-instructions.md"};
+    if (fs::exists(base / "read-only-project")) o.read_only_roots = o.rule_access_roots = {project_path(base)};
     auto options = confirmed();
     options.checkpoint = [=](TransactionStage current, std::size_t i) { if (current == stage && i == index) std::_Exit(73); };
-    const auto result = RuleSync(base / "state").apply(make_sync_plan(o, fragments), options);
+    const auto result = RuleSync(base / "state", o.read_only_roots, o.rule_access_roots).apply(make_sync_plan(o, fragments), options);
     (void)result; std::_Exit(74);
 }
 void spawn_crash(const Fixture& f, TransactionStage stage, std::size_t index) {
@@ -625,6 +628,49 @@ void RuleSyncUnitTest::direct_edit() {
     rejects([&] { make_edit_plan(options, "x"); });
     options.selected_target_paths = std::vector<fs::path>{target}; options.read_only_roots = {f.project};
     REQUIRE(!make_edit_plan(options, "x").valid);
+}
+void RuleSyncUnitTest::read_only_exceptions() {
+    const auto protect_project = [](Fixture& f) {
+        write(f.project / "sessions/chat.jsonl", "session\n"); write(f.base / "read-only-project", "");
+        f.discovery.read_only_roots = f.discovery.rule_access_roots = {f.project};
+    };
+    {
+        Fixture f; protect_project(f);
+        const auto before = tree(f.project); const auto plan = f.plan();
+        REQUIRE(plan.valid && plan.files.size() == 2 && plan.rule_exceptions.size() == 4);
+        // Neither the plan alone nor access to another directory is enough.
+        for (const auto& access : std::vector<std::vector<fs::path>>{{}, {f.base / "other"}, {f.project / "sessions"}})
+            REQUIRE(RuleSync(f.state, {f.project}, access).apply(plan, confirmed()).conflict);
+        REQUIRE(RuleSync(f.state).apply(plan, confirmed()).conflict);
+        const RuleSync engine(f.state, {f.project}, {f.project});
+        auto forged = plan; forged.rule_exceptions.push_back(f.project / "sessions/chat.jsonl");
+        REQUIRE(!engine.apply(forged, confirmed()).success);
+        forged = plan; forged.source_batch_id = "made-up";
+        REQUIRE(!RuleSync(f.state, {f.project}).apply(forged, confirmed()).success);
+        REQUIRE(tree(f.project) == before && !fs::exists(f.state));
+
+        auto failing = confirmed(); failing.fail_after_index = 1;
+        const auto failed = engine.apply(plan, failing);
+        REQUIRE(!failed.success && failed.rolled_back && read(f.project / "AGENTS.md") == f.first && read(f.project / "CLAUDE.md") == f.second);
+        const auto applied = engine.apply(plan, confirmed());
+        REQUIRE(applied.success && read(f.project / "AGENTS.md") != f.first && read(f.project / "sessions/chat.jsonl") == "session\n");
+        no_target_temps(f.project);
+        // Undoing needs no new grant: the journal names the files this batch was allowed to write.
+        const RuleSync strict(f.state, {f.project});
+        const auto restore = strict.preview_restore_batch(applied.batch_id); REQUIRE(restore.valid);
+        REQUIRE(strict.restore_batch(applied.batch_id, restore, confirmed()).success && read(f.project / "AGENTS.md") == f.first);
+    }
+    for (const auto stage : {TransactionStage::TempFlushed, TransactionStage::Replaced}) {
+        Fixture f; protect_project(f); spawn_crash(f, stage, 0);
+        const auto recovered = RuleSync(f.state, {f.project}).recover_interrupted_batches();
+        REQUIRE(recovered.size() == 1 && recovered[0].recovered && !recovered[0].conflict);
+        REQUIRE(read(f.project / "AGENTS.md") == f.first && read(f.project / "CLAUDE.md") == f.second); no_target_temps(f.project);
+    }
+    Fixture fresh; protect_project(fresh); fs::remove_all(fresh.project / ".github"); fs::remove(fresh.project / "GEMINI.md");
+    REQUIRE(!fresh.plan().valid); // Would create a folder in the read-only tree.
+    fresh.discovery.selected_target_paths = std::vector<fs::path>{fresh.project / "GEMINI.md"};
+    const auto created = RuleSync(fresh.state, {fresh.project}, {fresh.project}).apply(fresh.plan(), confirmed());
+    REQUIRE(created.success && fs::exists(fresh.project / "GEMINI.md"));
 }
 void RuleSyncUnitTest::diff_budgets_and_encoding_refusal() {
     DiffBudget budget;

@@ -63,6 +63,7 @@ J encode(const rr::SyncPlan& plan) {
          {"read_only_roots",J::array()},{"authorized_target_paths",J::array()}};
     for(const auto& p:plan.read_only_roots)j["read_only_roots"].push_back(p.u8string());
     for(const auto& p:plan.authorized_target_paths)j["authorized_target_paths"].push_back(p.u8string());
+    for(const auto& p:plan.rule_exceptions)j["rule_exceptions"].push_back(p.u8string());
     for(const auto& f:plan.files)j["files"].push_back({{"path",f.path.u8string()},{"before_exists",f.before_exists},{"after_exists",f.after_exists},
         {"before_bytes",f.before_bytes},{"after_bytes",f.after_bytes},{"before_sha256",f.before_sha256},{"after_sha256",f.after_sha256},
         {"diff",f.diff},{"diagnostic",f.diagnostic}});
@@ -73,6 +74,7 @@ rr::SyncPlan decode(const J& j) {
     rr::SyncPlan p;p.valid=j.at("valid");p.plan_token=j.at("plan_token");p.plan_sha256=j.at("plan_sha256");p.source_batch_id=j.at("source_batch_id");
     for(const auto& root:j.at("read_only_roots"))p.read_only_roots.push_back(fs::u8path(root.get<std::string>()));
     for(const auto& path:j.at("authorized_target_paths"))p.authorized_target_paths.push_back(fs::u8path(path.get<std::string>()));
+    for(const auto& path:j.value("rule_exceptions",J::array()))p.rule_exceptions.push_back(fs::u8path(path.get<std::string>()));
     for(const auto& f:j.at("files")) {
         rr::FileChange c;c.path=fs::u8path(f.at("path").get<std::string>());c.before_exists=f.at("before_exists");c.after_exists=f.at("after_exists");
         c.before_bytes=f.at("before_bytes");c.after_bytes=f.at("after_bytes");c.before_sha256=f.at("before_sha256");c.after_sha256=f.at("after_sha256");

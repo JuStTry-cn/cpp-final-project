@@ -396,7 +396,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
     LocalFree(argv);
     if(((!dump.empty()||compact)&&!smoke)||(diagnostics&&(!smoke||!demo))||
-       (!view.empty()&&(!smoke||!demo||diagnostics))||(!clicks.empty()&&view.empty()))return 2;
+       (!view.empty()&&(!smoke||(!demo&&state.empty())||diagnostics))||(!clicks.empty()&&view.empty()))return 2;
     bool owned_smoke_state = false;
     if (smoke && !demo && state.empty()) {
         state = std::filesystem::temp_directory_path() / ("AgentTrace-GuiSmoke-" +

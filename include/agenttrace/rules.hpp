@@ -19,6 +19,10 @@ std::string read_state_document(const fs::path& directory, std::string_view file
 inline constexpr std::string_view begin_marker = "<!-- AGENTTRACE:BEGIN -->";
 inline constexpr std::string_view end_marker = "<!-- AGENTTRACE:END -->";
 
+// Rule files looked for directly below an authorized root.
+inline constexpr const char* root_rule_files[] = {
+    "AGENTS.md", "CLAUDE.md", "GEMINI.md", "CODEBUDDY.md", "WORKBUDDY.md", ".github/copilot-instructions.md"};
+
 struct RuleFragment { std::string name; std::string markdown; int order = 0; };
 // Stable order is (order, name). Duplicate names and embedded markers are rejected.
 std::string compose_rules(const std::vector<RuleFragment>& fragments);
@@ -82,6 +86,9 @@ struct DiscoveryOptions {
     // .codebuddy/CODEBUDDY.md below them. Nothing implicitly probes HOME.
     // Session/log/source trees: neither targets nor state may be written here.
     std::vector<fs::path> read_only_roots;
+    // Rule directories the user authorized although they lie in a read-only root. Only the
+    // rule files found there become writable; every other file in the tree stays protected.
+    std::vector<fs::path> rule_access_roots;
     // nullopt means no write authorization; an empty vector explicitly selects nothing.
     // Only absolute, discovered and format-whitelisted paths are accepted.
     std::optional<std::vector<fs::path>> selected_target_paths;
@@ -111,6 +118,8 @@ struct SyncPlan {
     // Sealed at preview creation; apply recomputes it and never updates it.
     std::string plan_token;
     std::vector<fs::path> authorized_target_paths;
+    // Exact targets that may be written although they lie in a read-only root.
+    std::vector<fs::path> rule_exceptions;
 };
 SyncPlan make_sync_plan(const DiscoveryOptions& options,
                         const std::vector<RuleFragment>& fragments);
@@ -139,7 +148,10 @@ struct RecoveryResult {
 };
 class RuleSync {
 public:
-    explicit RuleSync(fs::path state_dir, std::vector<fs::path> read_only_roots = {});
+    // A plan with exceptions is applied only if they lie below rule_access_roots,
+    // or if it undoes a journaled batch that was allowed to write the same files.
+    explicit RuleSync(fs::path state_dir, std::vector<fs::path> read_only_roots = {},
+                      std::vector<fs::path> rule_access_roots = {});
     ApplyResult apply(const SyncPlan& plan, const ApplyOptions& options = {}) const;
     std::vector<RecoveryResult> recover_interrupted_batches() const;
     SyncPlan preview_restore_batch(const std::string& batch_id) const;
@@ -148,7 +160,7 @@ public:
                               const ApplyOptions& options = {}) const;
 private:
     fs::path state_dir_;
-    std::vector<fs::path> read_only_roots_;
+    std::vector<fs::path> read_only_roots_, rule_access_roots_;
 };
 std::vector<RecoveryResult> recover_interrupted_batches(const fs::path& state_dir);
 } // namespace agenttrace::rules

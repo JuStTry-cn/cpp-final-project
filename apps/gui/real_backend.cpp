@@ -109,6 +109,7 @@ bool same_path(const fs::path& a, const fs::path& b) { return path_within(a, b) 
 bool reachable(const fs::path& path) {
     try { validate_no_links(path, true); return true; } catch (const std::exception&) { return false; }
 }
+constexpr std::size_t max_probed_projects = 256;
 AgentProbeRoots environment_probe_roots() {
     AgentProbeRoots roots;
 #ifdef _WIN32
@@ -165,6 +166,19 @@ struct RealGuiBackend::Impl {
         roots.source_roots.insert(roots.source_roots.end(),authorized.begin(),authorized.end());
         return roots.source_roots;
     }
+    // Why this directory cannot be authorized for rule files; empty if it can.
+    std::string rule_root_problem(const fs::path& path) const {
+        return path_within(path, state) || path_within(database, path) ? u8"目录与 AgentTrace 自己的数据目录重叠" : "";
+    }
+    // Set if the directory lies in a session source or workspace: only its rule files become writable.
+    std::string rule_root_note(const fs::path& path) const {
+        std::string source;
+        for (const auto& root : source_roots()) if (path_within(path, root)) {
+            const auto text = root.u8string();
+            if (source.empty() || text.size() < source.size()) source = text;
+        }
+        return source.empty() ? source : u8"位于只读来源 " + source + u8" 内：只能修改规则文件，其他文件仍然只读";
+    }
     void invalidate() { plans.clear(); restores.clear(); status.stage = RuleSyncStage::idle; }
     void persist() {
         J j = {{"schema", 1}, {"authorized", J::array()}, {"inputs", J::array()}, {"rule_roots", J::array()}, {"snippets", J::array()},
@@ -187,9 +201,14 @@ struct RealGuiBackend::Impl {
         sources.erase(std::remove_if(sources.begin(), sources.end(), [](const auto& p) { return !reachable(p); }), sources.end());
         auto next = std::make_unique<Store>(database, roots); store = std::move(next);
     }
-    rr::RuleSync engine() const { return rr::RuleSync(state / "rules", source_roots()); }
+    std::vector<fs::path> rule_directories() const {
+        std::vector<fs::path> out;
+        for (const auto& item : rule_roots) if (reachable(item.first)) out.push_back(item.first);
+        return out;
+    }
+    rr::RuleSync engine() const { return rr::RuleSync(state / "rules", source_roots(), rule_directories()); }
     rr::DiscoveryOptions discovery() const {
-        rr::DiscoveryOptions o; o.read_only_roots = source_roots();
+        rr::DiscoveryOptions o; o.read_only_roots = source_roots(); o.rule_access_roots = rule_directories();
         for (const auto& item : rule_roots) if (reachable(item.first)) (item.second == RuleScope::global ? o.global_roots : o.project_roots).push_back(item.first);
         return o;
     }
@@ -616,35 +635,54 @@ ActionResult RealGuiBackend::scan_agent_candidates(const std::vector<std::string
 ActionResult RealGuiBackend::import_path(std::string_view path,const GuiScanControl& control) {
     try { return after_scan(impl_->import_one(fs::u8path(path), false, control),control); } catch (const std::exception& e) { return {false, error_text(e)}; }
 }
-std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_global_rule_directories() {
+std::vector<RuleDirectoryCandidate> RealGuiBackend::probe_rule_directories() {
     // Do not authorize the user's entire home (which also contains LOCALAPPDATA).
-    // Only the selected concrete profile is added later through add_rule_directory.
-    const auto home=(impl_->probe_roots?*impl_->probe_roots:environment_probe_roots()).home;
-    std::vector<AgentDirectoryCandidate> result;
-    if(home.empty())return result;
-    for(const auto* name:{".codex",".claude",".gemini",".codebuddy",".workbuddy"}) {
+    // Only the selected concrete directory is added later through add_rule_directory.
+    // Fixed names in known directories: nothing is searched, opened or read.
+    std::vector<RuleDirectoryCandidate> result;
+    const auto exists=[](const fs::path& path) {
+        std::error_code ec;const auto status=fs::symlink_status(path,ec);
+        return !ec&&(fs::is_regular_file(status)||fs::is_directory(status));
+    };
+    const auto add=[&](const fs::path& alias,std::string name,RuleScope scope) {
         try {
-            const auto alias=home/name;
-            const auto profile=resolve_profile_directory(alias);
-            if(!fs::is_directory(fs::symlink_status(profile)))continue;
-            AgentDirectoryCandidate item;
-            item.name=name;item.id=stable_id("global-profile",alias.u8string());item.path=profile.u8string();
-            item.existence=DiskExistence::exists;
-            if(!same_path(alias,profile))item.diagnostic=u8"解析自联接目录："+alias.u8string();
+            const auto path=resolve_profile_directory(alias);
+            if(!fs::is_directory(fs::symlink_status(path)))return;
+            if(std::any_of(result.begin(),result.end(),[&](const auto& item){return same_path(fs::u8path(item.path),path);}))return;
+            RuleDirectoryCandidate item;
+            item.name=std::move(name);item.path=path.u8string();item.scope=scope;item.id=stable_id("rule-directory",item.path);
+            for(const auto* file:rr::root_rule_files)if(exists(path/file))item.files.push_back(file);
+            for(const auto* folder:{".clinerules",".qoder/rules"})if(exists(path/folder))item.files.push_back(folder);
+            if(scope==RuleScope::project&&item.files.empty())return;
+            item.added=std::any_of(impl_->rule_roots.begin(),impl_->rule_roots.end(),[&](const auto& root){return same_path(root.first,path);});
+            if(!item.added)item.blocked=impl_->rule_root_problem(path);
+            item.note=impl_->rule_root_note(path);
+            if(!same_path(alias,path))item.diagnostic=u8"解析自联接目录："+alias.u8string();
             result.push_back(std::move(item));
-        } catch(const std::exception&) { continue; } // A blocked alias is never an authorization.
+        } catch(const std::exception&) {} // A blocked alias is never an authorization.
+    };
+    const auto home=(impl_->probe_roots?*impl_->probe_roots:environment_probe_roots()).home;
+    if(!home.empty())for(const auto* name:{".codex",".claude",".gemini",".codebuddy",".workbuddy"})add(home/name,name,RuleScope::global);
+    auto projects=impl_->store->projects();
+    if(projects.size()>max_probed_projects)projects.resize(max_probed_projects);
+    for(const auto& project:projects)if(!project.root.empty()) {
+        const auto path=fs::u8path(project.root);
+        add(path,path.filename().u8string(),RuleScope::project);
     }
+    std::stable_partition(result.begin(),result.end(),[](const auto& item){return !item.files.empty();});
     return result;
 }
 ActionResult RealGuiBackend::add_rule_directory(std::string_view raw, RuleScope scope) {
     try {
         const auto p = fs::absolute(fs::u8path(raw)).lexically_normal();
         validate_no_links(p);
-        if (!fs::is_directory(p) || path_within(p, impl_->state)) throw std::invalid_argument("RULE_ROOT_INVALID");
-        for (const auto& root : impl_->source_roots()) if (path_within(p, root)) throw std::invalid_argument("RULE_ROOT_IN_READ_ONLY_SOURCE");
+        if (!fs::is_directory(p)) return {false, u8"无法授权：这不是一个目录"};
+        if (const auto problem = impl_->rule_root_problem(p); !problem.empty()) return {false, u8"无法授权：" + problem};
         auto roots = impl_->store->protected_roots(); roots.rule_roots.push_back(p); validate_state_path(impl_->database, roots);
         if (std::none_of(impl_->rule_roots.begin(), impl_->rule_roots.end(), [&](const auto& item) { return same_path(item.first, p); })) impl_->rule_roots.emplace_back(p, scope);
-        impl_->open(roots); impl_->invalidate(); impl_->persist(); return {true, u8"已授权规则目录：" + p.u8string()};
+        impl_->open(roots); impl_->invalidate(); impl_->persist();
+        const auto note = impl_->rule_root_note(p);
+        return {true, u8"已授权规则目录：" + p.u8string() + (note.empty() ? note : u8"（" + note + u8"）")};
     } catch (const std::exception& e) { return {false, error_text(e)}; }
 }
 ActionResult RealGuiBackend::rebuild_index(const GuiScanControl& control) {
@@ -930,7 +968,15 @@ std::vector<RuleTarget> RealGuiBackend::list_rule_targets() {
             target.managed_block_note=target.format_label;out.push_back(std::move(target));continue;
         }
     }
-    for(const auto& file:impl_->rule_files()) {
+    auto files=impl_->rule_files();
+    // An agent folder that does not exist is no place to offer a new file in.
+    files.erase(std::remove_if(files.begin(),files.end(),[](const auto& file) {
+        const auto folder=file.path.parent_path();const auto name=folder.filename();
+        if(file.exists||(name!=".codex"&&name!=".claude"&&name!=".gemini"&&name!=".codebuddy"))return false;
+        std::error_code ec;return !fs::exists(fs::symlink_status(folder,ec));
+    }),files.end());
+    std::stable_partition(files.begin(),files.end(),[](const auto& file){return file.exists;});
+    for(const auto& file:files) {
         RuleTarget target;target.id=stable_id("rule",file.path.u8string());target.path=file.path.u8string();
         target.display_name=file.path.filename().u8string();target.project_name=file.path.parent_path().filename().u8string();
         target.editable=file.writable&&file.status!=rr::DriftStatus::MalformedMarker;

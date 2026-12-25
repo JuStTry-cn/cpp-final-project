@@ -167,9 +167,23 @@ fs::path protected_location(const fs::path& root) {
     return resolved_path(root);
 #endif
 }
-void protect(const fs::path& p, const std::vector<fs::path>& roots) {
+bool allowed_target(const fs::path& p);
+bool in_read_only_root(const fs::path& p, const std::vector<fs::path>& roots) {
+    const auto final = resolved_path(p);
+    return std::any_of(roots.begin(), roots.end(), [&](const auto& root) { return within(p, root) || within(final, protected_location(root)); });
+}
+// Exceptions are exact rule files. The engine's own temporary file beside one is covered as well.
+bool excepted(const fs::path& p, const std::vector<fs::path>& exceptions) {
+    const auto name = path_text(p.filename());
+    const bool temp = name.rfind(".agenttrace-", 0) == 0 && p.extension() == ".tmp";
+    return std::any_of(exceptions.begin(), exceptions.end(), [&](const auto& target) {
+        return allowed_target(target) && (same_path(p, target) || (temp && same_path(p.parent_path(), target.parent_path())));
+    });
+}
+void protect(const fs::path& p, const std::vector<fs::path>& roots, const std::vector<fs::path>& exceptions = {}) {
     no_links(p);
     const auto final = resolved_path(p);
+    if (excepted(p, exceptions)) return;
     for (const auto& root : roots)
         if (within(p, root) || within(final, protected_location(root)))
             throw Conflict("write forbidden in read-only source tree: " + path_text(p));
@@ -458,6 +472,11 @@ private:
 std::vector<fs::path> combined_roots(const std::vector<fs::path>& a, const std::vector<fs::path>& b) {
     auto out = a; out.insert(out.end(), b.begin(), b.end()); return out;
 }
+json path_list(const std::vector<fs::path>& paths) {
+    auto out = json::array();
+    for (const auto& p : paths) out.push_back(path_text(absolute_path(p)));
+    return out;
+}
 json binding(const SyncPlan& plan) {
     json data = {{"source_batch_id", plan.source_batch_id}, {"files", json::array()},
                  {"read_only_roots", json::array()}, {"authorized_target_paths", json::array()}};
@@ -466,6 +485,7 @@ json binding(const SyncPlan& plan) {
         {"before_sha256", f.before_sha256}, {"after_sha256", f.after_sha256}});
     for (const auto& root : plan.read_only_roots) data["read_only_roots"].push_back(path_text(absolute_path(root)));
     for (const auto& p : plan.authorized_target_paths) data["authorized_target_paths"].push_back(path_text(absolute_path(p)));
+    if (!plan.rule_exceptions.empty()) data["rule_exceptions"] = path_list(plan.rule_exceptions);
     return data;
 }
 std::string fingerprint(const SyncPlan& plan) { return agenttrace::sha256(binding(plan).dump()); }
@@ -519,6 +539,11 @@ std::vector<fs::path> journal_roots(const json& m, const std::vector<fs::path>& 
     for (const auto& r : m.at("read_only_roots")) out.push_back(absolute_path(path_from(r.get<std::string>())));
     return out;
 }
+std::vector<fs::path> journal_exceptions(const json& m) {
+    std::vector<fs::path> out;
+    for (const auto& p : m.value("rule_exceptions", json::array())) out.push_back(absolute_path(path_from(p.get<std::string>())));
+    return out;
+}
 void verify_anchor(const json& e) {
     const auto anchor = absolute_path(path_from(e.at("anchor_path").get<std::string>()));
     if (!within(entry_path(e).parent_path(), anchor) || identity(anchor) != e.at("anchor_identity").get<std::string>() ||
@@ -539,7 +564,8 @@ json load_manifest(const fs::path& batch) {
     if (agenttrace::sha256(data.dump()) != m.at("plan_token").get<std::string>() ||
         receipt.at("plan_token") != m.at("plan_token") || receipt.at("entries").size() != m.at("entries").size() ||
         data.at("files").size() != m.at("entries").size() ||
-        receipt.at("read_only_roots") != m.at("read_only_roots"))
+        receipt.at("read_only_roots") != m.at("read_only_roots") ||
+        data.value("rule_exceptions", json::array()) != m.value("rule_exceptions", json::array()))
         throw Conflict("journal authorization receipt conflict; manual handling required");
     std::vector<fs::path> selections;
     for (const auto& p : data.at("authorized_target_paths")) selections.push_back(absolute_path(path_from(p.get<std::string>())));
@@ -586,18 +612,20 @@ void verify_temp(const json& e) {
         throw Conflict("temporary file identity/SHA-256 changed; conflict evidence retained");
 }
 void cleanup_temps(const json& m, const std::vector<fs::path>& roots) {
+    const auto exceptions = journal_exceptions(m);
     for (const auto& e : m.at("entries")) {
         if (!e.at("temp_owned").get<bool>()) continue;
         const auto p = entry_path(e).parent_path() / path_from(e.at("temp").get<std::string>());
-        protect(p, roots); verify_temp(e); remove_owned(p, e.at("temp_identity").get<std::string>());
+        protect(p, roots, exceptions); verify_temp(e); remove_owned(p, e.at("temp_identity").get<std::string>());
     }
 }
 void rollback(const fs::path& batch, json& m, const std::vector<fs::path>& protected_roots) {
     const auto roots = journal_roots(m, protected_roots);
+    const auto exceptions = journal_exceptions(m);
     if (m.at("state") == "recovery_conflict") throw Conflict("recovery is paused for manual handling");
     // Validate every target, backup and owned temp before the first compensating write.
     for (const auto& e : m.at("entries")) {
-        const auto p = entry_path(e); protect(p, roots); verify_anchor(e); verify_temp(e);
+        const auto p = entry_path(e); protect(p, roots, exceptions); verify_anchor(e); verify_temp(e);
         const auto s = snapshot(p);
         if (!matches(s, e, "before") && !matches(s, e, "after"))
             throw Conflict("recovery paused: external concurrent change requires manual handling: " + path_text(p));
@@ -613,7 +641,7 @@ void rollback(const fs::path& batch, json& m, const std::vector<fs::path>& prote
     }
     m["state"] = "rolling_back"; store_manifest(batch, m);
     for (auto it = m["entries"].rbegin(); it != m["entries"].rend(); ++it) {
-        auto& e = *it; const auto p = entry_path(e); protect(p, roots); verify_anchor(e);
+        auto& e = *it; const auto p = entry_path(e); protect(p, roots, exceptions); verify_anchor(e);
         const auto current = snapshot(p);
         if (!matches(current, e, "before")) {
             if (!matches(current, e, "after")) throw Conflict("recovery target changed after preflight");
@@ -622,10 +650,10 @@ void rollback(const fs::path& batch, json& m, const std::vector<fs::path>& prote
                     backup_bytes(batch, e), e.at("before_mode").get<unsigned int>());
                 try {
                     verify(temp.first, true, e.at("before_sha256").get<std::string>(), temp.second);
-                    protect(p, roots); verify(p, current.exists, current.hash, current.id);
+                    protect(p, roots, exceptions); verify(p, current.exists, current.hash, current.id);
                     replace_temp(temp.first, p, current.exists); verify(p, true, e.at("before_sha256").get<std::string>());
                 } catch (...) { try { remove_owned(temp.first, temp.second); } catch (...) {} throw; }
-            } else { verify(p, current.exists, current.hash, current.id); protect(p, roots); remove_target(p); }
+            } else { verify(p, current.exists, current.hash, current.id); protect(p, roots, exceptions); remove_target(p); }
         }
         e["status"] = "rolled_back"; store_manifest(batch, m);
     }
@@ -734,8 +762,8 @@ std::vector<RuleFile> discover_rules(const DiscoveryOptions& options, const std:
     std::vector<RuleFile> result; std::vector<fs::path> seen;
     for (const auto& raw_root : roots) {
         const auto root = absolute_path(raw_root); no_links(root); (void)resolved_path(root);
-        std::vector<std::pair<fs::path, bool>> candidates = {
-            {"AGENTS.md", true}, {"CLAUDE.md", true}, {"GEMINI.md", true}, {"CODEBUDDY.md", true}, {"WORKBUDDY.md", true}, {".github/copilot-instructions.md", true}};
+        std::vector<std::pair<fs::path, bool>> candidates;
+        for (const auto* name : root_rule_files) candidates.emplace_back(name, true);
         // Only fixed profile aliases can resolve at discovery. A plan must still
         // select the concrete non-link file; neither the alias nor a linked file is writable.
         std::map<fs::path, fs::path> relocated;
@@ -798,8 +826,9 @@ std::vector<RuleFile> discover_rules(const DiscoveryOptions& options, const std:
             RuleFile file; file.path = path; file.writable = candidate.second;
             const auto s = snapshot(path); file.exists = s.exists; file.bytes = s.bytes; file.current_sha256 = s.hash;
             const auto block = inspect_managed_block(s.bytes); file.managed = block.state == MarkerState::Valid;
-            for (const auto& ro : options.read_only_roots)
-                if (within(path, ro) || within(resolved_path(path), protected_location(ro))) file.writable = false;
+            // A new file there needs an existing directory: nothing else may be created in a read-only tree.
+            if (in_read_only_root(path, options.read_only_roots))
+                file.writable = file.writable && authorized(root, options.rule_access_roots) && within(path, root) && fs::is_directory(path.parent_path());
             if (!file.writable) {
                 file.status = DriftStatus::ReadOnlyDiscovered;
                 file.diagnostic = "discovered for read-only display; not an automatic write target";
@@ -835,7 +864,7 @@ std::vector<RuleFile> authorize_targets(SyncPlan& plan, const DiscoveryOptions& 
         const auto it = std::find_if(discovered.begin(), discovered.end(), [&](const auto& f) { return same_path(f.path, p); });
         if (it == discovered.end() || !it->writable) {
             plan.valid = false; plan.diagnostics.push_back("selected target is not authorized by discovery/root protections: " + path_text(p));
-        }
+        } else if (in_read_only_root(p, options.read_only_roots)) plan.rule_exceptions.push_back(p);
     }
     return discovered;
 }
@@ -871,20 +900,27 @@ SyncPlan make_sync_plan(const DiscoveryOptions& options, const std::vector<RuleF
     }
     seal(plan); return plan;
 }
-RuleSync::RuleSync(fs::path state_dir, std::vector<fs::path> read_only_roots)
-    : state_dir_(absolute_path(state_dir)), read_only_roots_(std::move(read_only_roots)) {}
+RuleSync::RuleSync(fs::path state_dir, std::vector<fs::path> read_only_roots, std::vector<fs::path> rule_access_roots)
+    : state_dir_(absolute_path(state_dir)), read_only_roots_(std::move(read_only_roots)), rule_access_roots_(std::move(rule_access_roots)) {}
 ApplyResult RuleSync::apply(const SyncPlan& plan, const ApplyOptions& options) const {
     ApplyResult result; fs::path batch; json manifest; bool has_manifest = false;
     const auto roots = combined_roots(read_only_roots_, plan.read_only_roots);
+    const auto& exceptions = plan.rule_exceptions;
     try {
         if (!options.confirmed) throw std::invalid_argument("apply requires confirmation of the diff preview");
         if (!plan.valid || plan.plan_sha256 != fingerprint(plan) || plan.plan_token != plan.plan_sha256 ||
             (!options.expected_plan_token.empty() && options.expected_plan_token != plan.plan_token))
             throw Conflict("invalid/modified sync preview or expected_plan_token conflict");
+        const bool granted = std::all_of(exceptions.begin(), exceptions.end(), [&](const auto& p) {
+            return authorized(p, plan.authorized_target_paths) &&
+                std::any_of(rule_access_roots_.begin(), rule_access_roots_.end(), [&](const auto& root) { return within(p, root); });
+        });
+        if (!granted && (plan.source_batch_id.empty() || preview_restore_batch(plan.source_batch_id).plan_token != plan.plan_token))
+            throw Conflict("write forbidden in read-only source tree: rule directory is not authorized");
         protect(state_dir_, roots);
         std::vector<fs::path> seen;
         for (const auto& f : plan.files) {
-            protect(f.path, roots);
+            protect(f.path, roots, exceptions);
             if (!f.path.is_absolute() || !allowed_target(f.path) || !authorized(f.path, plan.authorized_target_paths))
                 throw Conflict("target is not explicitly selected and authorized");
             if (within(f.path, state_dir_) || authorized(f.path, seen)) throw Conflict("duplicate/state-overlapping target refused");
@@ -900,15 +936,16 @@ ApplyResult RuleSync::apply(const SyncPlan& plan, const ApplyOptions& options) c
         if (plan.files.empty()) { result.success = true; result.diagnostic = "no selected drift; no writes performed"; return result; }
         const auto journal = prepare_state(state_dir_, roots); StateLock lock(journal);
         try {
-            for (const auto& f : plan.files) { protect(f.path, roots); verify(f.path, f.before_exists, f.before_sha256); }
+            for (const auto& f : plan.files) { protect(f.path, roots, exceptions); verify(f.path, f.before_exists, f.before_sha256); }
             result.batch_id = unique_id(); batch = journal / result.batch_id; private_mkdir(batch);
             manifest = {{"schema", 2}, {"batch_id", result.batch_id}, {"state", "applying"},
                 {"source_batch_id", plan.source_batch_id}, {"plan_token", plan.plan_token},
                 {"entries", json::array()}, {"created_directories", json::array()}, {"read_only_roots", json::array()}};
             for (const auto& root : roots) manifest["read_only_roots"].push_back(path_text(absolute_path(root)));
+            if (!exceptions.empty()) manifest["rule_exceptions"] = path_list(exceptions);
             // Phase 1: the entire batch is backed up before any target temp/parent/replacement is touched.
             for (std::size_t i = 0; i < plan.files.size(); ++i) {
-                const auto& f = plan.files[i]; protect(f.path, roots);
+                const auto& f = plan.files[i]; protect(f.path, roots, exceptions);
                 const auto before = snapshot(f.path);
                 if (before.exists != f.before_exists || before.hash != f.before_sha256) throw Conflict("target changed before whole-batch backup");
                 const auto backup = std::to_string(i) + ".before";
@@ -929,7 +966,7 @@ ApplyResult RuleSync::apply(const SyncPlan& plan, const ApplyOptions& options) c
             store_manifest(batch, manifest); has_manifest = true;
             for (std::size_t i = 0; i < plan.files.size(); ++i) checkpoint(options, TransactionStage::Prepared, i);
             for (const auto& e : manifest["entries"]) {
-                const auto p = entry_path(e); protect(p, roots); verify_anchor(e);
+                const auto p = entry_path(e); protect(p, roots, exceptions); verify_anchor(e);
                 verify(p, e.at("before_exists").get<bool>(), e.at("before_sha256").get<std::string>(), e.at("before_identity").get<std::string>());
                 (void)backup_bytes(batch, e);
             }
@@ -937,7 +974,7 @@ ApplyResult RuleSync::apply(const SyncPlan& plan, const ApplyOptions& options) c
             for (std::size_t i = 0; i < plan.files.size(); ++i) {
                 const auto& f = plan.files[i]; auto& e = manifest["entries"][i];
                 if (options.fail_after_index && *options.fail_after_index == i) throw std::runtime_error("injected failure before file index " + std::to_string(i));
-                protect(f.path, roots); verify_anchor(e);
+                protect(f.path, roots, exceptions); verify_anchor(e);
                 verify(f.path, f.before_exists, f.before_sha256, e.at("before_identity").get<std::string>());
                 make_parents(f.path, batch, manifest, roots);
                 if (f.after_exists) {
@@ -949,10 +986,10 @@ ApplyResult RuleSync::apply(const SyncPlan& plan, const ApplyOptions& options) c
                 verify_temp(e);
                 if (f.after_exists) verify(f.path.parent_path() / path_from(e.at("temp").get<std::string>()), true, f.after_sha256, e.at("temp_identity").get<std::string>());
                 if (!i) for (const auto& pending : manifest["entries"]) {
-                    const auto p = entry_path(pending); protect(p, roots); verify_anchor(pending);
+                    const auto p = entry_path(pending); protect(p, roots, exceptions); verify_anchor(pending);
                     verify(p, pending.at("before_exists").get<bool>(), pending.at("before_sha256").get<std::string>(), pending.at("before_identity").get<std::string>());
                 }
-                protect(f.path, roots); verify_anchor(e);
+                protect(f.path, roots, exceptions); verify_anchor(e);
                 verify(f.path, f.before_exists, f.before_sha256, e.at("before_identity").get<std::string>()); require_writable(f.path);
                 auto record_actual = [&] {
                     const auto actual = snapshot(f.path);
@@ -969,13 +1006,13 @@ ApplyResult RuleSync::apply(const SyncPlan& plan, const ApplyOptions& options) c
                 if (e.at("actual_exists") != f.after_exists || e.at("actual_sha256") != f.after_sha256)
                     throw Conflict("post-replace actual state mismatch; evidence retained");
                 checkpoint(options, TransactionStage::Replaced, i);
-                protect(f.path, roots);
+                protect(f.path, roots, exceptions);
                 verify(f.path, f.after_exists, f.after_sha256, e.at("actual_identity").get<std::string>());
                 e["status"] = "applied"; store_manifest(batch, manifest);
                 checkpoint(options, TransactionStage::Recorded, i);
             }
             for (const auto& e : manifest["entries"]) {
-                protect(entry_path(e), roots); verify(entry_path(e), e.at("after_exists").get<bool>(),
+                protect(entry_path(e), roots, exceptions); verify(entry_path(e), e.at("after_exists").get<bool>(),
                     e.at("after_sha256").get<std::string>(), e.at("actual_identity").get<std::string>());
             }
             manifest["state"] = "committed"; store_manifest(batch, manifest);
@@ -1050,8 +1087,9 @@ SyncPlan RuleSync::preview_restore_batch(const std::string& batch_id) const {
         const auto m = load_manifest(batch);
         if (m.at("state") != "committed") throw Conflict("only a committed batch can be manually restored");
         plan.read_only_roots = journal_roots(m, plan.read_only_roots);
+        plan.rule_exceptions = journal_exceptions(m);
         for (auto it = m.at("entries").rbegin(); it != m.at("entries").rend(); ++it) {
-            const auto& e = *it; const auto p = entry_path(e); protect(p, plan.read_only_roots); verify_anchor(e);
+            const auto& e = *it; const auto p = entry_path(e); protect(p, plan.read_only_roots, plan.rule_exceptions); verify_anchor(e);
             const auto current = snapshot(p);
             if (!matches(current, e, "after")) throw Conflict("manual restore SHA-256 conflict: " + path_text(p));
             const auto original = backup_bytes(batch, e);

@@ -376,6 +376,17 @@ struct RuleTarget {
     std::string managed_block_note;
 };
 
+// A directory that may be authorized for rule files. Found by name only: no file is read.
+struct RuleDirectoryCandidate {
+    std::string id, name, path;
+    RuleScope scope = RuleScope::global;
+    std::vector<std::string> files; // rule files that already exist there
+    bool added = false;             // already authorized
+    std::string blocked;            // why it cannot be authorized
+    std::string note;               // what authorizing it changes, if it lies in a read-only source
+    std::string diagnostic;
+};
+
 // One rule file opened in the editor.
 struct RuleFileContent {
     bool ok = false;       // the text below can be shown
@@ -478,7 +489,8 @@ public:
     virtual std::uintmax_t total_logical_bytes() {
         std::uintmax_t total = 0; for (const auto& source : list_sources()) total += source.bytes; return total;
     }
-    virtual std::vector<AgentDirectoryCandidate> probe_global_rule_directories() { return {}; }
+    // Agent profiles and known projects, those with rule files first. Grants nothing.
+    virtual std::vector<RuleDirectoryCandidate> probe_rule_directories() { return {}; }
     virtual ActionResult add_rule_directory(std::string_view, RuleScope) {
         return {false, u8"当前后端不支持添加规则目录"};
     }
@@ -558,6 +570,13 @@ public:
         theme_mode_=std::string(mode);
     }
     MockGuiBackend() { seed_demo_data(); }
+    std::vector<RuleDirectoryCandidate> probe_rule_directories() override {
+        return {{"d-gemini",".gemini","C:\\Users\\demo\\.gemini",RuleScope::global,{"GEMINI.md"},true,{},{},{}},
+                {"d-codex",".codex","D:\\agent\\codex-home",RuleScope::global,{"AGENTS.md"},false,{},
+                 u8"位于只读来源 D:\\agent 内：只能修改规则文件，其他文件仍然只读",{}},
+                {"d-course","course-demo","C:\\Users\\demo\\work\\course-demo",RuleScope::project,{"AGENTS.md","CLAUDE.md"},false,{},{},{}},
+                {"d-claude",".claude","C:\\Users\\demo\\.claude",RuleScope::global,{},false,{},{},{}}};
+    }
     bool auto_authorize_workspaces() const override {return auto_workspaces_;}
     std::vector<std::string> list_workspace_roots() override {return workspaces_;}
     std::vector<WorkspaceChoice> suggest_external_workspace_roots(const GuiScanControl& = {}) override {

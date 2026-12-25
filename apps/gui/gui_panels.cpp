@@ -585,7 +585,9 @@ struct GuiPanels::Impl {
     DiagnosticLayout diagnostic_layout;
     bool request_agent_probe = false;
     std::string probe_message;
-    std::vector<AgentDirectoryCandidate> agent_candidates, global_profiles;
+    std::vector<AgentDirectoryCandidate> agent_candidates;
+    std::vector<RuleDirectoryCandidate> rule_directories;
+    bool show_missing_targets = false, request_rule_menu = false;
 
     // --- Tab 1 state -------------------------------------------------------
     std::vector<AgentSourceInfo> sources;
@@ -811,8 +813,33 @@ struct GuiPanels::Impl {
         }
     }
 
+    // Files that do not exist yet stay out of the list until the user asks for them.
+    bool target_visible(const RuleTarget& target) const {
+        if (show_missing_targets || target.drift != RuleDriftStatus::missing || target.selected) return true;
+        const auto open = open_files.find(target.id);
+        return open != open_files.end() && open->second.dirty;
+    }
+    int hidden_target_count() const {
+        return static_cast<int>(std::count_if(targets.begin(), targets.end(), [&](const auto& target) { return !target_visible(target); }));
+    }
+    int missing_target_count() const {
+        return static_cast<int>(std::count_if(targets.begin(), targets.end(), [](const auto& target) { return target.drift == RuleDriftStatus::missing; }));
+    }
+    std::string focused_target_id() const {
+        return selected_target >= 0 && selected_target < static_cast<int>(targets.size()) ? targets[static_cast<std::size_t>(selected_target)].id : std::string();
+    }
+    // Creating or removing a file reorders the list, so the focus follows the file, not the row.
+    void focus_target(const std::string& id) {
+        selected_target = -1;
+        for (std::size_t index = 0; index < targets.size(); ++index) {
+            if (targets[index].id == id) { selected_target = static_cast<int>(index); return; }
+            if (selected_target < 0 && target_visible(targets[index])) selected_target = static_cast<int>(index);
+        }
+    }
+
     void refresh_targets_and_status() {
         if (backend == nullptr) return;
+        const auto focused = focused_target_id();
         try {
             targets = backend->list_rule_targets();
             sync_status = backend->rule_sync_status();
@@ -823,13 +850,12 @@ struct GuiPanels::Impl {
             notify_rules(false, u8"刷新规则目标失败：未知异常");
             return;
         }
-        if (selected_target >= static_cast<int>(targets.size())) {
-            selected_target = targets.empty() ? -1 : static_cast<int>(targets.size()) - 1;
-        }
+        focus_target(focused);
     }
 
     void reload_rule_data(bool reset_selection) {
         if (backend == nullptr) return;
+        const auto focused = reset_selection ? std::string() : focused_target_id();
         try {
             snippets = backend->list_rule_snippets();
             targets = backend->list_rule_targets();
@@ -841,15 +867,10 @@ struct GuiPanels::Impl {
         }
         if (reset_selection) {
             selected_snippet = snippets.empty() ? -1 : 0;
-            selected_target = targets.empty() ? -1 : 0;
-        } else {
-            if (selected_snippet >= static_cast<int>(snippets.size())) {
-                selected_snippet = snippets.empty() ? -1 : static_cast<int>(snippets.size()) - 1;
-            }
-            if (selected_target >= static_cast<int>(targets.size())) {
-                selected_target = targets.empty() ? -1 : static_cast<int>(targets.size()) - 1;
-            }
+        } else if (selected_snippet >= static_cast<int>(snippets.size())) {
+            selected_snippet = snippets.empty() ? -1 : static_cast<int>(snippets.size()) - 1;
         }
+        focus_target(focused);
         load_snippet_into_editor();
     }
 
@@ -2078,7 +2099,8 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
     void draw_rulesync_tab() {
         const float s=ui_scale();const auto origin=ImGui::GetCursorScreenPos(),size=pane_area(origin);
         const float left=std::floor(std::clamp(size.x*.3f,320*s,520*s)),right=std::max(1.f,size.x-left);
-        const float rows=static_cast<float>(std::max<std::size_t>(1,targets.size()))*target_step*s+76*s;
+        const int listed=static_cast<int>(targets.size())-hidden_target_count()+(missing_target_count()?1:0);
+        const float rows=static_cast<float>(std::max(2,listed))*target_step*s+76*s;
         const float top=std::floor(std::clamp(rows,std::min(150*s,size.y*.4f),std::max(150*s,size.y*.4f)));
         pane("##rules_left",{left,size.y},palette().sidebar,[&](){draw_rules_left();});
         ImGui::SetCursorScreenPos({origin.x+left,origin.y});
@@ -2173,57 +2195,32 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
         const float s=ui_scale();const float width=ImGui::GetContentRegionAvail().x;
         const auto head=heading_row(u8"目标文件");
         {theme::FontScope small(theme::fonts.small);
-         const auto caption=u8"已勾选 "+std::to_string(selected_editable_count())+" / "+std::to_string(targets.size());
+         const auto caption=u8"已勾选 "+std::to_string(selected_editable_count())+" / "+std::to_string(static_cast<int>(targets.size())-hidden_target_count());
          ImGui::GetWindowDrawList()->AddText({head.x+theme::fonts.heading->CalcTextSizeA(theme::fonts.heading->FontSize,1e9f,0,u8"目标文件").x+14*s,
              head.y+(heading_height()-ImGui::GetFontSize())*.5f+2*s},palette().muted,caption.c_str());}
         ImGui::SetCursorScreenPos({head.x+width-button_width(u8"授权规则目录",Icon::folder_plus),head.y});
         if(secondary_button(u8"授权规则目录",true,Icon::folder_plus)) {
-            global_profiles.clear();
-            ImGui::OpenPopup("##authorize_rule_root");
+            open_rule_directory_menu();
         }
+        if(request_rule_menu){request_rule_menu=false;open_rule_directory_menu();}
         widgets::popup_below_item(s);
+        ImGui::SetNextWindowSizeConstraints({0,0},{1e9f,ImGui::GetIO().DisplaySize.y*.7f});
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,{widgets::popup_padding(s),widgets::popup_padding(s)});ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{0,2*s});
-        if (ImGui::BeginPopup("##authorize_rule_root")) {
-            if (menu_row(u8"探测全局规则目录",Icon::search,false,true)) {
-                const auto result = guarded([&]() {
-                    global_profiles = backend->probe_global_rule_directories();
-                    return ActionResult{!global_profiles.empty(), u8"未发现可用候选"};
-                });
-                if (!result.ok) notify_toolbar(false, result.message);
-            }
-            for (const auto& profile : global_profiles) {
-                ImGui::PushID(profile.id.c_str());
-                text_color_str(palette().sub, profile.path);
-                if (!profile.diagnostic.empty()) text_color_str(palette().amber, profile.diagnostic);
-                if (menu_row((u8"授权 " + profile.name).c_str(),Icon::check)) {
-                    const auto result = guarded([&]() { return backend->add_rule_directory(profile.path, RuleScope::global); });
-                    if (result.ok) reload_rule_data(true);
-                    notify_toolbar(result.ok, result.message);
-                }
-                ImGui::PopID();
-            }
-            ImGui::Separator();
-            for (const auto scope : {RuleScope::project, RuleScope::global}) {
-                if (menu_row(scope == RuleScope::project ? u8"添加项目规则目录..." : u8"添加全局规则目录...",Icon::folder_plus)) {
-                    const auto picked = win::pick_folder(owner_hwnd, u8"选择允许写入规则文件的目录");
-                    if (picked.ok) {
-                        const auto result = guarded([&]() { return backend->add_rule_directory(picked.path_utf8, scope); });
-                        if (result.ok) reload_rule_data(true);
-                        notify_toolbar(result.ok, result.message);
-                    } else if (!picked.cancelled) notify_toolbar(false, picked.message);
-                }
-            }
-            ImGui::EndPopup();
-        }
+        if(ImGui::BeginPopup("##authorize_rule_root")){draw_rule_directory_menu();ImGui::EndPopup();}
         ImGui::PopStyleVar(2);
         end_heading(head);
 
-        if(targets.empty()){wrapped_text(palette().muted,u8"还没有目标文件，先授权一个规则目录。");return;}
+        if(targets.empty()){wrapped_text(palette().muted,u8"还没有目标文件。点击“授权规则目录”，会列出本机已有的规则文件。");return;}
+        if(selected_target>=0&&!target_visible(targets[static_cast<std::size_t>(selected_target)]))focus_target({});
         ImGui::BeginChild("##rule_target_rows",{0,0});
+        const int hidden=hidden_target_count(),missing=missing_target_count();
+        if(hidden==static_cast<int>(targets.size()))
+            wrapped_text(palette().muted,u8"已授权的目录里还没有规则文件。点击“授权规则目录”，可以添加其他目录。");
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{0,0});
         const float row=target_step*s,box=small_checkbox_size();
         for(std::size_t index=0;index<targets.size();++index) {
-            auto& target=targets[index];ImGui::PushID(static_cast<int>(index));
+            auto& target=targets[index];if(!target_visible(target))continue;
+            ImGui::PushID(static_cast<int>(index));
             const bool focused=selected_target==static_cast<int>(index);
             const auto p=ImGui::GetCursorScreenPos();const float w=ImGui::GetContentRegionAvail().x,mid=p.y+row*.5f;
             auto* draw=ImGui::GetWindowDrawList();
@@ -2264,7 +2261,79 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
             ImGui::SetCursorScreenPos({p.x,p.y+row});ImGui::Dummy({0,0});
             ImGui::PopID();
         }
+        if(hidden||(show_missing_targets&&missing)) {
+            const auto label=show_missing_targets?std::string(u8"收起未创建的文件"):u8"显示 "+std::to_string(hidden)+u8" 个未创建的文件";
+            const auto p=ImGui::GetCursorScreenPos();auto* draw=ImGui::GetWindowDrawList();
+            const float w=ImGui::CalcTextSize(label.c_str()).x+box+30*s;
+            if(ImGui::InvisibleButton("##toggle_missing",{w,row},ImGuiButtonFlags_EnableNav))show_missing_targets=!show_missing_targets;
+            const auto color=ImGui::IsItemHovered()?palette().accent_ink:palette().sub;
+            widgets::draw_icon(draw,show_missing_targets?Icon::chevron_up:Icon::chevron_down,{p.x+10*s+box*.5f,p.y+row*.5f},widgets::icon_edge*s,color);
+            draw->AddText({p.x+box+20*s,p.y+(row-ImGui::GetFontSize())*.5f},color,label.c_str());
+        }
         ImGui::PopStyleVar();ImGui::EndChild();
+    }
+
+    void open_rule_directory_menu() {
+        rule_directories.clear();
+        const auto result=guarded([&](){rule_directories=backend->probe_rule_directories();return ActionResult{true,{}};});
+        if(!result.ok)notify_toolbar(false,result.message);
+        ImGui::OpenPopup("##authorize_rule_root");
+    }
+
+    // Lists what is already on this computer first, so that nobody has to guess a folder.
+    void draw_rule_directory_menu() {
+        const float s=ui_scale();
+        const auto authorize=[&](const std::string& path,RuleScope scope) {
+            const auto result=guarded([&](){return backend->add_rule_directory(path,scope);});
+            if(result.ok) {
+                reload_rule_data(true);
+                for(std::size_t index=0;index<targets.size();++index) // Show the new directory's file at once.
+                    if(target_visible(targets[index])&&targets[index].path.size()>path.size()&&targets[index].path.compare(0,path.size(),path)==0) {
+                        selected_target=static_cast<int>(index);rule_view=0;break;
+                    }
+            }
+            notify_toolbar(result.ok,result.message);
+        };
+        const auto caption=[&](const char* text) {
+            theme::FontScope small(theme::fonts.small);
+            ImGui::Dummy({0,3*s});ImGui::SetCursorPosX(ImGui::GetCursorPosX()+10*s);text_color(palette().muted,text);
+        };
+        const auto note=[&](const std::string& text,ImU32 color) {
+            theme::FontScope small(theme::fonts.small);
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX()+36*s);text_color_str(color,fit_path(text,460*s));
+            if(ImGui::IsItemHovered())widgets::tooltip("%s",text.c_str());
+        };
+        const auto rows=[&](bool found) {
+            for(const auto& item:rule_directories) {
+                if(item.files.empty()==found)continue;
+                std::string files;for(const auto& file:item.files)files+=(files.empty()?"":u8"、")+file;
+                auto label=(item.added?u8"已授权 ":u8"授权 ")+item.name+(found?u8"（"+files+u8"）":std::string());
+                ImGui::PushID(item.id.c_str());
+                ImGui::BeginDisabled(item.added||!item.blocked.empty());
+                if(menu_row(label.c_str(),item.added?Icon::check:Icon::folder_plus))authorize(item.path,item.scope);
+                ImGui::EndDisabled();
+                note(item.path,palette().muted);
+                if(const auto& remark=item.blocked.empty()?item.note:item.blocked;!remark.empty()){
+                    theme::FontScope small(theme::fonts.small);
+                    ImGui::SetCursorPosX(ImGui::GetCursorPosX()+36*s);
+                    ImGui::PushTextWrapPos(ImGui::GetCursorPosX()+460*s);text_color_str(palette().amber,remark);ImGui::PopTextWrapPos();
+                }
+                ImGui::Dummy({0,3*s});
+                ImGui::PopID();
+            }
+        };
+        const bool any=std::any_of(rule_directories.begin(),rule_directories.end(),[](const auto& item){return !item.files.empty();});
+        const bool empty=std::any_of(rule_directories.begin(),rule_directories.end(),[](const auto& item){return item.files.empty();});
+        caption(any?u8"本机已有的规则文件":u8"没有在 Agent 目录和已知项目里找到规则文件");
+        if(any)rows(true);
+        if(empty){ImGui::Separator();caption(u8"还没有规则文件的 Agent 目录");rows(false);}
+        ImGui::Separator();
+        for(const auto scope:{RuleScope::project,RuleScope::global}) {
+            if(!menu_row(scope==RuleScope::project?u8"添加项目规则目录...":u8"添加全局规则目录...",Icon::folder_plus))continue;
+            const auto picked=win::pick_folder(owner_hwnd,u8"选择允许写入规则文件的目录");
+            if(picked.ok)authorize(picked.path_utf8,scope);
+            else if(!picked.cancelled)notify_toolbar(false,picked.message);
+        }
     }
 
     void draw_rule_lower() {
@@ -2909,6 +2978,7 @@ bool GuiPanels::show_demo_view(std::string_view name) {
         ui.active_tab=1;auto* open=ui.current_file();if(!open)return false;
         open->text+=u8"- 新增一条规则，见 `docs/USER_GUIDE.md`。\n";open->dirty=true;return true;
     }
+    if(name=="rulemenu"){ui.active_tab=1;ui.request_rule_menu=true;return true;}
     if(name=="sync"){ui.active_tab=1;ui.request_sync_confirm=true;return ui.has_sync_preview;}
     if(name=="export"){ui.open_export_modal();return ui.export_preview.ok;}
     if(name=="probe"){ui.agent_candidates=ui.backend->probe_agent_directories();ui.request_agent_probe=true;return true;}

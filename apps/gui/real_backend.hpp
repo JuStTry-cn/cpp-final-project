@@ -36,7 +36,7 @@ public:
     std::vector<AgentDirectoryCandidate> probe_custom_directory(std::string_view, const GuiScanControl& = {}) override;
     ActionResult scan_agent_candidates(const std::vector<std::string>&, const GuiScanControl& = {}) override;
     ActionResult import_path(std::string_view, const GuiScanControl& = {}) override;
-    std::vector<AgentDirectoryCandidate> probe_global_rule_directories() override;
+    std::vector<RuleDirectoryCandidate> probe_rule_directories() override;
     ActionResult add_rule_directory(std::string_view, RuleScope) override;
     ActionResult rebuild_index(const GuiScanControl& = {}) override;
     SearchResults search(const SearchFilters&) override;
