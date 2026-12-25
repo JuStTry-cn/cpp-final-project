@@ -14,6 +14,8 @@
 #endif
 
 namespace agenttrace::sqlite_source {
+// octet_length() can inspect the record header without loading the TEXT value.
+inline bool has_octet_length() {return sqlite3_libversion_number()>=3043000;}
 class Busy final : public std::runtime_error {
 public:
     Busy():std::runtime_error("SQLITE_SOURCE_BUSY"){}
@@ -131,7 +133,9 @@ public:
         const auto rc=sqlite3_open_v2(uri.c_str(),&handle,SQLITE_OPEN_READONLY|SQLITE_OPEN_URI,nullptr);
         db_.reset(handle);check(rc);
         if(sqlite3_db_readonly(handle,"main")!=1)throw std::runtime_error("SQLITE_SOURCE_NOT_READONLY");
-        sqlite3_limit(handle,SQLITE_LIMIT_LENGTH,5*1024*1024);
+        // Older SQLite must materialize a bounded value for length(CAST(... AS BLOB)).
+        // This is SQLite's scratch limit, not the adapter's 4 MiB payload limit.
+        sqlite3_limit(handle,SQLITE_LIMIT_LENGTH,(has_octet_length()?5:16)*1024*1024);
         check(sqlite3_db_config(handle,SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,1,nullptr));
         sqlite3_progress_handler(handle,1000,[](void* flag)->int {
             return scan_stopped(static_cast<const std::atomic<bool>*>(flag));
@@ -152,8 +156,21 @@ public:
         sqlite3_stmt* stmt=nullptr;
         check(sqlite3_prepare_v2(source.get(),sql,-1,&stmt,nullptr));stmt_.reset(stmt);
     }
-    void bind_row(sqlite3_int64 id) {
-        check(sqlite3_reset(stmt_.get()));check(sqlite3_bind_int64(stmt_.get(),1,id));
+    // Single-row lookup: SQL returns NULL for an oversized payload. Older
+    // engines can also hit SQLITE_LIMIT_LENGTH before CASE evaluates.
+    bool fetch_bounded_row(sqlite3_int64 id,sqlite3_int64 limit,int payload) {
+        auto* stmt=stmt_.get();
+        check(sqlite3_reset(stmt));check(sqlite3_bind_int64(stmt,1,id));check(sqlite3_bind_int64(stmt,2,limit));
+        const auto rc=sqlite3_step(stmt);
+        if(rc==SQLITE_TOOBIG) {
+            // reset reports the preceding step error; consume it here, not on the next row.
+            const auto reset=sqlite3_reset(stmt);
+            if(reset!=SQLITE_TOOBIG)check(reset);
+            return false;
+        }
+        if(rc==SQLITE_DONE)throw std::runtime_error("SQLITE_SOURCE_ROW_MISSING");
+        if(rc!=SQLITE_ROW)check(rc);
+        return sqlite3_column_type(stmt,payload)!=SQLITE_NULL&&sqlite3_column_bytes(stmt,payload)<=limit;
     }
     bool next() {
         const auto rc=sqlite3_step(stmt_.get());

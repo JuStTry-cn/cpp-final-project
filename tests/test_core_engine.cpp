@@ -533,6 +533,51 @@ void regression_qoder() {
     REQUIRE(run_cli({"scan",root.u8string(),"--db",second.u8string()})==0);
     {Store check(second);REQUIRE(check.stats().turns==2&&query(check,u8"增量追加").size()==1);}
     REQUIRE(source_snapshot(root)==appended);
+    // Mix good rows on both sides of a payload too large even for the old 5 MiB SQLite limit.
+    exec(R"sql(
+        INSERT INTO chat_sessions VALUES('tools','工具会话',NULL,'w','main',1704067200123,NULL,NULL);
+        INSERT INTO chat_session_messages VALUES
+          ('tools','u','t',1,'user','completed',1704067200123,'{"parts":[{"type":"text","text":"读取报告"}]}'),
+          ('tools','u2','t2',4,'user','completed',1704067204123,'{"parts":[{"type":"text","text":"继续提问"}]}');
+    )sql");
+    const auto assistant=[&](int sequence,const std::string& payload) {
+        sqlite3_stmt* stmt=nullptr;
+        REQUIRE(sqlite3_prepare_v2(handle,"INSERT INTO chat_session_messages VALUES "
+            "('tools',?1,'t',?1,'assistant','completed',1704067201123,?2)",-1,&stmt,nullptr)==SQLITE_OK);
+        std::unique_ptr<sqlite3_stmt,decltype(&sqlite3_finalize)> guard(stmt,sqlite3_finalize);
+        REQUIRE(sqlite3_bind_int(stmt,1,sequence)==SQLITE_OK);
+        REQUIRE(sqlite3_bind_text(stmt,2,payload.data(),static_cast<int>(payload.size()),SQLITE_STATIC)==SQLITE_OK);
+        REQUIRE(sqlite3_step(stmt)==SQLITE_DONE);
+        return static_cast<std::uint64_t>(sqlite3_last_insert_rowid(handle));
+    };
+    constexpr std::size_t mib=1024*1024;
+    std::string huge=R"({"parts":[{"type":"text","text":")";
+    huge.reserve(7*mib);
+    for(std::size_t i=0;i<2*mib;++i)huge+=u8"界"; // Fewer than 4 Mi characters, but 7 MiB.
+    huge.resize(7*mib-4,'x');huge+="\"}]}";
+    const auto oversized=assistant(2,huge);
+    const std::string prefix=R"({"parts":[{"type":"text","text":"报告已读"},{"type":"tool","tool":{"id":"large","name":"Read","status":"completed","input":{"file_path":"large.txt"},"response":")";
+    const std::string suffix=R"("}}]})";
+    const std::string response(3*mib/2-prefix.size()-suffix.size(),'z');
+    assistant(3,prefix+response+suffix);
+    const auto mixed=import_source(store,file,adapter.kind(),o);
+    REQUIRE(mixed.rebuilt&&store.stats().sessions==2&&store.turns(session.id).size()==2);
+    REQUIRE(mixed.diagnostics.size()==1&&!mixed.diagnostics[0].error&&mixed.diagnostics[0].offset==oversized);
+    REQUIRE(mixed.diagnostics[0].message=="RECORD_OVERSIZED: oversized SQLite message payload");
+    const auto tools=native(store,"tools");const auto rounds=store.turns(tools.id);
+    REQUIRE(rounds.size()==2&&rounds[0].user_text==u8"读取报告"&&rounds[0].assistant_text==u8"报告已读");
+    REQUIRE(rounds[1].user_text==u8"继续提问");
+    const auto events=store.events(tools.id);
+    REQUIRE(events.size()==5&&events[2].role=="tool_call"&&events[2].tool_name=="Read");
+    REQUIRE(events[3].role=="tool"&&events[3].call_id=="large"&&events[3].text==response);
+    // Row-level parse limits must also roll back any events emitted before a bad tool.
+    const auto deep=assistant(2,std::string(65,'[')+std::string(65,']'));
+    const auto bad_tool=assistant(2,R"({"parts":[{"type":"text","text":"discard"},{"type":"tool","tool":{"id":1}}]})");
+    const auto limited=import_source(store,file,adapter.kind(),o);
+    REQUIRE(limited.diagnostics.size()==3&&store.events(tools.id).size()==events.size());
+    REQUIRE(limited.diagnostics[1].offset==deep&&limited.diagnostics[1].message=="JSON_DEPTH_LIMIT_EXCEEDED");
+    REQUIRE(limited.diagnostics[2].offset==bad_tool&&limited.diagnostics[2].message=="JSON_METADATA_TYPE_REFUSED");
+    REQUIRE(store.turns(tools.id).front().assistant_text==u8"报告已读");
     writer.reset();
     const auto bad=root/"bad/main.sqlite";write(bad,"unsupported fixture");
     REQUIRE(!adapter.accepts(bad,o)&&discover_sources(bad,o,&issues).empty()&&issues.empty());
@@ -1060,6 +1105,7 @@ void regression_cancel_and_noise() {
     }
     const auto good=root/"User/history.jsonl", next=root/"history/log.jsonl";
     write(good,event);write(next,event+event+event);
+    write(root/"app-plugin-data/qoder.knowledge.center/diagnostics/logs/knowledge-kit.jsonl",R"({"type":"telemetry"})");
     const auto snapshot=source_snapshot(root);
     std::atomic<bool> stop{true};ReadOptions o;o.stop_flag=&stop;
     std::size_t count=0;std::vector<Diagnostic> issues;

@@ -1039,20 +1039,37 @@ void qoder_rows(const sqlite_source::Snapshot& db,Parser& parser,bool workspaces
         if(a.session!=c.session)return b.sessions[a.session].native_id<b.sessions[c.session].native_id;
         return std::tie(a.sequence,a.rowid)<std::tie(c.sequence,c.rowid);
     });
-    Rows message(db,"SELECT role,created_at,payload_json FROM chat_session_messages WHERE rowid=?");
+    const auto limit=std::min(o.max_record_bytes,max_jsonl_record_bytes);
+    // Count bytes, not Unicode characters. Reserve NULL for the size guard;
+    // an actual SQL NULL still goes through the invalid JSON diagnostic.
+    const std::string length=sqlite_source::has_octet_length()?"octet_length(payload_json)":"length(CAST(payload_json AS BLOB))";
+    const auto sql="SELECT role,created_at,CASE WHEN "+length+">?2 THEN NULL ELSE coalesce(payload_json,'') END "
+                   "FROM chat_session_messages WHERE rowid=?1";
+    Rows message(db,sql.c_str());
+    const auto diagnose=[&](sqlite3_int64 rowid,std::string issue) {
+        if(b.diagnostics.size()>=10000)throw SourceLimit("SOURCE_DIAGNOSTIC_BUDGET_EXCEEDED");
+        budget.account(b.source.path.size()+issue.size());
+        b.diagnostics.push_back({b.source.path,std::move(issue),std::uint64_t(rowid)});
+    };
     for(const auto& ref:order) {
         check_scan_stop(o.stop_flag);
-        message.bind_row(ref.rowid);
-        if(!message.next())throw std::runtime_error("SQLITE_SOURCE_ROW_MISSING");
+        if(!message.fetch_bounded_row(ref.rowid,limit,2)) {
+            diagnose(ref.rowid,"RECORD_OVERSIZED: oversized SQLite message payload");
+            continue;
+        }
         const auto& s=b.sessions[ref.session];const auto when=message.number(1);
         const J meta={{"session_id",s.native_id},{"branch",s.branch},{"created_at",when?when:created[ref.session]}};
-        const auto bytes=message.text(2,std::min(o.max_record_bytes,max_jsonl_record_bytes));
-        try {qoder_message(parser,meta,ref.rowid,message.text(0),bytes);}
-        catch(const std::invalid_argument&) {
-            if(b.diagnostics.size()>=10000)throw SourceLimit("SOURCE_DIAGNOSTIC_BUDGET_EXCEEDED");
-            budget.account(b.source.path.size());
-            b.diagnostics.push_back({b.source.path,"JSON_DOCUMENT_INVALID",std::uint64_t(ref.rowid)});
-        }
+        const auto events=b.events.size();const auto prior=budget;
+        std::string issue;
+        try {
+            qoder_message(parser,meta,ref.rowid,message.text(0),message.text(2,limit));
+            continue;
+        } catch(const SourceLimit&){throw;}
+          catch(const ParseLimit& e){issue=e.what();}
+          catch(const std::invalid_argument&){issue="JSON_DOCUMENT_INVALID";}
+        // A malformed tool may follow visible text or earlier tools in the same row.
+        b.events.resize(events);budget=prior;
+        diagnose(ref.rowid,std::move(issue));
     }
 }
 class QoderAdapter final:public ISourceAdapter {

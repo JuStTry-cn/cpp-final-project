@@ -161,7 +161,7 @@ bool skip_agent_directory(const fs::path& path) {
         "cachedprofilesdata", "webstorage", "shared dictionary", "sharedstorage", "blob_storage", "dawncache",
         "grshadercache", "shadercache", "partitions", "videodecodestats", "dictionaries", "extensions",
         "connectors-marketplace-sources", "file-tree-manifests", "binaries", "marketplaces", "marketplace",
-        "plugins", "skills", "connectors", "telemetry", "crashreports", "sentry", "backups", "temp", "tmp"};
+        "app-plugin-data", "plugins", "skills", "connectors", "telemetry", "crashreports", "sentry", "backups", "temp", "tmp"};
     const auto name = leaf(path);
     // A missing or inaccessible transcript must not turn an incomplete brain
     // session into a recursive search of scratch files and internal step logs.
