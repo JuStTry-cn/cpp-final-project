@@ -27,12 +27,13 @@ std::string strip_query_wrappers(std::string_view text) {
         if(pos==text.npos)break;
         text.remove_prefix(pos);
         bool skipped=false;
-        for(std::string_view marker:{"<user_query>","</user_query>","</system-reminder>","</current_time>","</craft_mode>"}) {
+        for(std::string_view marker:{"<user_query>","</user_query>","<USER_REQUEST>","</USER_REQUEST>",
+                                     "</ADDITIONAL_METADATA>","</system-reminder>","</current_time>","</craft_mode>"}) {
             if(text.substr(0,marker.size())!=marker)continue;
             text.remove_prefix(marker.size());skipped=true;break;
         }
         if(skipped)continue;
-        for(std::string_view tag:{"current_time","craft_mode","system-reminder"}) {
+        for(std::string_view tag:{"current_time","craft_mode","system-reminder","ADDITIONAL_METADATA"}) {
             if(text.substr(1,tag.size())!=tag||text.size()<=tag.size()+1||std::string_view(" >\t").find(text[tag.size()+1])==text.npos)continue;
             const auto close="</"+std::string(tag)+">";
             const auto end=text.find(close);

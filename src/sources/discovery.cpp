@@ -135,7 +135,19 @@ fs::path resolve_workspace_directory(const fs::path& directory) {
     return path;
 }
 
-bool skip_agent_directory(const fs::path& path) {
+bool is_orca_sessions(const fs::path& path) { return leaf(path) == "agy-sessions"; }
+
+const char* agent_only_child(const fs::path& directory) {
+    // Orca puts runtime trees and plugin junctions beside brain, never inside it.
+    return is_orca_sessions(directory.parent_path()) || leaf(directory) == "antigravity" ? "brain" : nullptr;
+}
+
+bool skip_agent_directory(const fs::path& path, bool desktop_inventory) {
+    // Do not suppress legitimate directories named e.g. conversations or log in
+    // unrelated CLI histories. Profile siblings are excluded by agent_only_child.
+    static const std::set<std::string> runtime = {
+        "plugin_bin", "plugin_data", "mcp", "builtin", "annotations", "conversations", "crashes",
+        "daemon", "implicit", "log", "media_cas", "lib", "presence", "sidecar_data"};
     static const std::set<std::string> noise = {
         "program", "runtime", "resources", "bin", "node_modules", "cache", "blobs", "package-local-cache",
         "code cache", "gpucache", "crashpad", "local storage", "session storage", "indexeddb", "network",
@@ -144,6 +156,8 @@ bool skip_agent_directory(const fs::path& path) {
         "grshadercache", "shadercache", "partitions", "videodecodestats", "dictionaries", "extensions",
         "telemetry", "crashreports", "sentry", "backups", "temp", "tmp"};
     const auto name = leaf(path);
+    if (runtime.count(name) && (desktop_inventory || is_orca_sessions(path.parent_path()) ||
+                                agent_only_child(path.parent_path()))) return true;
     return noise.count(name) || (name == "history" && leaf(path.parent_path()) == "user") ||
            (name == "qoder cn" && leaf(path.parent_path()) == "qoder") ||
            (name.size() >= 9 && name.rfind("dawn", 0) == 0 && name.compare(name.size()-5, 5, "cache") == 0);
@@ -187,7 +201,7 @@ std::vector<AgentDirectory> discover_local_agents(const fs::path& container, std
             try { validate_no_links(path); }
             catch (const std::exception&) { issue(path,"DIRECTORY_ACCESS_REFUSED"); return false; }
             return !match(path) && depth < 5;
-        }, issue, stop_flag, progress);
+        }, issue, stop_flag, progress, scan_entry_limit, agent_only_child);
     }
     std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.path < b.path; });
     return out;

@@ -329,6 +329,74 @@ bool danger_button(const char* label,bool enabled=true) {
     const bool pressed=styled_button(label,palette().red_bg,palette().diff_del,palette().red_bg,enabled);
     ImGui::PopStyleColor();return pressed;
 }
+struct DiagnosticLayout {
+    bool visible=false, aligned=true, wrapped=false;
+    ImVec2 dismiss, close;
+
+    void record_button(bool header) {
+        const auto min=ImGui::GetItemRectMin(), max=ImGui::GetItemRectMax();
+        const auto origin=ImGui::GetWindowPos(), pad=ImGui::GetStyle().WindowPadding;
+        (header?dismiss:close)={(min.x+max.x)/2,(min.y+max.y)/2};
+        aligned &= std::abs(max.x-origin.x-ImGui::GetWindowWidth()+pad.x)<2;
+        aligned &= header ? std::abs(min.y-origin.y-pad.y)<2
+                          : std::abs(max.y-origin.y-ImGui::GetWindowHeight()+pad.y)<2;
+    }
+};
+
+// Explicit widths keep the right edge stable even for wrapped text or long paths.
+// On dismissal the popup is already balanced; callers must not run any actions.
+bool begin_modal(const char* id, float width, float height=0, bool* dismissed=nullptr, DiagnosticLayout* layout=nullptr) {
+    const auto display=ImGui::GetIO().DisplaySize;
+    const float s=ui_scale();
+    ImGui::SetNextWindowSize({std::min(width*s,display.x-32*s),std::min(height*s,display.y*.8f)});
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding,12*s);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize,s);
+    const bool open=ImGui::BeginPopupModal(id,nullptr,ImGuiWindowFlags_NoTitleBar|ImGuiWindowFlags_NoResize|
+        ImGuiWindowFlags_NoSavedSettings|(height?0:ImGuiWindowFlags_AlwaysAutoResize));
+    ImGui::PopStyleVar(2);
+    if(!open)return false;
+
+    const float side=ImGui::GetFrameHeight(),right=ImGui::GetCursorPosX()+ImGui::GetContentRegionAvail().x;
+    {
+        theme::FontScope font(theme::fonts.heading);
+        ImGui::AlignTextToFramePadding();
+        const auto title=std::string_view(id).substr(0,std::string_view(id).find("##"));
+        ImGui::TextUnformatted(id,id+title.size());
+    }
+    ImGui::SameLine(right-side);
+    ImGui::PushStyleColor(ImGuiCol_Button,IM_COL32(0,0,0,0));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered,palette().hover);
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive,palette().selected);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize,0.f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{0,0});
+    bool close=false;
+    {
+        theme::FontScope font(theme::fonts.heading);
+        close=ImGui::Button(u8"×##dismiss",{side,side});
+    }
+    if(layout) { layout->visible=true; layout->record_button(true); }
+    ImGui::PopStyleVar(2);ImGui::PopStyleColor(3);
+    if(close || (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+                 ImGui::IsKeyPressed(ImGuiKey_Escape,false))) {
+        if(dismissed)*dismissed=true;
+        ImGui::CloseCurrentPopup();ImGui::EndPopup();return false;
+    }
+    ImGui::Separator();
+    return true;
+}
+
+// The optional auxiliary action has already been submitted on the left.
+bool modal_cancel(const char* primary=nullptr, bool after_auxiliary=false) {
+    const char* label=primary?u8"取消":u8"关闭";
+    if(after_auxiliary)ImGui::SameLine();
+    const float width=button_width(label)+(primary?button_width(primary)+ImGui::GetStyle().ItemSpacing.x:0.f);
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX()+std::max(0.f,ImGui::GetContentRegionAvail().x-width));
+    const bool cancel=secondary_button(label);
+    if(cancel)ImGui::CloseCurrentPopup();
+    if(primary)ImGui::SameLine();
+    return cancel;
+}
+
 bool small_secondary_button(const char* label,bool enabled=true) {
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(8*ui_scale(),6*ui_scale()));
     const bool clicked=secondary_button(label,enabled);ImGui::PopStyleVar();return clicked;
@@ -477,7 +545,7 @@ const char* ui_extra_glyphs() noexcept {
         u8"侧便保信修倒候值做停偿允元充先入全共关其具内再冒写冲准出击分切划列则刚创初删别到制刷前剔剪功加动助勾包化匹区半"
         u8"协单占即压原去参叉及反发取受变口句只可台右同名后向否含启告命和响唯器四回因团围固图在地均坏块型境增声处备复外多"
         u8"大失夹套如始子字存学安完定实审容密寸对导封射将小少尚尝就尺局展工左差已布带帧常并序库废建开异式引张弹强归当录形"
-        u8"彩影往径待得循微徽必志快态性恢息情意感成或户所手打执扫批找承把护报拆拒拟择持指按捕损换据授探接控描提插搜摘撤操"
+        u8"彩影往径待得循微徽必志快态性恢息情意感成或户所手才打执扫批找承把护报拆拒拟择持指按捕损换据授探接控描提插搜摘撤操"
         u8"支收改放效敏数整文断新方无日旧时明映是显暂更替最有未本机权束条来板构析果架柄染查柱标栏校样核根格框案桌档梳检概"
         u8"模次止正此步段比毕求汇沟没法注洗流浅测消深添清渲源溯滚滤漂演灰点烟焦照片版牌物特状独环现理生用由界留的盖盘目直"
         u8"相看真知短码确磁示禁离私积移程稿空突窗章端笔符第等答筛签简算管类精系索约纯纳线组细终结给络绝统绪续维编缩缺网置"
@@ -505,6 +573,8 @@ struct GuiPanels::Impl {
     std::optional<ScanRequest> pending_scan;
     std::uintmax_t cached_bytes=0;
     bool request_details = false;
+    std::string diagnostic_copy_status;
+    DiagnosticLayout diagnostic_layout;
     bool request_agent_probe = false;
     std::string probe_message;
     std::vector<AgentDirectoryCandidate> agent_candidates, global_profiles;
@@ -1294,24 +1364,44 @@ struct GuiPanels::Impl {
 
     void draw_notice_details() {
         const char* id=u8"诊断详情##notice_details";
-        if (request_details) { ImGui::OpenPopup(id); request_details=false; }
-        const auto display=ImGui::GetIO().DisplaySize;
-        const float s=ui_scale();
-        ImGui::SetNextWindowSize({std::min(display.x*.9f,840*s),std::min(display.y*.8f,520*s)},ImGuiCond_Appearing);
-        if (!ImGui::BeginPopupModal(id,nullptr,ImGuiWindowFlags_NoSavedSettings)) return;
+        if (request_details) { ImGui::OpenPopup(id); request_details=false; diagnostic_copy_status.clear(); }
+        diagnostic_layout={};
+        if (!begin_modal(id,840,520,nullptr,&diagnostic_layout)) return;
         ImGui::BeginChild("##diagnostic_lines",{0,-ImGui::GetFrameHeightWithSpacing()},
                           ImGuiChildFlags_Borders,ImGuiWindowFlags_HorizontalScrollbar);
+        // Wrap typical reports, including long paths without any whitespace.
+        // Keep fixed-height clipping and horizontal scrolling for very large scans.
+        const auto count=static_cast<int>(toolbar_notice.details.size());
+        const bool wrap=count<=256;
+        if(wrap)ImGui::PushTextWrapPos(0.f);
         text_color_str(palette().ink,toolbar_notice.summary);
         ImGui::Separator();
-        ImGuiListClipper clipper;
-        clipper.Begin(static_cast<int>(toolbar_notice.details.size()));
-        while (clipper.Step()) for (int i=clipper.DisplayStart;i<clipper.DisplayEnd;++i) {
+        const auto draw_line=[&](int i) {
             const auto& line=toolbar_notice.details[static_cast<std::size_t>(i)];
             text_color_str(line.error?palette().red:palette().sub,
                 std::to_string(i+1)+(line.error?u8"  错误  ":u8"  提示  ")+line.text);
+        };
+        if(wrap) {
+            for(int i=0;i<count;++i)draw_line(i);
+            diagnostic_layout.wrapped=count>0&&ImGui::GetItemRectSize().y>ImGui::GetTextLineHeight();
+            ImGui::PopTextWrapPos();
+        } else {
+            ImGuiListClipper clipper;
+            clipper.Begin(count);
+            while(clipper.Step())for(int i=clipper.DisplayStart;i<clipper.DisplayEnd;++i)draw_line(i);
         }
         ImGui::EndChild();
-        if (body_button(u8"关闭")) ImGui::CloseCurrentPopup();
+        if (secondary_button(u8"复制全部诊断")) {
+            std::string text=toolbar_notice.summary;
+            for(const auto& line:toolbar_notice.details)text+="\r\n"+line.text;
+            const auto result=win::copy_text_to_clipboard(owner_hwnd,text);
+            diagnostic_copy_status=result.ok?u8"已复制":u8"复制失败";
+        }
+        if(!diagnostic_copy_status.empty()) {
+            ImGui::SameLine();text_color_str(palette().sub,diagnostic_copy_status);
+        }
+        modal_cancel(nullptr,true);
+        diagnostic_layout.record_button(false);
         ImGui::EndPopup();
     }
 
@@ -2279,8 +2369,7 @@ struct GuiPanels::Impl {
             ImGui::OpenPopup(modal_id);
             request_export_modal = false;
         }
-        ImGui::SetNextWindowSizeConstraints(ImVec2(620.0f * s, 0.0f), ImVec2(720.0f * s, 4000.0f * s));
-        if (!ImGui::BeginPopupModal(modal_id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+        if (!begin_modal(modal_id,660)) return;
         if (!export_preview.ok) {
             wrapped_str(palette().red,
                         export_preview.error.empty() ? std::string(u8"无法生成导出预览")
@@ -2292,7 +2381,7 @@ struct GuiPanels::Impl {
             wrapped_str(palette().sub, info);
             if (export_preview_buf.empty()) export_preview_buf.push_back('\0');
             ImGui::InputTextMultiline("##export_preview", export_preview_buf.data(),
-                                      export_preview_buf.size(), ImVec2(560.0f * s, 220.0f * s),
+                                      export_preview_buf.size(), ImVec2(-1, std::min(220*s,ImGui::GetIO().DisplaySize.y*.32f)),
                                       ImGuiInputTextFlags_ReadOnly);
             wrapped_str(palette().muted, u8"建议文件名：" + export_preview.suggested_filename);
             wrapped_str(palette().muted, u8"预览快照标识：" + export_preview.preview_id);
@@ -2302,6 +2391,14 @@ struct GuiPanels::Impl {
         }
         ImGui::Spacing();
         if (export_preview.ok) {
+            if (secondary_button(u8"复制 Markdown")) {
+                const win::DialogResult result =
+                    win::copy_text_to_clipboard(owner_hwnd, export_preview.markdown_text);
+                export_modal_notice = result.message;
+                export_modal_notice_error = !result.ok;
+                if (result.ok) notify_toolbar(true, result.message);
+            }
+            modal_cancel(u8"导出到文件...",true);
             if (primary_button(u8"导出到文件...")) {
                 const win::DialogResult picked = win::pick_save_markdown(
                     owner_hwnd, u8"导出脱敏 Markdown", export_preview.suggested_filename);
@@ -2320,35 +2417,25 @@ struct GuiPanels::Impl {
                     export_modal_notice_error = true;
                 }
             }
-            ImGui::SameLine();
-            if (secondary_button(u8"复制 Markdown")) {
-                const win::DialogResult result =
-                    win::copy_text_to_clipboard(owner_hwnd, export_preview.markdown_text);
-                export_modal_notice = result.message;
-                export_modal_notice_error = !result.ok;
-                if (result.ok) notify_toolbar(true, result.message);
-            }
-            ImGui::SameLine();
-        }
-        if (secondary_button(u8"关闭")) ImGui::CloseCurrentPopup();
+        } else modal_cancel();
         ImGui::EndPopup();
     }
 
     void draw_sync_confirm_modal() {
-        const float s = ui_scale();
         const char* modal_id = u8"确认同步计划##sync_modal";
         if (request_sync_confirm) {
             ImGui::OpenPopup(modal_id);
             request_sync_confirm = false;
         }
-        ImGui::SetNextWindowSizeConstraints(ImVec2(540.0f * s, 0.0f), ImVec2(680.0f * s, 4000.0f * s));
-        if (!ImGui::BeginPopupModal(modal_id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+        if (!begin_modal(modal_id,640)) return;
         const bool has_plan = has_sync_preview && !sync_preview.plan_token.empty() &&
                               sync_preview.changed_files > 0;
         wrapped_text(palette().ink, u8"即将按当前预览计划写入以下目标文件的受管区块：");
         if (!has_plan) {
             wrapped_text(palette().amber, u8"当前没有可确认的预览计划，请先生成预览 Diff。");
         } else {
+            ImGui::SetNextWindowSizeConstraints({0,0},{ImGui::GetIO().DisplaySize.x,ImGui::GetIO().DisplaySize.y*.4f});
+            ImGui::BeginChild("##sync_files",{0,0},ImGuiChildFlags_AutoResizeY|ImGuiChildFlags_Borders);
             for (const auto& file : sync_preview.files) {
                 if (file.up_to_date) continue;
                 wrapped_str(palette().sub, std::string(u8"- ") + file.target_name + "  /  " +
@@ -2356,17 +2443,17 @@ struct GuiPanels::Impl {
                                            std::to_string(file.added_lines) + " / -" +
                                            std::to_string(file.removed_lines) + ")");
             }
+            ImGui::EndChild();
         }
         wrapped_text(palette().amber,
                      u8"异常时会尝试倒序补偿，不承诺跨文件强原子；非受管区块内容保持逐字节不变。");
         wrapped_text(palette().muted, u8"确认时仅提交当前 plan_token，不会重新计算或写入未预览的文件。");
         ImGui::Spacing();
+        modal_cancel(u8"确认并同步");
         if (primary_button(u8"确认并同步", has_plan)) {
             apply_sync_confirmed();
             ImGui::CloseCurrentPopup();
         }
-        ImGui::SameLine();
-        if (secondary_button(u8"取消")) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
 
@@ -2377,25 +2464,25 @@ struct GuiPanels::Impl {
             ImGui::OpenPopup(modal_id);
             request_restore_confirm = false;
         }
-        ImGui::SetNextWindowSizeConstraints(ImVec2(720.0f * s, 0.0f), ImVec2(840.0f * s, 4000.0f * s));
-        if (!ImGui::BeginPopupModal(modal_id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+        bool dismissed=false;
+        if (!begin_modal(modal_id,800,0,&dismissed)) {
+            if(dismissed)invalidate_restore_preview();
+            return;
+        }
         if (!has_restore_preview || !restore_preview.ok || restore_preview.restore_plan_token.empty()) {
             wrapped_text(palette().amber, u8"反向 Diff 预览已失效，请重新点击「回滚上次同步」。");
             ImGui::Spacing();
-            if (secondary_button(u8"关闭")) {
-                invalidate_restore_preview();
-                ImGui::CloseCurrentPopup();
-            }
+            if(modal_cancel())invalidate_restore_preview();
             ImGui::EndPopup();
             return;
         }
         wrapped_text(palette().ink, u8"以下为反向 Diff 预览，确认后将按 restore_plan_token 回滚：");
         wrapped_str(palette().sub, u8"批次 " + restore_preview.batch_id + u8" / " +
                                     restore_preview.message);
-        const float content_width = 680.0f * s;
+        const float content_width = ImGui::GetContentRegionAvail().x;
         ImGui::PushStyleColor(ImGuiCol_ChildBg, palette().canvas);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * s, 8.0f * s));
-        ImGui::BeginChild("##restore_files", ImVec2(content_width, 360.0f * s),
+        ImGui::BeginChild("##restore_files", ImVec2(content_width, std::min(360*s,ImGui::GetIO().DisplaySize.y*.42f)),
                           ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
         for (std::size_t index = 0; index < restore_preview.files.size(); ++index) {
             const RuleDiffPreview& file = restore_preview.files[index];
@@ -2435,38 +2522,31 @@ struct GuiPanels::Impl {
         wrapped_text(palette().amber,
                      u8"确认后将调用 apply_restore_batch(batch_id, restore_plan_token) 写入上述反向变更；异常时会尝试倒序补偿，不承诺跨文件强原子。");
         ImGui::Spacing();
+        if(modal_cancel(u8"确认回滚"))invalidate_restore_preview();
         if (danger_button(u8"确认回滚")) {
             apply_restore_confirmed();
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (secondary_button(u8"取消")) {
-            invalidate_restore_preview();
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
     }
 
     void draw_delete_confirm_modal() {
-        const float s = ui_scale();
         const char* modal_id = u8"确认删除片段##delete_modal";
         if (request_delete_confirm) {
             ImGui::OpenPopup(modal_id);
             request_delete_confirm = false;
         }
-        ImGui::SetNextWindowSizeConstraints(ImVec2(450.0f * s, 0.0f), ImVec2(600.0f * s, 4000.0f * s));
-        if (!ImGui::BeginPopupModal(modal_id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+        if (!begin_modal(modal_id,520)) return;
         wrapped_text(palette().ink,
                      (u8"确认删除规则片段「" + pending_delete_title + u8"」？").c_str());
         wrapped_text(palette().amber,
                      u8"此操作会改变后续生成的规则内容，但不会自动写入目标文件。");
         ImGui::Spacing();
+        modal_cancel(u8"确认删除");
         if (danger_button(u8"确认删除")) {
             confirm_delete_snippet(pending_delete_id);
             ImGui::CloseCurrentPopup();
         }
-        ImGui::SameLine();
-        if (secondary_button(u8"取消")) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
 
@@ -2474,8 +2554,7 @@ struct GuiPanels::Impl {
         const auto s = ui_scale();
         const char* modal_id = u8"探测本机 Agent 目录##agent_probe";
         if (request_agent_probe) { ImGui::OpenPopup(modal_id); request_agent_probe = false; }
-        ImGui::SetNextWindowSizeConstraints(ImVec2(680.0f*s, 0), ImVec2(920.0f*s, 1000.0f*s));
-        if (!ImGui::BeginPopupModal(modal_id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+        if (!begin_modal(modal_id,820)) return;
         wrapped_text(palette().sub, u8"默认全部不勾选。仅检查目录是否存在，确认授权后读取会话。");
         if (secondary_button(u8"选择自定义目录探测（如 C:\\agent）")) {
             const auto picked = win::pick_folder(owner_hwnd, u8"选择自定义目录探测");
@@ -2485,7 +2564,7 @@ struct GuiPanels::Impl {
             } else if (!picked.cancelled) probe_message = picked.message;
         }
         if (!probe_message.empty()) wrapped_str(palette().sub, probe_message);
-        ImGui::BeginChild("##agent_candidates", ImVec2(760.0f*s, 400.0f*s), true);
+        ImGui::BeginChild("##agent_candidates", ImVec2(0,std::min(400*s,ImGui::GetIO().DisplaySize.y*.48f)), true);
         for (auto& candidate : agent_candidates) {
             ImGui::PushID(candidate.id.c_str());
             const bool available = candidate.existence == DiskExistence::exists;
@@ -2503,12 +2582,11 @@ struct GuiPanels::Impl {
         ImGui::EndChild();
         std::vector<std::string> selected;
         for (const auto& candidate : agent_candidates) if (candidate.selected && candidate.existence == DiskExistence::exists) selected.push_back(candidate.id);
+        modal_cancel(u8"授权并扫描所选");
         if (primary_button(u8"授权并扫描所选", !selected.empty())) {
             pending_scan=ScanRequest{ScanKind::candidates,{},std::move(selected)};
             ImGui::CloseCurrentPopup();
         }
-        ImGui::SameLine();
-        if (secondary_button(u8"取消")) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
 
@@ -2519,8 +2597,7 @@ struct GuiPanels::Impl {
             try {workspaces=backend->list_workspace_roots();suggestions=backend->suggest_external_workspace_roots();ImGui::OpenPopup(id);}
             catch(const std::exception& e){notify_toolbar(false,e.what());}
         }
-        ImGui::SetNextWindowSize({std::min(840*s,ImGui::GetIO().DisplaySize.x-32*s),0});
-        if(!ImGui::BeginPopupModal(id,nullptr,ImGuiWindowFlags_AlwaysAutoResize))return;
+        if (!begin_modal(id,840)) return;
         wrapped_text(palette().sub,u8"建议仅检查本地目录信息，勾选授权后才只读核验文件是否存在。不扫描工程内容，不向这些目录写入。 ");
         ImGui::BeginChild("##roots",{0,std::min(408*s,ImGui::GetIO().DisplaySize.y*.55f)},true);
         section_title(u8"已授权工作区");
@@ -2547,12 +2624,12 @@ struct GuiPanels::Impl {
             if(picked.ok)suggestions.insert(suggestions.begin(),{picked.path_utf8,0,true});
             else if(!picked.cancelled)notify_toolbar(false,picked.message);
         }
-        ImGui::SameLine();std::vector<std::string> grants;
+        std::vector<std::string> grants;
         for(const auto& choice:suggestions)if(choice.checked)grants.push_back(choice.path);
+        modal_cancel(u8"确认授权并刷新",true);
         if(primary_button(u8"确认授权并刷新",!grants.empty()||!removed_workspaces.empty())) {
             pending_scan=ScanRequest{ScanKind::workspace,{},grants,removed_workspaces};ImGui::CloseCurrentPopup();
         }
-        ImGui::SameLine();if(secondary_button(u8"取消"))ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
     void draw_modals() {
@@ -2635,6 +2712,35 @@ void GuiPanels::set_backend(IGuiBackend* backend) {
     impl_->request_sync_confirm = false;
     impl_->request_restore_confirm = false;
     impl_->request_delete_confirm = false;
+}
+
+// Hidden demo only: exercise real ImGui hit testing, never the OS pointer.
+// Each cycle opens the modal, lets layout settle, presses/releases a control,
+// and renders a further frame so the next cycle can assert it actually closed.
+bool GuiPanels::prepare_diagnostic_smoke(int frame) {
+    auto& io=ImGui::GetIO();
+    io.ClearEventsQueue();
+    io.DeltaTime=1.f/30;
+    const auto& layout=impl_->diagnostic_layout;
+    const int cycle=frame/7, step=frame%7;
+    if(step==0) {
+        if(layout.visible)return false;
+        if(cycle==3)return true;
+        impl_->toolbar_notice.show({false,u8"扫描完成：已收录 2 · 失败 1",{
+            {"",u8"Antigravity (Orca)  |  已收录 1"},
+            {"",u8"Antigravity (本地 .gemini)  |  已收录 1"},
+            {"SCAN_LINK_OR_ACCESS_REFUSED",R"(SCAN_LINK_OR_ACCESS_REFUSED  |  C:\Users\demo\AppData\Roaming\orca\agy-sessions\synthetic-session\brain\synthetic-uuid\evil_link:0)",true}}});
+        impl_->request_details=true;
+    } else if(step==4||step==5) {
+        if(step==4&&(!layout.visible||!layout.aligned||!layout.wrapped))return false;
+        if(cycle==2)io.AddKeyEvent(ImGuiKey_Escape,step==4);
+        else {
+            const auto at=cycle==0?layout.dismiss:layout.close;
+            io.AddMousePosEvent(at.x,at.y);
+            io.AddMouseButtonEvent(0,step==4);
+        }
+    }
+    return true;
 }
 
 void GuiPanels::draw(void* owner_hwnd) {

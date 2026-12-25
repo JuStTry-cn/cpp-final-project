@@ -102,9 +102,9 @@ Check-RealGui $root 'studio-hardware' '' 'light'
 Check-RealGui $root 'studio-warp' '--warp' 'light'
 # Export only our hidden DX11 buffer, never a screenshot of the Windows desktop.
 Add-Type -AssemblyName System.Drawing
-foreach ($name in @('Obsidian-Dark','Studio-Light','Compact-1280')) {
+foreach ($name in @('Obsidian-Dark','Studio-Light','Compact-1280','Diagnostic-Details')) {
     $theme = if ($name -eq 'Studio-Light') { 'light' } else { 'dark' }
-    $extra = if ($name -eq 'Compact-1280') { '--smoke-compact' } else { '' }
+    $extra = if ($name -eq 'Compact-1280') { '--smoke-compact' } elseif ($name -eq 'Diagnostic-Details') { '--smoke-diagnostics' } else { '' }
     $bmp = Join-Path $root ($name + '.bmp')
     $png = Join-Path $root ($name + '.png')
     Check-Absent $bmp
@@ -112,11 +112,13 @@ foreach ($name in @('Obsidian-Dark','Studio-Light','Compact-1280')) {
     Run-Checked (Join-Path $root 'AgentTrace.exe') ('--smoke --demo --theme ' + $theme + ' --dump-bmp "' + $bmp + '" ' + $extra)
     $image = [Drawing.Image]::FromFile($bmp)
     try {
-        if ($extra -and $image.Width -ne 1280) { throw 'Compact client width mismatch' }
+        if ($name -eq 'Compact-1280' -and $image.Width -ne 1280) { throw 'Compact client width mismatch' }
         $image.Save($png, [Drawing.Imaging.ImageFormat]::Png)
         Write-Output "PASS synthetic UI: $($image.Width) x $($image.Height) $png"
     } finally { $image.Dispose() }
 }
+Write-Output 'PASS diagnostic modal: aligned header/footer, long-path wrapping, X / Close / Escape'
+Run-Checked (Join-Path $root 'AgentTrace.exe') '--smoke --smoke-diagnostics' 2
 Run-Checked (Join-Path $root 'AgentTrace.exe') '--smoke --theme invalid' 2
 Run-Checked (Join-Path $root 'AgentTrace.exe') '--dump-bmp invalid.bmp' 2
 foreach ($path in $links + @($reg, $target)) { Check-Absent $path }

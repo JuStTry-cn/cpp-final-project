@@ -229,7 +229,7 @@ struct Ui {
         if (ImGui::GetCurrentContext()) ImGui::DestroyContext();
     }
 };
-int run(HWND window, bool smoke, bool force_warp, bool demo, const std::filesystem::path& state,
+int run(HWND window, bool smoke, bool force_warp, bool demo, bool diagnostics, const std::filesystem::path& state,
         const std::string& initial_theme,const std::filesystem::path& dump) {
     std::unique_ptr<agenttrace::gui::IGuiBackend> backend;
     if (demo) backend = std::make_unique<agenttrace::gui::MockGuiBackend>();
@@ -261,6 +261,7 @@ int run(HWND window, bool smoke, bool force_warp, bool demo, const std::filesyst
     ui.renderer = ImGui_ImplDX11_Init(graphics.device.Get(), graphics.context.Get());
     if (!ui.renderer || !ImGui_ImplDX11_CreateDeviceObjects() || !io.Fonts->TexID) return 13;
     if (!smoke) ShowWindow(window, SW_SHOWDEFAULT);
+    int smoke_frame=0;
     bool closing=false;
     for (;;) {
         MSG msg{};
@@ -281,7 +282,12 @@ int run(HWND window, bool smoke, bool force_warp, bool demo, const std::filesyst
         if (!graphics.resize(r.right, r.bottom)) return 15;
         const auto current_theme=panels.scanning()?applied_theme:backend->theme_mode();
         if(current_theme!=applied_theme){applied_theme=current_theme;theme::apply(applied_theme,scale);titlebar_theme(window,theme::light);}
-        ImGui_ImplDX11_NewFrame(); ImGui_ImplWin32_NewFrame(); ImGui::NewFrame();
+        ImGui_ImplDX11_NewFrame(); ImGui_ImplWin32_NewFrame();
+        if (diagnostics) {
+            if (!panels.prepare_diagnostic_smoke(smoke_frame)) return 30+smoke_frame;
+            if (smoke_frame==21) return 0;
+        }
+        ImGui::NewFrame();
         workspace(panels, window);
         ImGui::Render();
         auto* draw = ImGui::GetDrawData();
@@ -291,9 +297,10 @@ int run(HWND window, bool smoke, bool force_warp, bool demo, const std::filesyst
         graphics.context->OMSetRenderTargets(1, graphics.view.GetAddressOf(), nullptr);
         graphics.context->ClearRenderTargetView(graphics.view.Get(), clear);
         ImGui_ImplDX11_RenderDrawData(draw);
-        if (smoke && !graphics.has_content(dump)) return 19;
+        if (smoke && (!diagnostics || smoke_frame==3) && !graphics.has_content(dump)) return 19;
         const HRESULT hr = graphics.swap->Present(1, 0);
         if (FAILED(hr) || FAILED(graphics.device->GetDeviceRemovedReason())) return 17;
+        if (diagnostics) { ++smoke_frame; continue; }
         if (smoke) {
             if (const auto* real = dynamic_cast<agenttrace::gui::RealGuiBackend*>(backend.get())) {
                 const nlohmann::json report = {{"backend", "real"}, {"warp", graphics.warp},
@@ -314,11 +321,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     int argc = 0;
     auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return 2;
-    bool smoke = false, warp = false, demo = false, compact = false;
+    bool smoke = false, warp = false, demo = false, compact = false, diagnostics = false;
     std::filesystem::path state,dump;
     std::string initial_theme;
     for (int i = 1; i < argc; ++i) {
         if (std::wstring_view(argv[i]) == L"--smoke") smoke = true;
+        else if (std::wstring_view(argv[i]) == L"--smoke-diagnostics") diagnostics = true;
         else if (std::wstring_view(argv[i]) == L"--smoke-compact") compact = true;
         else if (std::wstring_view(argv[i]) == L"--warp") warp = true;
         else if (std::wstring_view(argv[i]) == L"--demo") demo = true;
@@ -332,7 +340,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         else { LocalFree(argv); return 2; }
     }
     LocalFree(argv);
-    if((!dump.empty()||compact)&&!smoke)return 2;
+    if(((!dump.empty()||compact)&&!smoke)||(diagnostics&&(!smoke||!demo)))return 2;
     bool owned_smoke_state = false;
     if (smoke && !demo && state.empty()) {
         state = std::filesystem::temp_directory_path() / ("AgentTrace-GuiSmoke-" +
@@ -371,7 +379,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
     int result = 18;
     std::string detail;
-    try { result = run(window, smoke, warp, demo, state,initial_theme,dump); }
+    try { result = run(window, smoke, warp, demo, diagnostics, state,initial_theme,dump); }
     catch (const std::exception& e) { result = 20; detail = e.what(); }
     catch (...) { result = 20; }
     DestroyWindow(window);

@@ -378,15 +378,25 @@ void test_gui_backend(){
     {
         const auto row=R"({"type":"USER_INPUT","content":"<user_query>### **浏览器**操作员</user_query>"})" "\n";
         write(home/".gemini/antigravity/brain/a/.system_generated/logs/transcript.jsonl",row);
-        write(roaming/"orca/agy-sessions/hash/brain/b/.system_generated/logs/transcript.jsonl",row);
+        const auto hash=roaming/"orca/agy-sessions/hash", outside=base/"synthetic-plugins";
+        write(hash/"brain/b/.system_generated/logs/transcript.jsonl",
+            R"({"type":"USER_INPUT","content":"<USER_REQUEST>我的真实提问</USER_REQUEST><ADDITIONAL_METADATA>skip</ADDITIONAL_METADATA>"})" "\n");
+        write(hash/"builtin/noise.jsonl",row);write(outside/"noise.jsonl",row);
+        TestJunction bin(hash/"plugin_bin",outside),data(hash/"plugin_data",outside),mcp(hash/"mcp",outside);
+        check(bin.created&&data.created&&mcp.created,"synthetic plugin links");
         RealGuiBackend backend(base/"agy-state",{},profiles);
         backend.probe_agent_directories();
-        check(backend.scan_agent_candidates({"antigravity","orca"}).ok,"scan both Antigravity profiles");
+        const auto scanned=backend.scan_agent_candidates({"antigravity","orca"});
+        check(scanned.ok&&!scanned.errors&&scanned.imported==2,"scan both Antigravity profiles without failures");
+        for(const auto& detail:scanned.details)
+            check(detail.code!="SCAN_LINK_OR_ACCESS_REFUSED"&&detail.code!="SCAN_ENTRY_BUDGET_REACHED","no runtime warnings");
         const auto agents=backend.list_agents();
         check(agents.size()==1&&agents.front().name=="Antigravity"&&agents.front().session_count==2,"single Antigravity sidebar group");
         SearchFilters filter;filter.agent_name="Antigravity";
         const auto view=backend.search(filter);
-        check(view.ok&&view.sessions.size()==2&&view.sessions.front().title==u8"浏览器操作员","clean native Antigravity cards");
+        check(view.ok&&view.sessions.size()==2,"two native Antigravity cards");
+        for(const auto* title:{u8"浏览器操作员",u8"我的真实提问"})
+            check(std::any_of(view.sessions.begin(),view.sessions.end(),[&](const auto& card){return card.title==title;}),"clean native Antigravity cards");
     }
     {
         RealGuiBackend backend(probe_state,{},profiles);

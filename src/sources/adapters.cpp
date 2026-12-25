@@ -565,11 +565,13 @@ public:
         std::uint64_t total=0;
         auto issue=[&](const fs::path& p,const char* code){b.diagnostics.push_back({p.u8string(),code,0,true});};
         const bool complete=walk_directory(dir,[&](const fs::path& raw_path,fs::file_status status,unsigned){
-            if(skip_agent_directory(raw_path))return false;
-            if(fs::is_symlink(status)){issue(raw_path,"INVENTORY_LINK_REFUSED");return false;}
+            // Inside a session even a cache-named reparse point is unexpected.
+            if(fs::is_symlink(status)){issue(raw_path,"SCAN_LINK_OR_ACCESS_REFUSED");return false;}
+            fs::path path;
+            try { path=allowed(raw_path,options); }
+            catch(const std::exception&){issue(raw_path,"SCAN_LINK_OR_ACCESS_REFUSED");return false;}
             try {
-                const auto path=allowed(raw_path,options);
-                if(fs::is_directory(status))return true;
+                if(fs::is_directory(status))return !skip_agent_directory(path,true);
                 if(!fs::is_regular_file(status))return false;
                 ReadOnlyFile entry(path,options.allow_unc);const auto id=entry.identity();
                 if(seen.count(id))return false;
@@ -807,19 +809,25 @@ std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptio
         if(diagnostics)diagnostics->push_back({p.u8string(),code,0,true});
     };
     const auto desktop=[&](const fs::path& path){
+        if(is_orca_sessions(path)||agent_only_child(path))return false;
         try {return AdapterRegistry::instance().get("desktop_session").accepts(path);}
         catch(const std::exception&){issue(path,"DESKTOP_TRANSCRIPT_UNAVAILABLE");return false;}
     };
     if(desktop(root)){out.push_back({root,"desktop_session"});return out;}
     walk_directory(root,[&](const fs::path& raw_path,fs::file_status status,unsigned){
-        if(skip_agent_directory(raw_path))return false;
+        // The hash level is never enumerated (agent_only_child); exclude known
+        // runtime entries at the container level before checking any junction.
+        const bool orca_root_entry=is_orca_sessions(raw_path.parent_path());
+        if(orca_root_entry && skip_agent_directory(raw_path))return false;
         if(fs::is_symlink(status)){issue(raw_path,"SCAN_LINK_OR_ACCESS_REFUSED");return false;}
         try {
             const auto path=allowed(raw_path,o);
             if(fs::is_directory(status)) {
+                if(!orca_root_entry&&skip_agent_directory(path))return false;
                 if(!desktop(path))return true;
                 out.push_back({path,"desktop_session"});
-            } else if(fs::is_regular_file(status)&&path.filename()!="transcript.jsonl"&&!compressed(path)&&
+            } else if(fs::is_regular_file(status)&&!orca_root_entry&&
+                      path.filename()!="transcript.jsonl"&&!compressed(path)&&
                       (path.extension()==".jsonl"||path.extension()==".json")) {
                 ReadOnlyFile verify(path,o.allow_unc);
                 try {out.push_back({path,AdapterRegistry::instance().detect(path,o).kind()});}
@@ -831,7 +839,7 @@ std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptio
             issue(raw_path,std::string_view(e.what())=="SOURCE_OPEN_FAILED"?"SOURCE_OPEN_FAILED":"SCAN_LINK_OR_ACCESS_REFUSED");
         }
         return false;
-    },issue,o.stop_flag,o.progress,o.max_entries);
+    },issue,o.stop_flag,o.progress,o.max_entries,agent_only_child);
     std::sort(out.begin(),out.end(),[](const auto& a,const auto& b){return a.path.u8string()<b.path.u8string();});
     if(out.empty()&&diagnostics&&diagnostics->empty())diagnostics->push_back({root.u8string(),"NO_READABLE_CONVERSATION: no readable session files; unsupported or encrypted stores are skipped",0});
     return out;

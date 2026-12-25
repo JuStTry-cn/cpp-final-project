@@ -21,5 +21,7 @@ std::vector<AgentDirectory> discover_local_agents(const std::filesystem::path& c
                                                   std::vector<Diagnostic>* diagnostics = nullptr,
                                                   const std::atomic<bool>* stop_flag = nullptr,
                                                   const ScanProgress& progress = {});
-bool skip_agent_directory(const std::filesystem::path& path);
+bool is_orca_sessions(const std::filesystem::path& path);
+const char* agent_only_child(const std::filesystem::path& directory);
+bool skip_agent_directory(const std::filesystem::path& path, bool desktop_inventory = false);
 }

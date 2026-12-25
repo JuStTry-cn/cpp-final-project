@@ -27,6 +27,7 @@ public:
 
     // Draws the complete workspace into the current ImGui window.
     void draw(void* owner_hwnd = nullptr);
+    bool prepare_diagnostic_smoke(int frame); // --smoke --demo only, before NewFrame()
     bool scanning() const noexcept;
     bool stop_for_close();
 

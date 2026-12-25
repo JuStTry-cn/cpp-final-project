@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -79,6 +80,71 @@ std::string scalar(sqlite3* db,const char* sql) {
 }
 }
 namespace {
+void regression_brain_only() {
+    Temp temp;
+    const auto root=temp.path/"agy-sessions", hash=root/"synthetic-hash";
+    const auto local=temp.path/".gemini/antigravity", outside=temp.path/"outside";
+    const auto transcript=fs::path(".system_generated/logs/transcript.jsonl");
+    const std::string row=R"({"type":"USER_INPUT","content":"<USER_REQUEST>我的真实提问</USER_REQUEST><ADDITIONAL_METADATA>hidden</ADDITIONAL_METADATA>"})" "\n";
+    write(outside/"forbidden.jsonl",row);
+    for(const auto& profile:{hash,local}) {
+        const auto session=profile/"brain/synthetic-uuid";
+        write(session/transcript,row);
+        for(const auto* name:{"builtin","media_cas","conversations","unrecognized-runtime"})
+            write(profile/name/"noise.jsonl",row);
+        write(profile/"transcript.jsonl",row); // Must not short-circuit brain discovery.
+        write(profile/"stray.jsonl",row);
+        for(int i=0;i<24;++i)write(session/"media_cas"/(std::to_string(i)+".jsonl"),row);
+        TestJunction bin(profile/"plugin_bin",outside),data(profile/"plugin_data",outside),mcp(profile/"mcp",outside);
+        REQUIRE(bin.created&&data.created&&mcp.created);
+        const auto scan=profile==hash?root:local;
+        ReadOptions o;o.authorized_root=scan;o.max_entries=3;
+        std::vector<Diagnostic> issues;
+        const auto agents=discover_local_agents(scan,&issues);
+        REQUIRE(agents.size()==1&&agents.front().path==profile/"brain"&&issues.empty());
+        const auto found=discover_sources(scan,o,&issues);
+        REQUIRE(found.size()==1&&found[0].path==session&&found[0].kind=="desktop_session"&&issues.empty());
+        Store store(":memory:");o.max_entries=4;
+        const auto report=import_source(store,session,"desktop",o);
+        REQUIRE(report.diagnostics.empty()&&store.stats().sessions==1&&store.stats().turns==1);
+        REQUIRE(store.list_session_turns(store.sessions().front().id).front().summary==u8"我的真实提问");
+        TestJunction evil(session/"evil_link",outside),nested(profile/"brain/evil_link",outside);
+        REQUIRE(evil.created&&nested.created);
+        REQUIRE(discover_sources(scan,o,&issues).size()==1);
+        REQUIRE(issues.size()==1&&issues.front().error&&issues.front().message=="SCAN_LINK_OR_ACCESS_REFUSED");
+        o.max_entries=5;
+        const auto batch=AdapterRegistry::instance().get("desktop_session").read(session,o);
+        REQUIRE(batch.assets.size()==1&&batch.diagnostics.size()==1&&batch.diagnostics.front().error);
+        REQUIRE(batch.diagnostics.front().message=="SCAN_LINK_OR_ACCESS_REFUSED");
+        REQUIRE(fs::u8path(batch.diagnostics.front().source_path)==evil.path);
+    }
+    // Mirror the reported scale. Charge only the 26 hashes, 26 brain directories
+    // and 45 sessions, even with 75 real links plus unrecognized runtime files.
+    std::vector<std::unique_ptr<TestJunction>> plugins;
+    for(int i=0;i<25;++i) {
+        const auto profile=root/("hash-"+std::to_string(i));
+        write(profile/"brain/first"/transcript,row);
+        if(i<19)write(profile/"brain/second"/transcript,row);
+        write(profile/"other/noise.jsonl",row);
+        for(const auto* name:{"plugin_bin","plugin_data","mcp"}) {
+            plugins.push_back(std::make_unique<TestJunction>(profile/name,outside));
+            REQUIRE(plugins.back()->created);
+        }
+    }
+    ReadOptions bounded;bounded.max_entries=97;
+    std::size_t inspected=0;
+    bounded.progress=[&](std::size_t n,std::string_view){inspected=n;};
+    std::vector<Diagnostic> issues;
+    REQUIRE(discover_sources(root,bounded,&issues).size()==45&&issues.empty()&&inspected==97);
+    fs::create_directories(root/"untrusted");
+    TestJunction brain_link(root/"untrusted/brain",outside);
+    REQUIRE(brain_link.created);
+    REQUIRE(discover_sources(root,{},&issues).size()==45&&issues.size()==1);
+    REQUIRE(issues.front().message=="SCAN_LINK_OR_ACCESS_REFUSED"&&fs::u8path(issues.front().source_path)==brain_link.path);
+    REQUIRE(clean_display_text("<ADDITIONAL_METADATA>a\nb</ADDITIONAL_METADATA><USER_REQUEST>**text**</USER_REQUEST>")=="**text**");
+    REQUIRE(extract_user_intent("<USER_REQUEST>**intent**</USER_REQUEST><ADDITIONAL_METADATA>unclosed")=="intent");
+    std::cout<<"PASS brain-only Orca and local discovery: 26 profiles, 45 sessions, 75 plugin links skipped, 97 entries, internal links refused, USER_REQUEST title\n";
+}
 void regression_antigravity() {
     Temp temp;const auto root=temp.path/"synthetic";
     const auto local=root/".gemini/antigravity/brain/local-uuid",orca=root/"orca/agy-sessions/hash/brain/orca-uuid";
@@ -307,6 +373,7 @@ void test_core_adapters() {
     regression_adapters();
     regression_agent_families();
     regression_antigravity();
+    regression_brain_only();
     regression_workspace_alias();
     regression_migrated_container();
     regression_partial_scan();
