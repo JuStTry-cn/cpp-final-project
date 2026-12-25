@@ -30,11 +30,14 @@ DialogResult pick_save_markdown(void* owner_hwnd, const std::string& title_utf8,
                                 const std::string& default_filename_utf8,
                                 const std::string& initial_dir_utf8 = {});
 
-// Opens Explorer at the directory, or selects the file inside its parent
-// directory (explorer.exe /select,"..."). Only local drive-absolute paths are
-// accepted (\\?\<drive>:... extended paths allowed); UNC paths (\\server\share),
-// other device paths (\\.\...), relative paths and NUL bytes are rejected
-// before GetFileAttributesW so no SMB network probe can be triggered.
+// Pure formatting rejects non-drive paths. Resolve and validate the result
+// before any Shell operation (including the explorer.exe /select fallback).
+std::wstring normalize_explorer_windows_path(std::wstring path);
+std::wstring resolve_explorer_windows_path(const std::wstring& path);
+std::wstring explorer_select_arguments(const std::wstring& win_path);
+
+// Open a local directory or select an existing file in its parent. Reject
+// UNC, devices, relative paths and all but verified local workspace junctions.
 DialogResult reveal_in_explorer(void* owner_hwnd, const std::string& path_utf8);
 
 // Writes UTF-8 text to the clipboard as CF_UNICODETEXT. Requires a valid

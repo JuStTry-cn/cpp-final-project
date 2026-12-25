@@ -1,4 +1,5 @@
 #include "agenttrace/models.hpp"
+#include "agenttrace/discovery.hpp"
 #include "win_dialogs.hpp"
 
 #include <windows.h>
@@ -7,6 +8,7 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 
+#include <algorithm>
 #include <climits>
 #include <cstring>
 #include <string>
@@ -165,26 +167,36 @@ bool is_ascii_alpha(wchar_t ch) {
     return (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z');
 }
 
-// Accepts only local drive-absolute paths: C:\..., C:/..., or the extended
-// local form \\?\C:\... . Rejects \\server\share UNC paths, \\?\UNC\...,
-// \\.\ devices, relative paths, drive-relative C:foo, root-relative \foo and
-// embedded NULs.
-bool is_local_windows_path(const std::wstring& path) {
-    if (path.empty() || path.find(L'\0') != std::wstring::npos) return false;
-    if (path.size() >= 7 && path.compare(0, 4, L"\\\\?\\") == 0) {
-        const wchar_t drive = path[4];
-        return is_ascii_alpha(drive) && path[5] == L':' &&
-               (path[6] == L'\\' || path[6] == L'/');
-    }
-    if (path.size() >= 2 && path[0] == L'\\' && path[1] == L'\\') return false;
-    if (path.size() >= 3 && is_ascii_alpha(path[0]) && path[1] == L':' &&
-        (path[2] == L'\\' || path[2] == L'/')) {
-        return true;
-    }
-    return false;
+bool select_shell_item(const std::wstring& path) {
+    PIDLIST_ABSOLUTE item = nullptr;
+    if (FAILED(SHParseDisplayName(path.c_str(), nullptr, &item, 0, nullptr)) || !item) return false;
+    // With zero children, the absolute PIDL names the item to select in its parent.
+    const HRESULT hr = SHOpenFolderAndSelectItems(item, 0, nullptr, 0);
+    CoTaskMemFree(item);
+    return SUCCEEDED(hr);
 }
 
 } // namespace
+
+std::wstring normalize_explorer_windows_path(std::wstring path) {
+    if (path.size() < 3 || !is_ascii_alpha(path[0]) || path[1] != L':' ||
+        (path[2] != L'\\' && path[2] != L'/') || path.find(L'\0') != path.npos) return {};
+    std::replace(path.begin(), path.end(), L'/', L'\\');
+    while (path.size() > 3 && path.back() == L'\\') path.pop_back();
+    return path;
+}
+
+std::wstring resolve_explorer_windows_path(const std::wstring& path) {
+    // The workspace resolver inspects each prefix before following a single
+    // verified local junction. Never hand the untrusted alias to the Shell.
+    const auto real = agenttrace::resolve_workspace_directory(path);
+    agenttrace::validate_no_links(real, true);
+    return normalize_explorer_windows_path(real.native());
+}
+
+std::wstring explorer_select_arguments(const std::wstring& win_path) {
+    return L"/select,\"" + win_path + L"\"";
+}
 
 bool utf8_to_wide_checked(std::string_view utf8, std::wstring& out) {
     out.clear();
@@ -399,31 +411,37 @@ DialogResult reveal_in_explorer(void* owner_hwnd, const std::string& path_utf8) 
         result.message = "路径包含 NUL 或无效 UTF-8 编码，已拒绝访问资源管理器";
         return result;
     }
-    if (!is_local_windows_path(path)) {
+    auto win_path = normalize_explorer_windows_path(std::move(path));
+    if (win_path.empty()) {
         result.message = "仅支持本地盘符绝对路径，已拒绝 UNC、设备或相对路径";
         return result;
     }
-    try {agenttrace::validate_no_links(std::filesystem::path(path),true);}
-    catch(const std::exception&){result.message=u8"已拒绝不安全的路径或重解析点";return result;}
-    const DWORD attributes = GetFileAttributesW(path.c_str());
+    try {
+        win_path = resolve_explorer_windows_path(win_path);
+    } catch (const std::exception&) {
+        result.message = "已拒绝不安全的路径或重解析点";
+        return result;
+    }
+    const DWORD attributes = GetFileAttributesW(win_path.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES) {
         result.message = "路径不存在：" + path_utf8;
         return result;
     }
     const bool is_directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    std::wstring arguments;
-    if (is_directory) arguments = L"\"" + path + L"\"";
-    else arguments = L"/select,\"" + path + L"\"";
-    const HINSTANCE instance = ShellExecuteW(owner, L"open", L"explorer.exe", arguments.c_str(),
-                                             nullptr, SW_SHOWNORMAL);
-    if (reinterpret_cast<INT_PTR>(instance) > 32) {
-        result.ok = true;
-        result.path_utf8 = path_utf8;
-        result.message = is_directory ? "已在资源管理器中打开目录" : "已在资源管理器中定位文件";
-    } else {
-        result.message = "无法启动资源管理器，错误码 " +
-                         std::to_string(static_cast<unsigned long>(reinterpret_cast<INT_PTR>(instance)));
+    ComScope com;
+    if (is_directory || !com.ok() || !select_shell_item(win_path)) {
+        const auto arguments = is_directory ? std::wstring{} : explorer_select_arguments(win_path);
+        const HINSTANCE instance = ShellExecuteW(owner, L"open", is_directory ? win_path.c_str() : L"explorer.exe",
+                                                  is_directory ? nullptr : arguments.c_str(), nullptr, SW_SHOWNORMAL);
+        const auto code = reinterpret_cast<INT_PTR>(instance);
+        if (code <= 32) {
+            result.message = "无法启动资源管理器，错误码 " + std::to_string(code);
+            return result;
+        }
     }
+    result.ok = true;
+    result.path_utf8 = path_utf8;
+    result.message = is_directory ? "已在资源管理器中打开目录" : "已在资源管理器中定位文件";
     return result;
 }
 

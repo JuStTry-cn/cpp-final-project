@@ -237,10 +237,16 @@ struct RealGuiBackend::Impl {
         return view;
     }
     static std::string title(const SessionRecord& s,const std::vector<TurnSummary>& turns) {
-        for(const auto& t:turns)if(!t.summary.empty()&&t.summary!=u8"[自动标题生成]")return extract_user_intent(t.summary);
+        const auto metadata=clean_session_title(s.title);
+        const auto fallback=metadata==s.native_id?std::string{}:extract_user_intent(metadata);
+        for(const auto& t:turns) {
+            if(t.summary==u8"[自动标题生成]")continue;
+            if(!t.summary.empty()&&!is_file_reference(t.summary))return extract_user_intent(t.summary);
+            if(!fallback.empty())return fallback;
+        }
+        if(!fallback.empty())return fallback;
         if(!turns.empty()&&turns.front().summary==u8"[自动标题生成]")return turns.front().summary;
-        auto fallback=extract_user_intent(s.title);
-        return fallback.empty()||fallback==s.native_id||(fallback.size()==36&&std::count(fallback.begin(),fallback.end(),'-')==4)?u8"未记录用户提问":fallback;
+        return u8"未记录用户提问";
     }
     SessionSummary summary(const SessionRecord& s,const QueryView& view) const {
         SessionSummary out;if(view.counts.count(s.id))out=view.counts.at(s.id);

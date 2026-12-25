@@ -59,6 +59,35 @@ std::string uri_path(std::string_view path) {
     }
     return out;
 }
+bool base64_segment(std::string_view part) {
+    if(part.size()<=32)return false;
+    bool upper=false,lowercase=false,digit=false;
+    for(char c:part) {
+        if(c>='a'&&c<='z')lowercase=true;
+        else if(c>='A'&&c<='Z')upper=true;
+        else if(c>='0'&&c<='9')digit=true;
+        else if(c!='+')return false; // Includes ordinary extensions, '-' and '_'.
+    }
+    return upper&&lowercase&&digit;
+}
+bool encoded_media(std::string_view token) {
+    for(std::string_view magic:{"/9j/","iVBORw0KGgo","R0lGOD","UklGR","AAAAIGZ0eXA"})
+        if(token.substr(0,magic.size())==magic)return true;
+    if(token.empty()||token.front()!='/')return false;
+    // The slash in the Base64 alphabet often splits a wrapped image into
+    // plausible POSIX paths. Keep C++/lhm++ project names and real filenames.
+    if(token.find('=')!=token.npos)return true;
+    for(auto plus=token.find('+');plus!=token.npos;plus=token.find('+',plus+2))
+        if(token.substr(plus,2)!="++")return true;
+    while(!token.empty()) {
+        token.remove_prefix(1);
+        const auto end=token.find('/');
+        if(base64_segment(token.substr(0,end)))return true;
+        if(end==token.npos)break;
+        token.remove_prefix(end);
+    }
+    return false;
+}
 // Single-pass token boundaries; never search an unbounded suffix for a closing quote.
 void scan_paths(std::string_view text,std::set<std::string>& out,bool tool) {
     const auto delimiter=[](unsigned char c){return c<=32||std::string_view("\"'`<>|*?()[]{},;").find(char(c))!=std::string_view::npos;};
@@ -73,12 +102,13 @@ void scan_paths(std::string_view text,std::set<std::string>& out,bool tool) {
             const auto equals=token.find('=');if(equals!=token.npos&&token.front()=='-')token.remove_prefix(equals+1);
             for(std::size_t i=1;i<token.size();++i) {
                 if(drive_path(token.substr(i))&&(static_cast<unsigned char>(token[i-1])>=128||token[i-1]=='='||token[i-1]==':')){token.remove_prefix(i);break;}
-                if(token[i]=='/'&&token[i-1]=='='){token.remove_prefix(i);break;}
+                if(token.front()!='/'&&token[i]=='/'&&token[i-1]=='='){token.remove_prefix(i);break;}
             }
             while(!token.empty()&&(token.back()=='.'||token.back()==':'))token.remove_suffix(1);
         }
         if(token.empty()||token=="/"||token.size()>4096)return;
         auto p=uri_path(token);
+        if(encoded_media(p))return;
         if(p.empty()||p.substr(0,2)=="//"||p.substr(0,2)=="\\\\"||p.find_first_of("\r\n\t<>|*")!=p.npos)return;
         if(p[0]=='/') {
             const auto sep=p.find('/',1);
@@ -107,6 +137,19 @@ void scan_paths(std::string_view text,std::set<std::string>& out,bool tool) {
         if(punctuation(text.substr(i))){i+=3;continue;}
         while(i<text.size()&&!delimiter(text[i])&&!punctuation(text.substr(i)))++i;
         const auto token=text.substr(start,i-start);
+        // A data: URI is one opaque token, even though its MIME parameters
+        // and payload are separated by ';' and ',' (normal path boundaries).
+        const auto equal=token.find('=');
+        const auto value=equal==token.npos?token:token.substr(equal+1);
+        if(value.size()>=5&&(value.front()=='d'||value.front()=='D')&&lower(std::string(value.substr(0,5)))=="data:") {
+            while(i<text.size()&&text[i]!=','&&static_cast<unsigned char>(text[i])>32&&
+                  std::string_view("\"'`<>()[]{}").find(text[i])==text.npos&&!punctuation(text.substr(i)))++i;
+            if(i<text.size()&&text[i]==',') {
+                ++i;
+                while(i<text.size()&&!delimiter(text[i])&&!punctuation(text.substr(i)))++i;
+            }
+            continue;
+        }
         if((start&&text[start-1]=='<')||(i<text.size()&&text[i]=='>'))continue;
         // Skip the entire URL, including query/fragment tails separated by
         // token punctuation. Only local file:/// URIs may produce evidence.
@@ -319,7 +362,7 @@ void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes,co
         }
         if(e.role=="user")last_input[key]=i;
         prior_role[key]=e.role;
-        const bool context_only=e.role=="user"&&e.status!="agy:user"&&!e.text.empty()&&clean_display_text(e.text).empty();
+        const bool context_only=e.role=="user"&&e.status!="agy:user"&&!e.text.empty()&&clean_display_text(e.text,true).empty();
         if(e.role=="user"&&!mirrored_input&&(e.status=="agy:user"||!pending_context.count(key))&&!(e.status=="native:continuation"&&current.count(key))) {
             TurnRecord t; t.session_id=e.session_id;t.branch=e.branch;t.ordinal=++ordinals[key];
             t.id=stable_id("turn",e.session_id+"\n"+e.branch+"\n"+e.id);t.timestamp=e.timestamp;
@@ -409,7 +452,7 @@ void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes,co
                 add(e,path,EvidenceState::Mentioned,false,u8"用户附件",false);
         } else if(e.role=="user"||e.role=="assistant"||e.role=="tool") {
             const bool final=e.role=="assistant"&&!e.turn_id.empty()&&last_assistant[e.turn_id]==i;
-            for(const auto& p:mentions(e.role=="user"?clean_display_text(e.text):e.text,e.role=="tool"))
+            for(const auto& p:mentions(e.role=="user"?clean_display_text(e.text,true):e.text,e.role=="tool"))
                 add(e,p,EvidenceState::Mentioned,final,final?u8"助手最终回复提及的产出路径":(e.role=="tool"?u8"工具输出提及，未确认写入":u8"对话中提及"));
         }
     }

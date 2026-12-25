@@ -8,11 +8,14 @@
 #include <vector>
 
 namespace agenttrace {
-inline constexpr const char* source_parser_version = "agenttrace-parser-v6";
+inline constexpr const char* source_parser_version = "agenttrace-parser-v7";
 
 using RecordId = std::string;
 std::string canonical_agent(std::string_view name);
-std::string clean_display_text(std::string_view raw);
+std::string clean_session_title(std::string_view raw);
+bool is_file_reference(std::string_view line);
+// The evidence scanner retains user-mentioned files even when cards hide them.
+std::string clean_display_text(std::string_view raw, bool keep_file_list = false);
 std::string extract_user_intent(std::string_view raw, std::size_t characters = 38);
 enum class EvidenceState { WriteSucceeded, WriteFailed, Read, Mentioned, UnknownResult };
 const char* to_string(EvidenceState state) noexcept;

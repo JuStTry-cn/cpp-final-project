@@ -1010,7 +1010,7 @@ void qoder_rows(const sqlite_source::Snapshot& db,Parser& parser,bool workspaces
     while(sessions.next()) {
         check_scan_stop(o.stop_flag);
         if(active.size()>=max_source_events)throw SourceLimit("SOURCE_EVENT_BUDGET_EXCEEDED");
-        const auto id=sessions.text(0),title=sessions.text(1),branch=sessions.text(3);
+        const auto id=sessions.text(0),title=clean_session_title(sessions.text(1)),branch=sessions.text(3);
         if(id.empty()||!active.emplace(id,b.sessions.size()).second)throw std::runtime_error("SQLITE_SOURCE_INVALID_SESSION");
         const auto workspace=roots.find(sessions.text(5));auto cwd=sessions.text(2);
         if(cwd.empty()&&workspace!=roots.end())cwd=workspace->second.root;

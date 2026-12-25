@@ -1,5 +1,6 @@
 #include "agenttrace/models.hpp"
 #include <algorithm>
+#include <cctype>
 
 namespace agenttrace {
 std::string canonical_agent(std::string_view name) {
@@ -16,6 +17,22 @@ std::string_view trim(std::string_view text) {
     const auto first=text.find_first_not_of(" \t\r\n");
     if(first==text.npos)return {};
     return text.substr(first,text.find_last_not_of(" \t\r\n")-first+1);
+}
+constexpr std::string_view files_header="Files mentioned by the user:";
+std::string_view unheading(std::string_view line) {
+    const auto marks=line.find_first_not_of('#');
+    if(marks>0&&marks<=6&&marks<line.size()&&(line[marks]==' '||line[marks]=='\t'))return trim(line.substr(marks));
+    return line;
+}
+bool uuid(std::string_view text) {
+    if(text.size()==38&&text.front()=='{'&&text.back()=='}')text=text.substr(1,36);
+    if(text.size()!=36&&text.size()!=32)return false;
+    for(std::size_t i=0;i<text.size();++i) {
+        if(text.size()==36&&(i==8||i==13||i==18||i==23)) {
+            if(text[i]!='-')return false;
+        } else if(!std::isxdigit(static_cast<unsigned char>(text[i])))return false;
+    }
+    return true;
 }
 // Discard known metadata blocks but keep the contents of the user_query wrapper.
 // A single forward pass also handles adjacent tags and inline closing markers.
@@ -45,15 +62,52 @@ std::string strip_query_wrappers(std::string_view text) {
     return out;
 }
 }
+bool is_file_reference(std::string_view line) {
+    line=trim(line);
+    if(line.substr(0,2)=="- "||line.substr(0,2)=="* ")line=trim(line.substr(2));
+    if(line.empty())return false;
+    if(line.front()=='['&&line.back()==')'&&line.find("](")!=line.npos)return true;
+    // Qoder also writes "name.ext: C:/full path/name.ext".
+    const auto label=line.find(": ");
+    if(label!=line.npos&&line.substr(0,label).find('.')!=line.npos)line=trim(line.substr(label+2));
+    if(line.size()>=2&&line.front()==line.back()&&std::string_view("`\"'").find(line.front())!=line.npos)
+        line=trim(line.substr(1,line.size()-2));
+    if(line.empty()||line.find_first_of("?\n\r")!=line.npos||line.find(u8"？")!=line.npos)return false;
+    const bool absolute=line.front()=='/'||line.substr(0,8)=="file:///"||
+        (line.size()>=3&&std::isalpha(static_cast<unsigned char>(line[0]))&&line[1]==':'&&(line[2]=='/'||line[2]=='\\'));
+    const auto space=line.find_last_of(" \t"),dot=line.rfind('.');
+    if(absolute)return space==line.npos||line.find_first_of("/\\.",space)!=line.npos;
+    return space==line.npos&&dot!=line.npos&&dot+1<line.size()&&line.find_first_of("/\\",dot)==line.npos&&
+        std::all_of(line.begin()+dot+1,line.end(),[](unsigned char c){return std::isalnum(c)!=0;});
+}
+std::string clean_session_title(std::string_view raw) {
+    const auto title=trim(raw);
+    if(unheading(title).substr(0,files_header.size())==files_header||uuid(title)||is_file_reference(title))return {};
+    return std::string(title);
+}
 // Never mutate indexed text.
-std::string clean_display_text(std::string_view raw) {
+std::string clean_display_text(std::string_view raw,bool keep_file_list) {
     std::string out;
     const auto unwrapped=strip_query_wrappers(raw);
     auto remaining=trim(unwrapped);
+    bool file_list=false;
     while(!remaining.empty()) {
         const auto end=remaining.find('\n');
         auto line=trim(remaining.substr(0,end));
         auto tail=end==remaining.npos?std::string_view{}:remaining.substr(end+1);
+        const auto heading=unheading(line);
+        if(!keep_file_list&&out.empty()&&heading.substr(0,files_header.size())==files_header) {
+            file_list=true;
+            remaining=trim(remaining.substr(line.find(files_header)+files_header.size()));
+            continue;
+        }
+        if(file_list) {
+            if(is_file_reference(line)) {remaining=trim(tail);continue;}
+            file_list=false;
+            if(heading=="My request for Codex:"||heading=="My request for Qoder:"||heading=="My request:") {
+                remaining=trim(tail);continue;
+            }
+        }
         if(line.rfind("# AGENTS.md instructions",0)==0) {remaining=trim(tail);continue;}
         if(line.rfind("You are working inside Orca",0)==0) {
             const auto task=remaining.find("=== TASK ===");
@@ -86,9 +140,7 @@ std::string extract_user_intent(std::string_view raw,std::size_t characters) {
         if(line.substr(i,2)=="**")i+=2;
         else title+=line[i++];
     }
-    line=trim(title);
-    const auto marks=line.find_first_not_of('#');
-    if(marks>0&&marks<=6&&marks<line.size()&&(line[marks]==' '||line[marks]=='\t'))line=trim(line.substr(marks));
+    line=unheading(trim(title));
     std::size_t count=0;
     for(std::size_t i=0;i<line.size();++i)
         if((static_cast<unsigned char>(line[i])&0xc0)!=0x80 && ++count>characters)

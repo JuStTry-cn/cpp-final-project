@@ -1,5 +1,6 @@
 #include "agenttrace/directory_walk.hpp"
 #include "test_junction.hpp"
+#include "../apps/gui/real_backend.hpp"
 #include "agenttrace/core.hpp"
 #include "agenttrace/sources.hpp"
 #include "agenttrace/store.hpp"
@@ -25,6 +26,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <winioctl.h>
+#include <shlobj.h>
+#include "../apps/gui/win_dialogs.hpp"
 #else
 #include <fcntl.h>
 #include <sys/wait.h>
@@ -247,9 +250,9 @@ void regression_antigravity() {
     for(const auto& d:discovered)REQUIRE(d.adapter_kind=="desktop_session"&&canonical_agent(d.name)=="Antigravity");
     const auto sources=discover_sources(root);REQUIRE(sources.size()==2);
     Store store(temp.path/"state/index.sqlite3");
-    // A v5 checkpoint at EOF with no parsed messages must not suppress v6 replay.
+    // A v6 checkpoint at EOF with no parsed messages must not suppress v7 replay.
     auto legacy=AdapterRegistry::instance().get("desktop_session").read(local);
-    legacy.source.parser_version=legacy.checkpoint.parser_version="agenttrace-parser-v5";
+    legacy.source.parser_version=legacy.checkpoint.parser_version="agenttrace-parser-v6";
     legacy.events.clear();legacy.sessions.clear();legacy.projects.clear();store.ingest(std::move(legacy));
     REQUIRE(store.stats().turns==0&&store.stats().sessions==0);
     for(const auto& source:sources){
@@ -258,7 +261,7 @@ void regression_antigravity() {
         if(source.path==local)REQUIRE(report.rebuilt);
     }
     const auto upgraded=store.checkpoint((local/log).u8string());
-    REQUIRE(upgraded&&upgraded->parser_version=="agenttrace-parser-v6");
+    REQUIRE(upgraded&&upgraded->parser_version=="agenttrace-parser-v7");
     const auto agents=store.list_agents();REQUIRE(agents.size()==1&&agents[0].agent_name=="Antigravity"&&agents[0].session_count==2);
     REQUIRE(store.timeline({},"Antigravity").size()==2&&store.timeline({},"Antigravity / Orca").size()==2);
     const auto session=native(store,"local-uuid");const auto turns=store.list_session_turns(session.id);
@@ -301,6 +304,28 @@ void regression_workspace_alias() {
     const auto suggestions=store.suggest_external_workspace_roots();
     REQUIRE(store.list_workspace_roots().empty());
 #ifdef _WIN32
+    using namespace agenttrace::gui::win;
+    const auto dir=normalize_explorer_windows_path(L"C:/projects/3DGS/lhm++");
+    const auto report=normalize_explorer_windows_path(L"C:/claude_workspace/日常工作/报告.pptx");
+    REQUIRE(dir==LR"(C:\projects\3DGS\lhm++)"&&dir.find(L'/')==dir.npos);
+    REQUIRE(normalize_explorer_windows_path(dir+L"/\\")==dir&&normalize_explorer_windows_path(L"C://")==L"C:\\");
+    REQUIRE(report==LR"(C:\claude_workspace\日常工作\报告.pptx)"&&report.find(L'/')==report.npos);
+    REQUIRE(explorer_select_arguments(report)==LR"(/select,"C:\claude_workspace\日常工作\报告.pptx")");
+    for(const auto* invalid:{"","file.txt","C:relative","//host/share","\\\\.\\C:\\device","\\\\?\\C:\\device","\xff"})
+        REQUIRE(!reveal_in_explorer(nullptr,invalid).ok);
+    REQUIRE(!reveal_in_explorer(nullptr,std::string("C:/bad\0file",11)).ok);
+    REQUIRE(!reveal_in_explorer(nullptr,(real/"missing").generic_u8string()).ok);
+    REQUIRE(resolve_explorer_windows_path(alias.native())==real.native());
+    const auto target=resolve_explorer_windows_path(normalize_explorer_windows_path(file.generic_wstring()));
+    REQUIRE(target==(real/"date/foo.md").lexically_normal().native()&&target.find(L'/')==target.npos);
+    // Exercise the exact PIDL passed to SHOpenFolderAndSelectItems without opening UI.
+    REQUIRE(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)));
+    PIDLIST_ABSOLUTE item=nullptr;
+    REQUIRE(SUCCEEDED(SHParseDisplayName(target.c_str(),nullptr,&item,0,nullptr))&&item);
+    wchar_t parsed[MAX_PATH]{};
+    REQUIRE(SHGetPathFromIDListW(item,parsed)&&target==parsed);
+    CoTaskMemFree(item);CoUninitialize();
+    std::cout<<"PASS Explorer native PIDL, local junction, UTF-16 paths and /select fallback\n";
     const auto key=describe_file(file.u8string()).key;
     auto lookup=[&]{return store.files({},key).at(0);};
     REQUIRE(lookup().existence==DiskExistence::Unknown);
@@ -314,6 +339,7 @@ void regression_workspace_alias() {
     auto direct=describe_file(file.u8string());refresh_existence(direct,{real});REQUIRE(direct.existence==DiskExistence::Exists);
     TestJunction unsafe(real/"nested",source);REQUIRE(unsafe.created);
     rejects([&]{store.register_workspace_root(alias/"nested");});
+    rejects([&]{resolve_explorer_windows_path((alias/"nested").native());});
     TestJunction chained(temp.path/"chained",alias);REQUIRE(chained.created);
     rejects([&]{store.register_workspace_root(chained.path);});
     std::cout<<"PASS fixed-drive NTFS workspace junction, real authorization, revocation and nested reparse rejection\n";
@@ -491,7 +517,20 @@ void regression_qoder() {
         }));
         REQUIRE(done&&report.diagnostics.empty());return report;
     };
-    REQUIRE(scan().turns==1&&store.stats().sessions==1);
+    // A v6 snapshot with the same identity and fingerprint must be replaced,
+    // including stale evidence rows and the old injected session title.
+    auto legacy=adapter.read(file,o);
+    legacy.source.parser_version=legacy.checkpoint.parser_version="agenttrace-parser-v6";
+    legacy.sessions.front().title="Files mentioned by the user:";
+    build_turns_and_evidence(legacy);legacy.prepared_inventory.emplace();
+    const auto bogus=describe_file("/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAY");
+    legacy.files.push_back(bogus);
+    auto stale=legacy.evidence.front();stale.id="v6-bogus";stale.file_key=bogus.key;stale.state=EvidenceState::Mentioned;
+    legacy.evidence.push_back(stale);store.ingest(std::move(legacy));
+    REQUIRE(store.trace(bogus.key).size()==1);
+    const auto upgrade=scan();
+    REQUIRE(upgrade.rebuilt&&upgrade.turns==1&&store.stats().sessions==1);
+    REQUIRE(store.trace(bogus.key).empty()&&store.files({},bogus.key).empty());
     const auto session=native(store,"alive");
     REQUIRE(session.agent=="Qoder"&&session.branch=="feature"&&session.title==u8"合成会话"&&session.cwd=="C:/synthetic");
     REQUIRE(store.list_agents().size()==1&&store.list_agents().front().agent_name=="Qoder");
@@ -578,7 +617,41 @@ void regression_qoder() {
     REQUIRE(limited.diagnostics[1].offset==deep&&limited.diagnostics[1].message=="JSON_DEPTH_LIMIT_EXCEEDED");
     REQUIRE(limited.diagnostics[2].offset==bad_tool&&limited.diagnostics[2].message=="JSON_METADATA_TYPE_REFUSED");
     REQUIRE(store.turns(tools.id).front().assistant_text==u8"报告已读");
+    exec(R"sql(
+        DELETE FROM chat_session_messages;
+        DELETE FROM chat_sessions;
+        INSERT INTO chat_sessions VALUES
+          ('clean','保留真实标题',NULL,'w','main',1,NULL,NULL),
+          ('ask','元数据标题',NULL,'w','main',1,NULL,NULL),
+          ('path','从路径回退',NULL,'w','main',1,NULL,NULL),
+          ('uuid','12345678-abcd-1234-abcd-123456789abc',NULL,'w','main',1,NULL,NULL),
+          ('prefix','Files mentioned by the user: bad.txt',NULL,'w','main',1,NULL,NULL);
+        INSERT INTO chat_session_messages VALUES
+          ('clean','u','t',1,'user','completed',1,'{"parts":[{"type":"text","text":"Files mentioned by the user:\n- C:/synthetic/brief.txt"}]}'),
+          ('clean','u2','t2',2,'user','completed',2,'{"parts":[{"type":"text","text":"下一轮"}]}'),
+          ('ask','u','t',1,'user','completed',1,'{"parts":[{"type":"text","text":"## Files mentioned by the user:\r\n\r\nbrief.txt: C:/synthetic/brief.txt\n- `/tmp/data.csv`\n\n## My request for Qoder:\n请整理数据"}]}'),
+          ('path','u','t',1,'user','completed',1,'{"parts":[{"type":"text","text":"C:/synthetic/input.txt"}]}'),
+          ('uuid','u','t',1,'user','completed',1,'{"parts":[{"type":"text","text":"Files mentioned by the user:\n/tmp/foo.txt"}]}'),
+          ('prefix','u','t',1,'user','completed',1,'{"parts":[{"type":"text","text":"Files mentioned by the user:"}]}');
+    )sql");
+    gui::RealGuiBackend backend(temp.path/"cards");
+    const auto imported=backend.add_authorized_directory(root.u8string());
     writer.reset();
+    const auto cards=backend.search({});
+    if(!imported.ok||!cards.ok||cards.sessions.size()!=5)
+        throw std::runtime_error(imported.message+" "+cards.error+" cards="+std::to_string(cards.sessions.size()));
+    std::multiset<std::string> titles;
+    for(const auto& card:cards.sessions) {
+        titles.insert(card.title);
+        const auto detail=backend.load_turn(card.preview_turn_id);
+        REQUIRE(detail.ok&&detail.session_title==card.title);
+        if(card.title==u8"请整理数据")REQUIRE(detail.messages.front().text==u8"请整理数据");
+    }
+    const std::multiset<std::string> expected={u8"保留真实标题",u8"请整理数据",u8"从路径回退",u8"未记录用户提问",u8"未记录用户提问"};
+    REQUIRE(titles==expected);
+    REQUIRE(clean_display_text("Files mentioned by the user:\n/tmp/foo.txt\n\nReview this\nKeep detail")=="Review this\nKeep detail");
+    REQUIRE(extract_user_intent("Files mentioned by the user:\n/tmp/foo.txt\nReview this")=="Review this");
+    std::cout<<"PASS Qoder v6 replay, clean file-list headers, real prompt and metadata fallbacks\n";
     const auto bad=root/"bad/main.sqlite";write(bad,"unsupported fixture");
     REQUIRE(!adapter.accepts(bad,o)&&discover_sources(bad,o,&issues).empty()&&issues.empty());
     std::cout<<"PASS Qoder synthetic read-only snapshots, busy, evidence and WAL-only append\n";
@@ -773,6 +846,23 @@ void regression_native_artifacts() {
 }
 }
 void test_core_evidence() {
+    {
+        ImportBatch batch;EventRecord user;user.id="test";user.session_id="synthetic";user.role="user";
+        const std::string jpeg="/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQOD/Xlctnp";
+        user.text=jpeg+" data:image/jpeg;base64,"+jpeg+" `"+jpeg+"`\n"
+            "data:application/octet-stream;base64,/short/binary DATA:image/png;base64,/abc/def "
+            "/9j/short/x /slice/Aa+bb /slice/pad== /abc/4AAQSkZJRgABAQEAYABgAAD2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQOD/Xlctnp "
+            "iVBORw0KGgo/test/part R0lGOD/test/part UklGR/test/part AAAAIGZ0eXA/test/part";
+        batch.events.push_back(user);build_turns_and_evidence(batch);
+        REQUIRE(batch.evidence.empty()&&batch.files.empty());
+        ImportBatch mixed;
+        user.text+=" data:image/jpeg;base64,/short/blob,C:/projects/3DGS/lhm++/Captures/frame_001.png /root/C++course/final_project/src/main.cpp";
+        mixed.events.push_back(user);build_turns_and_evidence(mixed);
+        std::set<std::string> paths;for(const auto& f:mixed.files)paths.insert(f.normalized_path);
+        const std::set<std::string> expected={"C:/projects/3DGS/lhm++/Captures/frame_001.png","/root/C++course/final_project/src/main.cpp"};
+        REQUIRE(paths==expected);
+        std::cout<<"PASS encoded media and data URIs: no false paths, real Windows and POSIX C++ paths retained\n";
+    }
     regression_native_artifacts();
     regression_evidence();
     Temp temp;Store s(temp.path/"evidence.sqlite3");import_source(s,fixtures()/"desktop","desktop");
@@ -901,7 +991,7 @@ void regression_zstd() {
     REQUIRE(fs::equivalent(fs::u8path(patch->source_path),file)&&patch->json_pointer=="/payload");
     REQUIRE(patch->source_offset==text.rfind('\n',text.find("apply_patch"))+1);
     const auto cp=s.checkpoint(file.u8string());
-    REQUIRE(cp&&cp->parser_version=="agenttrace-parser-v6"&&cp->committed_offset==sample.size()&&cp->observed_size==sample.size());
+    REQUIRE(cp&&cp->parser_version=="agenttrace-parser-v7"&&cp->committed_offset==sample.size()&&cp->observed_size==sample.size());
     std::size_t progress=0;ReadOptions options;
     options.progress=[&](std::size_t,std::string_view){++progress;};
     REQUIRE(import_source(s,file,"auto",options).unchanged&&progress==1); // initial notification only, no decoder
