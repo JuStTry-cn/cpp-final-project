@@ -3,6 +3,7 @@
 #include "gui_backend.hpp"
 
 #include <memory>
+#include <string_view>
 
 namespace agenttrace::gui {
 
@@ -28,6 +29,7 @@ public:
     // Draws the complete workspace into the current ImGui window.
     void draw(void* owner_hwnd = nullptr);
     bool prepare_diagnostic_smoke(int frame); // --smoke --demo only, before NewFrame()
+    bool show_demo_view(std::string_view name); // --smoke --demo only, before the first draw()
     bool scanning() const noexcept;
     bool stop_for_close();
 

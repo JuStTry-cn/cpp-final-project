@@ -15,6 +15,7 @@
 #include <dwmapi.h>
 #include <wrl/client.h>
 #include <imgui.h>
+#include <imgui_internal.h> // ErrorCallback: hidden checks fail on any unbalanced widget call.
 #include <imgui_impl_win32.h>
 #include <imgui_impl_dx11.h>
 #include <algorithm>
@@ -38,15 +39,23 @@ void titlebar_theme(HWND hwnd,bool light) {
     (void)DwmSetWindowAttribute(hwnd,35,&caption,sizeof(caption));
 }
 
+float pending_scale = 0; // Set by WM_DPICHANGED, consumed between frames by run().
+
 LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
     if (ImGui_ImplWin32_WndProcHandler(hwnd, message, w, l)) return 1;
     switch (message) {
-    case WM_GETMINMAXINFO:
-        reinterpret_cast<MINMAXINFO*>(l)->ptMinTrackSize = POINT{800, 520};
+    case WM_GETMINMAXINFO: {
+        // Three panes need this much room; scale it, but never beyond the screen.
+        const float scale = ImGui_ImplWin32_GetDpiScaleForHwnd(hwnd);
+        reinterpret_cast<MINMAXINFO*>(l)->ptMinTrackSize = POINT{
+            std::min<LONG>(LONG(1080 * scale), GetSystemMetrics(SM_CXSCREEN) * 9 / 10),
+            std::min<LONG>(LONG(640 * scale), GetSystemMetrics(SM_CYSCREEN) * 8 / 10)};
         return 0;
+    }
     case WM_CLOSE: PostQuitMessage(0); return 0;
     case WM_DPICHANGED: {
         const RECT& r = *reinterpret_cast<RECT*>(l);
+        pending_scale = std::clamp(float(LOWORD(w)) / 96.f, 1.f, 2.f);
         SetWindowPos(hwnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
@@ -215,7 +224,9 @@ struct Fonts {
 void workspace(agenttrace::gui::GuiPanels& panels, HWND window) {
     const auto& io = ImGui::GetIO();
     ImGui::SetNextWindowPos({0, 0}); ImGui::SetNextWindowSize(io.DisplaySize);
-    ImGui::Begin("AgentTrace", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0}); // Panes reach the window edges.
+    ImGui::Begin("AgentTrace", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar();
     panels.draw(window);
     ImGui::End();
 }
@@ -230,7 +241,8 @@ struct Ui {
     }
 };
 int run(HWND window, bool smoke, bool force_warp, bool demo, bool diagnostics, bool compact, const std::filesystem::path& state,
-        const std::string& initial_theme,const std::filesystem::path& dump) {
+        const std::string& initial_theme,const std::filesystem::path& dump,const std::string& view,
+        const std::vector<ImVec2>& clicks) {
     std::unique_ptr<agenttrace::gui::IGuiBackend> backend;
     if (demo) backend = std::make_unique<agenttrace::gui::MockGuiBackend>();
     else backend = std::make_unique<agenttrace::gui::RealGuiBackend>(state);
@@ -242,6 +254,7 @@ int run(HWND window, bool smoke, bool force_warp, bool demo, bool diagnostics, b
         agenttrace::validate_export_path(dump,roots);
     }
     agenttrace::gui::GuiPanels panels(backend.get());
+    const int settle=view.empty()?0:5+5*int(clicks.size()); // Popups and auto-sized children need a few frames.
     Graphics graphics;
     if (!graphics.create(window, force_warp)) return 10;
     Ui ui;
@@ -249,9 +262,14 @@ int run(HWND window, bool smoke, bool force_warp, bool demo, bool diagnostics, b
     ImGui::CreateContext();
     auto& io = ImGui::GetIO();
     io.IniFilename = nullptr;
+    int widget_errors = 0;
+    if (smoke) {
+        ImGui::GetCurrentContext()->ErrorCallbackUserData = &widget_errors;
+        ImGui::GetCurrentContext()->ErrorCallback = [](ImGuiContext*, void* count, const char*) { ++*static_cast<int*>(count); };
+    }
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    const float scale = std::clamp(ImGui_ImplWin32_GetDpiScaleForHwnd(window), 1.f, 2.f);
+    float scale = std::clamp(ImGui_ImplWin32_GetDpiScaleForHwnd(window), 1.f, 2.f);
     const auto font_start=std::chrono::steady_clock::now();
     if (!ui.fonts.load(scale)) return 11;
     const auto font_ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-font_start).count();
@@ -261,6 +279,8 @@ int run(HWND window, bool smoke, bool force_warp, bool demo, bool diagnostics, b
     ui.renderer = ImGui_ImplDX11_Init(graphics.device.Get(), graphics.context.Get());
     if (!ui.renderer || !ImGui_ImplDX11_CreateDeviceObjects() || !io.Fonts->TexID) return 13;
     if (!smoke) ShowWindow(window, SW_SHOWDEFAULT);
+    if(!view.empty()&&!panels.show_demo_view(view))return 21;
+    if(view=="dpi") {RECT r{};GetWindowRect(window,&r);SendMessageW(window,WM_DPICHANGED,MAKEWPARAM(144,144),reinterpret_cast<LPARAM>(&r));}
     int smoke_frame=0;
     bool closing=false;
     for (;;) {
@@ -282,14 +302,33 @@ int run(HWND window, bool smoke, bool force_warp, bool demo, bool diagnostics, b
         if (!graphics.resize(r.right, r.bottom)) return 15;
         const auto current_theme=panels.scanning()?applied_theme:backend->theme_mode();
         if(current_theme!=applied_theme){applied_theme=current_theme;theme::apply(applied_theme,scale);titlebar_theme(window,theme::light);}
+        if(pending_scale>0&&pending_scale!=scale) {
+            // Moved to a display with another DPI: rebuild glyphs at the native size.
+            scale=pending_scale;
+            ImGui_ImplDX11_InvalidateDeviceObjects();
+            io.Fonts->Clear();ui.fonts.ranges.clear();io.FontDefault=nullptr;theme::fonts={};
+            if(!ui.fonts.load(scale))return 11;
+            theme::apply(applied_theme,scale);
+        }
+        pending_scale=0;
         ImGui_ImplDX11_NewFrame(); ImGui_ImplWin32_NewFrame();
         if (diagnostics) {
             if (!panels.prepare_diagnostic_smoke(smoke_frame)) return 30+smoke_frame;
             if (smoke_frame==30) return 0;
         }
+        if (smoke && !clicks.empty()) {
+            // Scripted clicks for hidden demo checks; the OS pointer is never touched.
+            io.ClearEventsQueue();
+            const int step=smoke_frame-3,index=step/5;
+            if(step>=0&&index<int(clicks.size())) {
+                const auto at=clicks[std::size_t(index)];io.AddMousePosEvent(at.x,at.y);
+                if(step%5==1||step%5==2)io.AddMouseButtonEvent(0,step%5==1);
+            }
+        }
         ImGui::NewFrame();
         workspace(panels, window);
         ImGui::Render();
+        if (widget_errors) return 22;
         auto* draw = ImGui::GetDrawData();
         if (!draw || draw->TotalVtxCount == 0) return 16;
         const auto canvas=ImGui::ColorConvertU32ToFloat4(theme::palette().canvas);
@@ -297,6 +336,7 @@ int run(HWND window, bool smoke, bool force_warp, bool demo, bool diagnostics, b
         graphics.context->OMSetRenderTargets(1, graphics.view.GetAddressOf(), nullptr);
         graphics.context->ClearRenderTargetView(graphics.view.Get(), clear);
         ImGui_ImplDX11_RenderDrawData(draw);
+        if (smoke && !diagnostics && smoke_frame<settle) {graphics.swap->Present(1,0);++smoke_frame;continue;}
         if (smoke && (!diagnostics || smoke_frame==(compact?24:3)) && !graphics.has_content(dump)) return 19;
         const HRESULT hr = graphics.swap->Present(1, 0);
         if (FAILED(hr) || FAILED(graphics.device->GetDeviceRemovedReason())) return 17;
@@ -323,7 +363,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (!argv) return 2;
     bool smoke = false, warp = false, demo = false, compact = false, diagnostics = false;
     std::filesystem::path state,dump;
-    std::string initial_theme;
+    std::string initial_theme,view;
+    std::vector<ImVec2> clicks;
     for (int i = 1; i < argc; ++i) {
         if (std::wstring_view(argv[i]) == L"--smoke") smoke = true;
         else if (std::wstring_view(argv[i]) == L"--smoke-diagnostics") diagnostics = true;
@@ -332,6 +373,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         else if (std::wstring_view(argv[i]) == L"--demo") demo = true;
         else if (std::wstring_view(argv[i]) == L"--state-dir" && i + 1 < argc) state = argv[++i];
         else if(std::wstring_view(argv[i])==L"--dump-bmp"&&i+1<argc)dump=argv[++i];
+        else if(std::wstring_view(argv[i])==L"--click"&&i+1<argc) {
+            float x=0,y=0;if(swscanf(argv[++i],L"%f,%f",&x,&y)!=2){LocalFree(argv);return 2;}
+            clicks.push_back({x,y});
+        }
+        else if(std::wstring_view(argv[i])==L"--view"&&i+1<argc) {
+            for(const wchar_t c:std::wstring_view(argv[++i]))view+=c<128?static_cast<char>(c):'?';
+        }
         else if(std::wstring_view(argv[i])==L"--theme"&&i+1<argc) {
             const std::wstring_view mode=argv[++i];
             if(mode!=L"dark"&&mode!=L"light"){LocalFree(argv);return 2;}
@@ -340,7 +388,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         else { LocalFree(argv); return 2; }
     }
     LocalFree(argv);
-    if(((!dump.empty()||compact)&&!smoke)||(diagnostics&&(!smoke||!demo)))return 2;
+    if(((!dump.empty()||compact)&&!smoke)||(diagnostics&&(!smoke||!demo))||
+       (!view.empty()&&(!smoke||!demo||diagnostics))||(!clicks.empty()&&view.empty()))return 2;
     bool owned_smoke_state = false;
     if (smoke && !demo && state.empty()) {
         state = std::filesystem::temp_directory_path() / ("AgentTrace-GuiSmoke-" +
@@ -379,7 +428,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
     int result = 18;
     std::string detail;
-    try { result = run(window, smoke, warp, demo, diagnostics, compact, state,initial_theme,dump); }
+    try { result = run(window, smoke, warp, demo, diagnostics, compact, state,initial_theme,dump,view,clicks); }
     catch (const std::exception& e) { result = 20; detail = e.what(); }
     catch (...) { result = 20; }
     DestroyWindow(window);

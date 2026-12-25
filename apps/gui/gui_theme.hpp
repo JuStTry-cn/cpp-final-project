@@ -65,7 +65,7 @@ inline void apply(std::string_view mode,float dpi_scale) {
     set(ImGuiCol_Border,p.control_border);set(ImGuiCol_BorderShadow,rgb(0,0));
     set(ImGuiCol_FrameBg,p.control);set(ImGuiCol_FrameBgHovered,p.control_hover);set(ImGuiCol_FrameBgActive,p.selected);
     set(ImGuiCol_TitleBg,p.sidebar);set(ImGuiCol_TitleBgActive,p.sidebar);set(ImGuiCol_TitleBgCollapsed,p.canvas);
-    set(ImGuiCol_MenuBarBg,p.sidebar);set(ImGuiCol_ScrollbarBg,p.canvas);
+    set(ImGuiCol_MenuBarBg,p.sidebar);set(ImGuiCol_ScrollbarBg,rgb(0,0));
     set(ImGuiCol_ScrollbarGrab,p.border_strong);set(ImGuiCol_ScrollbarGrabHovered,p.muted);set(ImGuiCol_ScrollbarGrabActive,p.sub);
     set(ImGuiCol_CheckMark,p.accent);set(ImGuiCol_SliderGrab,p.accent);set(ImGuiCol_SliderGrabActive,p.accent_active);
     set(ImGuiCol_Button,p.control);set(ImGuiCol_ButtonHovered,p.control_hover);set(ImGuiCol_ButtonActive,p.selected);
@@ -78,7 +78,7 @@ inline void apply(std::string_view mode,float dpi_scale) {
     set(ImGuiCol_PlotLines,p.blue);set(ImGuiCol_PlotLinesHovered,p.accent_hover);
     set(ImGuiCol_PlotHistogram,p.accent);set(ImGuiCol_PlotHistogramHovered,p.accent_hover);
     set(ImGuiCol_TableHeaderBg,p.elevated);set(ImGuiCol_TableBorderStrong,p.border);set(ImGuiCol_TableBorderLight,p.border);
-    set(ImGuiCol_TableRowBg,p.surface);set(ImGuiCol_TableRowBgAlt,p.elevated);
+    set(ImGuiCol_TableRowBg,p.surface);set(ImGuiCol_TableRowBgAlt,p.surface);
     set(ImGuiCol_TextLink,p.accent_ink);set(ImGuiCol_TextSelectedBg,p.accent_soft);set(ImGuiCol_DragDropTarget,p.accent);
     set(ImGuiCol_NavCursor,p.accent);set(ImGuiCol_NavWindowingHighlight,p.accent_ink);
     set(ImGuiCol_NavWindowingDimBg,rgb(0x101828,80));set(ImGuiCol_ModalWindowDimBg,rgb(0x000000,light?64:150));

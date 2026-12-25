@@ -74,8 +74,8 @@ enum class ManualTag { none, intermediate, final_deliverable };
 inline const char* manual_tag_label(ManualTag tag) noexcept {
     switch (tag) {
     case ManualTag::none: return u8"未标记";
-    case ManualTag::intermediate: return u8"中间过程";
-    case ManualTag::final_deliverable: return u8"最终交付";
+    case ManualTag::intermediate: return u8"中间产物";
+    case ManualTag::final_deliverable: return u8"最终产物";
     }
     return u8"未标记";
 }
