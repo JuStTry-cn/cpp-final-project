@@ -45,6 +45,7 @@ protected:
         test("one-click and automatic workspace access",&GuiBackendUnitTest::workspace_authorization);
         test("theme is saved and restored",&GuiBackendUnitTest::saved_theme);
         test("search, evidence, export, rule sync and restart",&GuiBackendUnitTest::trace_export_and_rules);
+        test("sessions are listed by latest activity",&GuiBackendUnitTest::session_order);
         test("a single-file import stays limited to that file",&GuiBackendUnitTest::single_file_import);
         test("rule snippets survive a restart",&GuiBackendUnitTest::saved_snippets);
         test("a sync is reported even if settings cannot be saved",&GuiBackendUnitTest::unsaved_settings_warning);
@@ -62,6 +63,7 @@ private:
     void workspace_authorization();
     void saved_theme();
     void trace_export_and_rules();
+    void session_order();
     void single_file_import();
     void saved_snippets();
     void unsaved_settings_warning();
@@ -412,6 +414,34 @@ void GuiBackendUnitTest::trace_export_and_rules() {
         agenttrace::Store store(state/"index.sqlite3");
         check(reopened.total_logical_bytes()==store.stats().logical_bytes,"GUI uses StoreStats.logical_bytes");
     }
+}
+void GuiBackendUnitTest::session_order() {
+    const auto logs=base/"logs";
+    const auto row=[](const char* time,const char* text) {
+        J event={{"role","user"},{"content",text}};if(*time)event["timestamp"]=time;
+        return event.dump()+"\n";
+    };
+    write(logs/"a.jsonl",row("2026-03-01T08:00:00Z","march"));
+    write(logs/"b.jsonl",row("","undated"));
+    write(logs/"c.jsonl",row("2026-05-01T08:00:00.500Z","may"));
+    write(logs/"d.jsonl",row("2026-05-01T15:00:00+08:00","an hour before may")); // 07:00 UTC
+    write(logs/"e.jsonl",row("2026-01-01T08:00:00Z","january")+row("2026-04-01T08:00:00Z","resumed in april"));
+    RealGuiBackend backend(base/"state");
+    check(backend.add_authorized_directory(logs.u8string()).ok,"import dated sessions");
+    const auto titles=[&](std::size_t limit) {
+        std::vector<std::string> out;SearchFilters filters;filters.limit=limit;
+        for(bool more=true;more;filters.offset+=limit) {
+            const auto page=backend.search(filters);check(page.ok&&page.sessions.size()<=limit,"session page");
+            for(const auto& session:page.sessions)out.push_back(session.title);
+            more=page.has_more;
+        }
+        return out;
+    };
+    const std::vector<std::string> expected={"may","an hour before may","january","march","undated"};
+    check(titles(50)==expected&&titles(2)==expected&&titles(5)==expected,"latest activity first on every page");
+    check(backend.search(SearchFilters{}).sessions[2].timestamp.rfind("2026-04-01T08:00",0)==0,"the card shows the latest activity");
+    write(logs/"a.jsonl",row("2026-06-01T08:00:00Z","back again"),true);
+    check(backend.rebuild_index().ok&&titles(50).front()=="march","a resumed session moves to the top");
 }
 void GuiBackendUnitTest::single_file_import() {
     const auto single=base/"single-import",isolated=base/"single-state";

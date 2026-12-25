@@ -221,9 +221,10 @@ struct RealGuiBackend::Impl {
         std::map<std::string,std::vector<agenttrace::FileEvidence>> evidence;
         std::map<std::string,ManualTag> tags;
         std::map<std::string,SessionSummary> counts;
+        std::map<std::string,std::string> last_activity;
     };
     QueryView query_view(const SearchFilters& filters) const {
-        QueryView view;view.sources=sources();view.projects=projects();
+        QueryView view;view.sources=sources();view.projects=projects();view.last_activity=store->last_activity();
         for(auto& s:store->timeline(filters.project_id,filters.agent_name))view.sessions.emplace(s.id,std::move(s));
         if(filters.include_files){view.files=store->list_files(filters.project_id,filters.agent_name);view.memberships=store->file_sessions();}
         std::set<std::tuple<RecordId,RecordId,EvidenceState>> counted;
@@ -269,6 +270,7 @@ struct RealGuiBackend::Impl {
             if(out.preview.empty())out.preview=first->summary==out.title?out.project_name:first->summary;
             out.preview_turn_id=first->turn_id;out.timestamp=first->timestamp;
         }
+        if(const auto latest=view.last_activity.find(s.id);latest!=view.last_activity.end())out.timestamp=latest->second;
         return out;
     }
     ActionResult import_one(const fs::path& raw, bool scan, const GuiScanControl& control,
@@ -681,14 +683,20 @@ SearchResults RealGuiBackend::search(const SearchFilters& filters) {
                 out.keyword_hits.push_back(std::move(view));
             }
         } else {
-            std::size_t index=0;
+            // Most recently active first; sessions without a time come last.
+            std::vector<std::pair<std::string,const SessionRecord*>> listed;
             for (const auto& [id,s] : sessions) {
                 const auto source=sources.find(s.source_id);
                 if (!filters.project_id.empty()&&s.project_id!=filters.project_id) continue;
                 if (source==sources.end()||!filters.allow[agent_source_index(source_kind(source->second.kind))]) continue;
-                if (index++<filters.offset) continue;
+                const auto latest=snapshot.last_activity.find(id);
+                listed.emplace_back(latest==snapshot.last_activity.end()?std::string{}:latest->second,&s);
+            }
+            std::stable_sort(listed.begin(),listed.end(),[](const auto& a,const auto& b){return a.first>b.first;});
+            for (std::size_t i=filters.offset;i<listed.size();++i) {
                 if (out.sessions.size()>=filters.limit) { out.has_more=true; break; }
-                shown_sessions.insert(id); out.sessions.push_back(impl_->summary(s,snapshot));
+                const auto& s=*listed[i].second;
+                shown_sessions.insert(s.id); out.sessions.push_back(impl_->summary(s,snapshot));
             }
         }
         const auto needle=normalize_search_text(filters.query);

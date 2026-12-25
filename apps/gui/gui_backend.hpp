@@ -744,6 +744,8 @@ public:
             }
             results.files.push_back(make_file_summary(file));
         }
+        std::stable_sort(results.sessions.begin(), results.sessions.end(),
+                         [](const auto& a, const auto& b) { return a.timestamp > b.timestamp; });
 
         if (has_query) {
             results.notice = u8"关键词「" + filters.query + u8"」命中 " +

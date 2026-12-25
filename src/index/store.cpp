@@ -547,6 +547,15 @@ std::map<RecordId,std::string> Store::artifact_previews()const {
     while(q.next())out.emplace(q.text(0),q.text(1));
     return out;
 }
+std::map<RecordId,std::string> Store::last_activity()const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    std::map<RecordId,std::string> out;
+    // Agents write different precisions and time zones; strftime makes them comparable.
+    Stmt q(impl_->db,R"(SELECT session_id,MAX(strftime('%Y-%m-%dT%H:%M:%fZ',timestamp)) AS latest FROM events
+        WHERE timestamp LIKE '____-__-__%' GROUP BY session_id HAVING latest IS NOT NULL)");
+    while(q.next())out.emplace(q.text(0),q.text(1));
+    return out;
+}
 std::vector<FileRecord> Store::files(std::string_view sid,std::string_view key)const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::vector<FileRecord> out;
     std::string query="SELECT key,domain,original_path,normalized_path,logical_bytes FROM files WHERE 1";

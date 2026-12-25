@@ -68,6 +68,8 @@ public:
     std::vector<FileRecord> files(std::string_view session_id = {},std::string_view file_key = {}) const;
     // Index metadata only; no disk probes during session-card rendering.
     std::map<RecordId,std::string> artifact_previews() const;
+    // Latest event time of every session, in UTC. Sessions without a readable time are left out.
+    std::map<RecordId,std::string> last_activity() const;
     std::map<RecordId, std::vector<RecordId>> file_sessions() const;
     std::vector<FileEvidence> all_file_evidence() const;
     std::vector<FileEvidence> trace(std::string_view path_or_key) const;
