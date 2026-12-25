@@ -19,6 +19,7 @@
 #include <imgui_impl_win32.h>
 #include <imgui_impl_dx11.h>
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -165,10 +166,10 @@ struct Fonts {
         }
         length=static_cast<int>(data.size());return data.data();
     }
-    ImFont* add(const wchar_t* name,float size,const ImWchar* glyphs,bool merge=false) {
+    ImFont* add(const wchar_t* name,float size,const ImWchar* glyphs,bool merge=false,float drop=0) {
         int length=0;void* data=bytes(name,length);if(!data)return nullptr;
         ImFontConfig config;config.FontDataOwnedByAtlas=false;config.FontNo=0;
-        config.OversampleH=1;config.OversampleV=1;config.MergeMode=merge;
+        config.OversampleH=1;config.OversampleV=1;config.MergeMode=merge;config.GlyphOffset.y=drop;
         return ImGui::GetIO().Fonts->AddFontFromMemoryTTF(data,length,size,&config,glyphs);
     }
     bool load(float scale) {
@@ -208,9 +209,12 @@ struct Fonts {
         theme::fonts.body=face(body,17.5f);theme::fonts.bold=face(heading,17.5f);
         theme::fonts.heading=face(heading,22.f);
         theme::fonts.small=face(body,15.f);static const ImWchar ascii[]{0x20,0x7E,0};
-        theme::fonts.mono=add(L"consola.ttf",16.f*scale,ascii);
-        if(!theme::fonts.mono||!add(body,16.f*scale,ranges.Data,true)||!add(L"seguisym.ttf",16.f*scale,arrows,true))return false;
+        const float drop=std::round(2.5f*scale);
+        theme::fonts.mono=add(L"consola.ttf",16.f*scale,ascii,false,drop);
+        if(!theme::fonts.mono||!add(body,17.5f*scale,ranges.Data,true,drop)||!add(L"seguisym.ttf",16.f*scale,arrows,true,drop))return false;
         if(!theme::fonts.body||!theme::fonts.bold||!theme::fonts.heading||!theme::fonts.small||!atlas.Build())return false;
+        // Taller lines for code and rule text. ImGui has no line spacing; the glyphs keep their size.
+        theme::fonts.mono->FontSize=std::round(21.f*scale);
         if(atlas.TexWidth<=0||atlas.TexHeight<=0||atlas.TexWidth>8192||atlas.TexHeight>8192)return false;
         const auto text=agenttrace::to_utf16(std::string(agenttrace::gui::ui_extra_glyphs())+agenttrace::gui::real_backend_glyphs()+u8"● · → 浏览器◀▶");
         for(auto* font:{theme::fonts.body,theme::fonts.bold,theme::fonts.heading,theme::fonts.small,theme::fonts.mono}) {
@@ -287,6 +291,9 @@ int run(HWND window, bool smoke, bool force_warp, bool demo, bool diagnostics, b
         MSG msg{};
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
+                if (!smoke && !closing && panels.has_unsaved_changes() &&
+                    MessageBoxW(window, L"规则同步里有未保存的修改，关闭后会丢失。\n\n确定要关闭吗？", L"AgentTrace",
+                                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) continue;
                 if (!panels.scanning()) return smoke ? 14 : 0;
                 closing=true;continue;
             }

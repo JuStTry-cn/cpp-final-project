@@ -88,7 +88,7 @@ Write-Output "PATH=$env:PATH"
 Check-Cli $root '--version' "AgentTrace $VersionText"
 Check-Cli $root '--help' 'Usage:'
 Check-Cli $root 'self-check' 'PASS SHA-256'
-$suites = @('sha256','unicode','paths','sqlite','core_adapters','core_search','core_evidence','core_stream','core_export','core_persistence','rules')
+$suites = @('sha256','unicode','paths','sqlite','core_adapters','core_search','core_evidence','core_stream','core_export','core_persistence','rules','editor')
 foreach ($suite in $suites) {
     & (Join-Path $root 'agenttrace_tests.exe') $suite
     if ($LASTEXITCODE -ne 0) { throw "Test suite $suite exited $LASTEXITCODE" }

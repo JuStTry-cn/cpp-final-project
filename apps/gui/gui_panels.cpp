@@ -6,6 +6,7 @@
 #include "imgui.h"
 #include "gui_theme.hpp"
 #include "gui_widgets.hpp"
+#include "gui_editor.hpp"
 #include "win_dialogs.hpp"
 
 #include <algorithm>
@@ -189,6 +190,7 @@ bool input_text_with_hint_string(const char* label, const char* hint, std::strin
 bool input_text_multiline_string(const char* label, std::string& value, const ImVec2& size,
                                  ImGuiInputTextFlags flags = 0) {
     if (value.capacity() < 128) value.reserve(512);
+    widgets::keep_text_on_escape(label);
     const ImGuiInputTextFlags final_flags = flags | ImGuiInputTextFlags_CallbackResize;
     return ImGui::InputTextMultiline(label, value.data(), value.capacity() + 1, size,
                                      final_flags, string_resize_callback, &value);
@@ -484,8 +486,7 @@ void draw_highlighted_text(ImDrawList* draw_list, const ImVec2& pos, ImU32 color
 void draw_diff_rows(const std::vector<DiffLine>& lines) {
     theme::FontScope font(theme::fonts.mono);
     const float s = ui_scale();
-    const float line_height = ImGui::GetTextLineHeight();
-    const float row_height = line_height + 4.0f * s;
+    const float row_height = ImGui::GetTextLineHeight();
     ImDrawList* draw_list = ImGui::GetWindowDrawList();
     std::vector<std::string> shown;
     shown.reserve(lines.size());
@@ -532,10 +533,10 @@ void draw_diff_rows(const std::vector<DiffLine>& lines) {
         }
         const auto gutter=line.kind==DiffLineKind::added?palette().green_bg:(line.kind==DiffLineKind::removed?palette().red_bg:0);
         if(gutter)draw_list->AddRectFilled(row_pos,ImVec2(row_pos.x+96*s,row_pos.y+row_height),gutter);
-        draw_list->AddText(ImVec2(row_pos.x+6*s,row_pos.y+2*s),palette().muted,line.old_line_no.c_str());
-        draw_list->AddText(ImVec2(row_pos.x+50*s,row_pos.y+2*s),palette().muted,line.new_line_no.c_str());
+        draw_list->AddText(ImVec2(row_pos.x+6*s,row_pos.y),palette().muted,line.old_line_no.c_str());
+        draw_list->AddText(ImVec2(row_pos.x+50*s,row_pos.y),palette().muted,line.new_line_no.c_str());
         draw_list->AddLine(ImVec2(row_pos.x+96*s,row_pos.y),ImVec2(row_pos.x+96*s,row_pos.y+row_height),palette().border);
-        draw_list->AddText(ImVec2(row_pos.x + 108.0f * s, row_pos.y + 2.0f * s), foreground,
+        draw_list->AddText(ImVec2(row_pos.x + 108.0f * s, row_pos.y), foreground,
                            shown[i].c_str());
         ImGui::Dummy(ImVec2(content_width, row_height));
     }
@@ -635,6 +636,16 @@ struct GuiPanels::Impl {
     std::string snippet_body;
     bool snippet_dirty = false;
     int selected_target = -1;
+    // Files opened in the editor, by target ID. Only the shown one may be unedited.
+    struct OpenFile {
+        RuleFileContent file;
+        std::string text;
+        widgets::EditorState editor;
+        bool dirty = false;
+    };
+    std::unordered_map<std::string, OpenFile> open_files;
+    std::string shown_file;
+    int rule_view = 0; // 0 file content, 1 sync preview
     RuleSyncPreview sync_preview;
     bool has_sync_preview = false;
     bool sync_preview_invalidated = false;
@@ -842,6 +853,65 @@ struct GuiPanels::Impl {
         load_snippet_into_editor();
     }
 
+    // Forget unedited copies, so that they are read from disk again.
+    void drop_clean_files() {
+        for (auto it = open_files.begin(); it != open_files.end();) it = it->second.dirty ? std::next(it) : open_files.erase(it);
+        shown_file.clear();
+    }
+
+    OpenFile* current_file() {
+        if (backend == nullptr || selected_target < 0 || selected_target >= static_cast<int>(targets.size())) return nullptr;
+        const std::string& id = targets[static_cast<std::size_t>(selected_target)].id;
+        if (shown_file != id) drop_clean_files();
+        auto it = open_files.find(id);
+        if (it == open_files.end()) {
+            if (scan.active()) return nullptr; // The scan owns the backend.
+            OpenFile opened;
+            try { opened.file = backend->load_rule_file(id); }
+            catch (const std::exception& error) { opened.file.message = error.what(); }
+            opened.text = opened.file.text;
+            const auto& path = opened.file.path;
+            opened.editor.markdown = path.size() > 3 && path.compare(path.size() - 3, 3, ".md") == 0;
+            it = open_files.emplace(id, std::move(opened)).first;
+        }
+        shown_file = id;
+        return &it->second;
+    }
+
+    void save_rule_file() {
+        auto* open = current_file();
+        if (!open || !open->dirty || !open->file.editable || scan.active()) return;
+        const std::string id = shown_file;
+        const auto result = guarded([&]() { return backend->save_rule_file(id, open->text, open->file.version); });
+        if (result.ok) {
+            // Keep the caret: the text itself does not change.
+            RuleFileContent saved;
+            try { saved = backend->load_rule_file(id); } catch (const std::exception&) {}
+            if (saved.ok && saved.text == open->text) { open->file = std::move(saved); open->dirty = false; }
+            else { open_files.erase(id); shown_file.clear(); }
+            invalidate_sync_preview(true);
+            invalidate_restore_preview();
+            refresh_targets_and_status();
+        }
+        notify_rules(result.ok, result.message);
+    }
+
+    // What must be saved before a sync may run; empty if nothing.
+    std::string unsaved_before_sync() const {
+        if (snippet_dirty) return u8"当前片段有未保存的修改，保存后才能生成预览。";
+        for (const auto& target : targets) {
+            const auto it = open_files.find(target.id);
+            if (target.selected && it != open_files.end() && it->second.dirty)
+                return target.display_name + u8" 有未保存的修改，保存或放弃后才能同步。";
+        }
+        return {};
+    }
+
+    bool has_unsaved_changes() const {
+        return snippet_dirty || !snippet_drafts.empty() ||
+               std::any_of(open_files.begin(), open_files.end(), [](const auto& item) { return item.second.dirty; });
+    }
+
     void invalidate_sync_preview(bool show_hint) {
         has_sync_preview = false;
         sync_preview = RuleSyncPreview{};
@@ -876,9 +946,9 @@ struct GuiPanels::Impl {
         sync_preview = RuleSyncPreview{};
         preview_file_index = 0;
         sync_preview_invalidated = false;
-        if (snippet_dirty) {
+        if (const auto unsaved = unsaved_before_sync(); !unsaved.empty()) {
             sync_preview_invalidated = true;
-            if (!quiet) notify_rules(false, u8"当前片段有未保存修改，请先保存后再生成预览");
+            if (!quiet) notify_rules(false, unsaved);
             return;
         }
         const std::vector<std::string> ids = selected_sync_target_ids();
@@ -933,7 +1003,7 @@ struct GuiPanels::Impl {
     void request_restore_preview() {
         if (backend == nullptr) return;
         if (!sync_status.can_rollback || sync_status.last_batch_id.empty()) {
-            notify_rules(false, u8"没有可回滚的上次同步批次");
+            notify_rules(false, u8"没有可回滚的写入");
             return;
         }
         RuleRestorePreview preview;
@@ -969,6 +1039,7 @@ struct GuiPanels::Impl {
         });
         invalidate_sync_preview(!result.ok);
         invalidate_restore_preview();
+        drop_clean_files();
         refresh_targets_and_status();
         notify_rules(result.ok, result.message);
     }
@@ -986,6 +1057,7 @@ struct GuiPanels::Impl {
         });
         invalidate_restore_preview();
         invalidate_sync_preview(!result.ok);
+        drop_clean_files();
         refresh_targets_and_status();
         notify_rules(result.ok, result.message);
     }
@@ -2012,7 +2084,7 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
         ImGui::SetCursorScreenPos({origin.x+left,origin.y});
         pane("##rule_targets",{right,top},palette().surface,[&](){draw_rule_targets();});
         ImGui::SetCursorScreenPos({origin.x+left,origin.y+top});
-        pane("##rule_diff",{right,std::max(120*s,size.y-top)},palette().surface,[&](){draw_rule_diff();});
+        pane("##rule_diff",{right,std::max(120*s,size.y-top)},palette().surface,[&](){draw_rule_lower();});
         auto* draw=ImGui::GetWindowDrawList();
         draw->AddLine({origin.x+left,origin.y},{origin.x+left,origin.y+size.y},palette().border,s);
         draw->AddLine({origin.x+left,origin.y+top},{origin.x+size.x,origin.y+top},palette().border,s);
@@ -2161,7 +2233,8 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
             if(hover)widgets::tooltip("%s\n%s",target.path.c_str(),target.format_label.c_str());
             if(focused||hover)draw->AddRectFilled(p,{p.x+w,p.y+row-s},focused?palette().selected:palette().hover,7*s);
             if(clicked) {
-                selected_target=static_cast<int>(index);
+                selected_target=static_cast<int>(index);rule_view=0;
+                drop_clean_files(); // A second click reads the file again.
                 if(has_sync_preview)for(std::size_t file=0;file<sync_preview.files.size();++file)
                     if(sync_preview.files[file].target_id==target.id){preview_file_index=static_cast<int>(file);break;}
             }
@@ -2171,8 +2244,9 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
              draw_badge_at(draw,{right,y-2*s},drift,drift_color(target.drift));
              const char* scope=rule_scope_label(target.scope);right-=ImGui::CalcTextSize(scope).x+16*s;
              draw->AddText({right,y},palette().muted,scope);right-=16*s;}
-            const float x=p.x+box+20*s;const auto name=fit_text(target.display_name,(right-x)*.6f);
-            draw->AddText({x,mid-ImGui::GetFontSize()*.5f},target.editable?palette().ink:palette().muted,name.c_str());
+            const auto open=open_files.find(target.id);const bool unsaved=open!=open_files.end()&&open->second.dirty;
+            const float x=p.x+box+20*s;const auto name=fit_text(unsaved?target.display_name+u8" · 未保存":target.display_name,(right-x)*.6f);
+            draw->AddText({x,mid-ImGui::GetFontSize()*.5f},unsaved?palette().amber:target.editable?palette().ink:palette().muted,name.c_str());
             const float path=x+ImGui::CalcTextSize(name.c_str()).x+14*s;
             {theme::FontScope small(theme::fonts.small);
              if(right-path>40*s)draw->AddText({path,mid-ImGui::GetFontSize()*.5f+s},palette().muted,fit_path(target.path,right-path).c_str());}
@@ -2193,20 +2267,92 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
         ImGui::PopStyleVar();ImGui::EndChild();
     }
 
+    void draw_rule_lower() {
+        if(rule_view==0)draw_rule_editor();
+        else draw_rule_diff();
+    }
+    // Tabs on the left; the caller places its buttons at the returned row.
+    ImVec2 rule_view_row() {
+        const auto p=ImGui::GetCursorScreenPos();
+        const std::vector<const char*> labels={u8"文件内容",u8"变更预览"};
+        const float drop=(heading_height()-segment_size(labels).y)*.5f;
+        ImGui::SetCursorScreenPos({p.x,p.y+drop});segmented_control("##rule_view",labels,rule_view);
+        return p;
+    }
+    bool can_rollback() const {return sync_status.can_rollback&&!sync_status.last_batch_id.empty();}
+    void rollback_button(float gap) {
+        if(!can_rollback())return;
+        if(danger_button(u8"回滚上次写入",true,Icon::undo))request_restore_preview();
+        ImGui::SameLine(0,gap);
+    }
+    float rollback_width(float gap) const {return can_rollback()?button_width(u8"回滚上次写入",Icon::undo)+gap:0.f;}
+
+    void draw_rule_editor() {
+        const float s=ui_scale(),width=ImGui::GetContentRegionAvail().x,gap=8*s;
+        auto* open=current_file();
+        const auto head=rule_view_row();
+        const bool dirty=open&&open->dirty,saves=open&&open->file.ok&&open->file.editable;
+        const char* reload=dirty?u8"放弃修改":u8"重新载入";
+        const float actions=rollback_width(gap)+button_width(reload,Icon::refresh)+gap+button_width(u8"保存",Icon::check);
+        ImGui::SetCursorScreenPos({head.x+width-actions,head.y});
+        rollback_button(gap);
+        const bool reset=secondary_button(reload,open!=nullptr,Icon::refresh);
+        if(ImGui::IsItemHovered())widgets::tooltip("%s",dirty?u8"丢弃未保存的修改，重新读取磁盘上的文件":u8"重新读取磁盘上的文件");
+        ImGui::SameLine(0,gap);
+        bool save=primary_button(u8"保存",saves&&dirty,Icon::check);
+        if(ImGui::IsItemHovered())widgets::tooltip("%s",u8"保存到这个文件（Ctrl+S），旧内容会先备份");
+        end_heading(head);ImGui::Dummy({0,2*s});
+        if(!open){wrapped_text(palette().muted,u8"在上方选择一个文件，就可以在这里查看和修改。");return;}
+
+        const auto& file=open->file;
+        const auto row=ImGui::GetCursorScreenPos();auto* draw=ImGui::GetWindowDrawList();
+        const auto name=file.name+(open->editor.markdown?" (Markdown)":"")+(dirty?" *":"");
+        draw->AddText(theme::fonts.bold,theme::fonts.bold->FontSize,row,dirty?palette().amber:palette().ink,name.c_str());
+        const float after=theme::fonts.bold->CalcTextSizeA(theme::fonts.bold->FontSize,1e9f,0,name.c_str()).x+14*s;
+        {theme::FontScope small(theme::fonts.small);const float y=row.y+2*s;
+         std::string note=file.message;auto color=palette().amber;
+         if(note.empty()&&!file.exists){note=u8"文件还不存在，保存后会创建";color=palette().blue;}
+         else if(note.empty()&&!open->editor.lines.empty()) {
+             const auto& at=open->editor;const int line=at.line_of(at.caret);
+             int column=1;
+             for(int i=at.lines[static_cast<std::size_t>(line)];i<at.caret;++i)
+                 if((static_cast<unsigned char>(open->text[static_cast<std::size_t>(i)])&0xC0)!=0x80)++column;
+             note=u8"第 "+std::to_string(line+1)+u8" 行，第 "+std::to_string(column)+u8" 列";color=palette().muted;
+         }
+         const auto shown=fit_text(note,width*.5f);const float note_width=ImGui::CalcTextSize(shown.c_str()).x;
+         draw->AddText({row.x+width-note_width,y},color,shown.c_str());
+         if(const float room=width-after-note_width-16*s;room>40*s)
+             draw->AddText({row.x+after,y},palette().muted,fit_path(file.path,room).c_str());}
+        ImGui::Dummy({width,theme::fonts.bold->FontSize+2*s});
+        if(ImGui::IsItemHovered())widgets::tooltip("%s",file.path.c_str());
+
+        if(file.ok) {
+            ImGui::PushID(file.id.c_str());
+            if(widgets::text_editor("##rule_file",open->text,!file.editable,
+                                    {width,std::max(60*s,ImGui::GetContentRegionAvail().y)},open->editor,s))
+                open->dirty=open->text!=file.text;
+            ImGui::PopID();
+            save|=dirty&&(open->editor.active||!ImGui::IsAnyItemActive())&&!ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel)&&
+                  ImGui::IsKeyChordPressed(ImGuiMod_Ctrl|ImGuiKey_S);
+        }
+        if(reset){open_files.erase(shown_file);shown_file.clear();}
+        else if(save)save_rule_file();
+    }
+
     void draw_rule_diff() {
         const float s=ui_scale(),width=ImGui::GetContentRegionAvail().x,gap=8*s;
-        const bool can_rollback=sync_status.can_rollback&&!sync_status.last_batch_id.empty();
+        const auto unsaved=unsaved_before_sync();
         const bool can_sync=has_sync_preview&&!sync_preview_invalidated&&sync_preview.ok&&
-                            !sync_preview.plan_token.empty()&&sync_preview.changed_files>0&&!snippet_dirty;
+                            !sync_preview.plan_token.empty()&&sync_preview.changed_files>0&&unsaved.empty();
         const bool stale=!has_sync_preview||sync_preview_invalidated;
 
-        const auto head=heading_row(u8"变更预览");
+        const auto head=rule_view_row();
         const char* generate=stale?u8"生成预览":u8"重新生成";
-        const float actions=button_width(generate,Icon::refresh)+gap+button_width(u8"确认同步",Icon::check)+(can_rollback?button_width(u8"回滚上次同步",Icon::undo)+gap:0.f);
+        const float actions=button_width(generate,Icon::refresh)+gap+button_width(u8"确认同步",Icon::check)+rollback_width(gap);
         ImGui::SetCursorScreenPos({head.x+width-actions,head.y});
-        if(can_rollback){if(danger_button(u8"回滚上次同步",true,Icon::undo))request_restore_preview();ImGui::SameLine(0,gap);}
+        rollback_button(gap);
         // The one emphasized button is always the next step.
-        if(stale&&!snippet_dirty?primary_button(generate,true,Icon::refresh):secondary_button(generate,!snippet_dirty,Icon::refresh))generate_sync_preview(false);
+        if(stale&&unsaved.empty()?primary_button(generate,true,Icon::refresh):secondary_button(generate,unsaved.empty(),Icon::refresh))generate_sync_preview(false);
         ImGui::SameLine(0,gap);
         if(can_sync?primary_button(u8"确认同步",true,Icon::check):secondary_button(u8"确认同步",false,Icon::check))request_sync_confirm=true;
         end_heading(head);
@@ -2214,10 +2360,10 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
         const bool failed=!has_sync_preview&&sync_status.stage==RuleSyncStage::failed;
         std::string message=has_sync_preview?sync_preview.message:sync_status.message;
         auto color=failed?palette().red:palette().sub;
-        if(snippet_dirty){message=u8"当前片段有未保存的修改，保存后才能生成预览。";color=palette().amber;}
+        if(!unsaved.empty()){message=unsaved;color=palette().amber;}
         else if(sync_preview_invalidated&&!failed){message=u8"目标或片段已变更，请重新生成预览。";color=palette().amber;}
         {theme::FontScope small(theme::fonts.small);
-         if(can_rollback&&!sync_status.last_target_name.empty())message+=u8"  ·  上次同步 "+sync_status.last_target_name+" "+sync_status.last_time;
+         if(can_rollback()&&!sync_status.last_target_name.empty())message+=u8"  ·  上次写入 "+sync_status.last_target_name+" "+sync_status.last_time;
          if(!message.empty()){text_color_str(color,fit_text(message,width));if(ImGui::IsItemHovered())widgets::tooltip("%s",message.c_str());}}
 
         const RuleDiffPreview* file=nullptr;
@@ -2359,7 +2505,7 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
 
     void draw_restore_confirm_modal() {
         const float s = ui_scale();
-        const char* modal_id = u8"回滚上次同步##restore_modal";
+        const char* modal_id = u8"回滚上次写入##restore_modal";
         if (request_restore_confirm) {
             ImGui::OpenPopup(modal_id);
             request_restore_confirm = false;
@@ -2370,13 +2516,13 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
             return;
         }
         if (!has_restore_preview || !restore_preview.ok || restore_preview.restore_plan_token.empty()) {
-            wrapped_text(palette().amber, u8"预览已失效，请重新点击「回滚上次同步」。");
+            wrapped_text(palette().amber, u8"预览已失效，请重新点击「回滚上次写入」。");
             ImGui::Spacing();
             if(modal_cancel())invalidate_restore_preview();
             ImGui::EndPopup();
             return;
         }
-        wrapped_text(palette().ink, u8"确认后会写入以下变更，恢复到同步之前的内容：");
+        wrapped_text(palette().ink, u8"确认后会写入以下变更，恢复到上次写入之前的内容：");
         wrapped_str(palette().sub, u8"批次 " + restore_preview.batch_id + u8" / " +
                                     restore_preview.message);
         const float content_width = ImGui::GetContentRegionAvail().x;
@@ -2420,7 +2566,7 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
         ImGui::PopStyleVar();
         ImGui::PopStyleColor();
         wrapped_text(palette().amber,
-                     u8"文件若在同步后被改动，回滚会被拒绝，不会覆盖你的修改。");
+                     u8"文件若在那之后又被改动，回滚会被拒绝，不会覆盖你的修改。");
         ImGui::Spacing();
         if(modal_cancel(u8"确认回滚"))invalidate_restore_preview();
         if (danger_button(u8"确认回滚")) {
@@ -2659,6 +2805,7 @@ GuiPanels::GuiPanels(IGuiBackend* backend) : impl_(std::make_unique<Impl>()) {
 
 GuiPanels::~GuiPanels() = default;
 bool GuiPanels::scanning() const noexcept {return impl_->scan.active();}
+bool GuiPanels::has_unsaved_changes() const {return impl_->has_unsaved_changes();}
 bool GuiPanels::stop_for_close() {
     impl_->scan.request_shutdown();
     (void)impl_->scan.poll();
@@ -2683,6 +2830,8 @@ void GuiPanels::set_backend(IGuiBackend* backend) {
     impl_->toolbar_notice.clear();
     impl_->request_details = false;
     impl_->snippet_drafts.clear();
+    impl_->open_files.clear();
+    impl_->shown_file.clear();
     impl_->invalidate_sync_preview(false);
     impl_->invalidate_restore_preview();
     impl_->sync_preview_invalidated = false;
@@ -2754,7 +2903,12 @@ bool GuiPanels::show_demo_view(std::string_view name) {
     if(name=="files"){search(2,"");return true;}
     if(name=="projects"){ui.grouping=1;return true;}
     if(name=="evidence"){search(2,"main.cpp");return ui.has_file;}
-    if(name=="rules"){ui.active_tab=1;return true;}
+    if(name=="rules"){ui.active_tab=1;ui.rule_view=1;return true;}
+    if(name=="edit"){ui.active_tab=1;return ui.current_file()!=nullptr;}
+    if(name=="edited") {
+        ui.active_tab=1;auto* open=ui.current_file();if(!open)return false;
+        open->text+=u8"- 新增一条规则，见 `docs/USER_GUIDE.md`。\n";open->dirty=true;return true;
+    }
     if(name=="sync"){ui.active_tab=1;ui.request_sync_confirm=true;return ui.has_sync_preview;}
     if(name=="export"){ui.open_export_modal();return ui.export_preview.ok;}
     if(name=="probe"){ui.agent_candidates=ui.backend->probe_agent_directories();ui.request_agent_probe=true;return true;}

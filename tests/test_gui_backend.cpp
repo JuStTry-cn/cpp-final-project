@@ -49,6 +49,7 @@ protected:
         test("search hits are listed newest first",&GuiBackendUnitTest::hit_order);
         test("a single-file import stays limited to that file",&GuiBackendUnitTest::single_file_import);
         test("rule snippets survive a restart",&GuiBackendUnitTest::saved_snippets);
+        test("rule files are opened, edited and restored",&GuiBackendUnitTest::rule_file_editing);
         test("a sync is reported even if settings cannot be saved",&GuiBackendUnitTest::unsaved_settings_warning);
         test("overlapping sources and selective removal",&GuiBackendUnitTest::overlapping_sources);
         test("empty and failed sources stay protected",&GuiBackendUnitTest::empty_and_failed_sources);
@@ -68,6 +69,7 @@ private:
     void hit_order();
     void single_file_import();
     void saved_snippets();
+    void rule_file_editing();
     void unsaved_settings_warning();
     void overlapping_sources();
     void empty_and_failed_sources();
@@ -509,6 +511,52 @@ void GuiBackendUnitTest::saved_snippets() {
         }
         fresh.id="caller-selected-new-id";check(!restarted.save_rule_snippet(fresh).ok,"unknown update ID may not upsert");
     }
+}
+void GuiBackendUnitTest::rule_file_editing() {
+    const auto project=base/"project";
+    write(project/"AGENTS.md","# Rules\r\nkeep\r\n");write(project/"CLAUDE.md","<!-- AGENTTRACE:BEGIN -->\nno end\n");
+    write(project/"GEMINI.md","\xff\xfe binary");write(project/".cursorrules","cursor\n");
+    write(project/"CODEBUDDY.md",std::string(max_rule_file_bytes+1,'x'));
+    RealGuiBackend backend(base/"state");
+    check(backend.add_rule_directory(project.u8string(),RuleScope::project).ok,"rule directory");
+    const auto id=[&](const std::string& name) {
+        for(const auto& target:backend.list_rule_targets())if(target.display_name==name)return target.id;
+        throw std::runtime_error("missing target "+name);
+    };
+    const auto agents=id("AGENTS.md");
+    auto file=backend.load_rule_file(agents);
+    check(file.ok&&file.exists&&file.editable&&file.text=="# Rules\nkeep\n"&&file.message.empty(),"open with LF line endings");
+    auto action=backend.save_rule_file(agents,u8"# Rules\n新规则\nkeep\n",file.version);
+    if(!action.ok)throw std::runtime_error(action.message);
+    check(read(project/"AGENTS.md")==u8"# Rules\r\n新规则\r\nkeep\r\n","line endings of the file are kept");
+    check(!backend.save_rule_file(agents,"stale",file.version).ok,"an old version cannot be saved over a new one");
+
+    file=backend.load_rule_file(agents);write(project/"AGENTS.md","external\n");
+    check(!backend.save_rule_file(agents,"mine",file.version).ok&&read(project/"AGENTS.md")=="external\n","external change is kept");
+    check(!backend.save_rule_file("rule:unknown","x",file.version).ok&&!backend.load_rule_file("rule:unknown").ok,"unknown target");
+    file=backend.load_rule_file(agents);
+    check(!backend.save_rule_file(agents,"<!-- AGENTTRACE:END -->\n",file.version).ok&&
+          !backend.save_rule_file(agents,std::string("a\0b",3),file.version).ok&&
+          !backend.save_rule_file(agents,std::string(max_rule_file_bytes+1,'x'),file.version).ok&&
+          read(project/"AGENTS.md")=="external\n","damaged markers, binary and oversized text are refused");
+
+    file=backend.load_rule_file(id("CLAUDE.md"));
+    check(file.ok&&!file.editable&&!file.message.empty()&&!backend.save_rule_file(file.id,"x",file.version).ok,"damaged file is view only");
+    file=backend.load_rule_file(id(".cursorrules"));
+    check(file.ok&&!file.editable&&file.text=="cursor\n"&&!backend.save_rule_file(file.id,"x",file.version).ok,"unsupported format is view only");
+    check(!backend.load_rule_file(id("GEMINI.md")).ok&&!backend.load_rule_file(id("CODEBUDDY.md")).ok,"binary and oversized files are not shown");
+
+    const auto copilot=id("copilot-instructions.md");file=backend.load_rule_file(copilot);
+    check(file.ok&&!file.exists&&file.editable&&file.text.empty(),"missing file opens empty");
+    check(backend.save_rule_file(copilot,"# New\n",file.version).ok&&read(project/".github/copilot-instructions.md")=="# New\n","saving creates the file");
+    const auto status=backend.rule_sync_status();check(status.can_rollback,"a save can be undone");
+    const auto restore=backend.preview_restore_batch(status.last_batch_id);
+    check(restore.ok&&backend.apply_restore_batch(status.last_batch_id,restore.restore_plan_token).ok&&!fs::exists(project/".github/copilot-instructions.md"),"undo removes what the save created");
+
+    MockGuiBackend demo;const auto shown=demo.load_rule_file("t-agents");
+    check(shown.ok&&demo.save_rule_file("t-agents","top\n"+shown.text,shown.version).ok,"demo edit");
+    const auto preview=demo.preview_rule_sync({"t-agents"},demo.list_rule_snippets());
+    check(preview.ok&&demo.apply_rule_sync(preview.plan_token).ok&&demo.load_rule_file("t-agents").text.rfind("top\n",0)==0,"demo sync keeps the edit");
 }
 void GuiBackendUnitTest::unsaved_settings_warning() {
     const auto warning_state=base/"metadata-warning",warning_rules=base/"warning-project";

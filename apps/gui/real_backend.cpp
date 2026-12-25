@@ -193,6 +193,32 @@ struct RealGuiBackend::Impl {
         for (const auto& item : rule_roots) if (reachable(item.first)) (item.second == RuleScope::global ? o.global_roots : o.project_roots).push_back(item.first);
         return o;
     }
+    // Every rule file below the authorized rule directories, with its current bytes.
+    std::vector<rr::RuleFile> rule_files() const {
+        const auto active=fragments(snippets);auto options=discovery();
+        const auto collect=[](const fs::path& root,const fs::path& relative_dir,std::vector<fs::path>& selected) {
+            const auto directory=root/relative_dir;validate_no_links(directory,true);
+            std::error_code ec;
+            if(!fs::is_directory(fs::symlink_status(directory,ec)))return;
+            walk_directory(directory,[&](const fs::path& path,fs::file_status,unsigned) {
+                const auto relative=relative_dir/path.filename();
+                if(path.extension()==".md"&&std::find(selected.begin(),selected.end(),relative)==selected.end())selected.push_back(relative);
+                return false;
+            },require_complete_walk);
+        };
+        for(const auto& root:rule_roots)if(reachable(root.first)) {
+            collect(root.first,".clinerules",options.selected_clinerules);
+            collect(root.first,".qoder/rules",options.selected_qoder_rules);
+        }
+        return rr::discover_rules(options,active);
+    }
+    static void select_target(rr::DiscoveryOptions& options,const fs::path& path) {
+        if(!options.selected_target_paths)options.selected_target_paths.emplace();
+        options.selected_target_paths->push_back(path);
+        if(path.parent_path().filename()==".clinerules")options.selected_clinerules.push_back(fs::path(".clinerules")/path.filename());
+        if(path.parent_path().filename()=="rules"&&path.parent_path().parent_path().filename()==".qoder")
+            options.selected_qoder_rules.push_back(fs::path(".qoder/rules")/path.filename());
+    }
     std::vector<rr::RuleFragment> fragments(const std::vector<RuleSnippet>& values) const {
         std::vector<rr::RuleFragment> out;
         for (std::size_t i = 0; i < values.size(); ++i) if (values[i].enabled) out.push_back({values[i].id, values[i].body, static_cast<int>(i)});
@@ -895,7 +921,6 @@ ActionResult RealGuiBackend::set_rule_snippet_enabled(std::string_view id,bool e
     return {false,"SNIPPET_MISSING"};
 }
 std::vector<RuleTarget> RealGuiBackend::list_rule_targets() {
-    const auto fragments=impl_->fragments(impl_->snippets);auto options=impl_->discovery();
     std::vector<RuleTarget> out;
     for(const auto& root:impl_->rule_roots) {
         if(!reachable(root.first)) {
@@ -904,20 +929,8 @@ std::vector<RuleTarget> RealGuiBackend::list_rule_targets() {
             target.drift=RuleDriftStatus::unsupported;target.format_label=u8"目录已变为链接，已跳过";
             target.managed_block_note=target.format_label;out.push_back(std::move(target));continue;
         }
-        const auto collect=[&](const fs::path& relative_dir,std::vector<fs::path>& selected) {
-            const auto directory=root.first/relative_dir;validate_no_links(directory,true);
-            std::error_code ec;
-            if(!fs::is_directory(fs::symlink_status(directory,ec)))return;
-            walk_directory(directory,[&](const fs::path& path,fs::file_status,unsigned) {
-                const auto relative=relative_dir/path.filename();
-                if(path.extension()==".md"&&std::find(selected.begin(),selected.end(),relative)==selected.end())selected.push_back(relative);
-                return false;
-            },require_complete_walk);
-        };
-        collect(".clinerules",options.selected_clinerules);
-        collect(".qoder/rules",options.selected_qoder_rules);
     }
-    for(const auto& file:rr::discover_rules(options,fragments)) {
+    for(const auto& file:impl_->rule_files()) {
         RuleTarget target;target.id=stable_id("rule",file.path.u8string());target.path=file.path.u8string();
         target.display_name=file.path.filename().u8string();target.project_name=file.path.parent_path().filename().u8string();
         target.editable=file.writable&&file.status!=rr::DriftStatus::MalformedMarker;
@@ -943,6 +956,60 @@ ActionResult RealGuiBackend::set_rule_target_selected(std::string_view id,bool s
         impl_->selections[std::string(id)]=selected;impl_->invalidate();return {true,u8"目标选择已更新；旧预览失效"};
     }catch(const std::exception& e){return {false,error_text(e)};}
 }
+namespace {
+// Tells a missing file from an empty one.
+std::string file_version(const rr::RuleFile& file){return file.exists?file.current_sha256:"missing";}
+RuleFileContent open_rule_file(const rr::RuleFile& file) {
+    RuleFileContent out;out.path=file.path.u8string();out.name=file.path.filename().u8string();
+    out.id=stable_id("rule",out.path);out.exists=file.exists;out.version=file_version(file);
+    if(file.bytes.size()>max_rule_file_bytes){out.message=u8"文件超过 1 MB，请用其他编辑器打开";return out;}
+    auto text=rr::editable_text(file.bytes);
+    if(!text){out.message=u8"文件不是 UTF-8 文本，无法在这里显示";return out;}
+    out.ok=true;out.text=std::move(*text);
+    out.editable=file.writable&&file.status!=rr::DriftStatus::MalformedMarker;
+    if(!file.writable)out.message=u8"此文件只读，仅供查看";
+    else if(!out.editable)out.message=u8"受管区块的标记已损坏，请先用其他编辑器修好";
+    return out;
+}
+}
+RuleFileContent RealGuiBackend::load_rule_file(std::string_view id) {
+    RuleFileContent out;
+    try {
+        for(const auto& file:impl_->rule_files())if(stable_id("rule",file.path.u8string())==id)return open_rule_file(file);
+        out.message=u8"无法打开：文件所在目录已不可用";
+    }catch(const std::exception& e){out.message=error_text(e);}
+    return out;
+}
+ActionResult RealGuiBackend::save_rule_file(std::string_view id,std::string_view text,std::string_view version) {
+    try {
+        const auto files=impl_->rule_files();
+        const auto file=std::find_if(files.begin(),files.end(),[&](const auto& f){return stable_id("rule",f.path.u8string())==id;});
+        if(file==files.end())return {false,u8"无法保存：文件所在目录已不可用"};
+        const auto current=open_rule_file(*file);
+        if(!current.editable)return {false,current.message};
+        const std::string changed=u8"文件已被其他程序修改，没有覆盖。请先复制你的修改，再重新载入";
+        if(current.version!=version)return {false,changed};
+        const auto bytes=rr::merge_edited_text(file->bytes,text);
+        if(bytes.size()>max_rule_file_bytes)return {false,u8"内容超过 1 MB，没有保存"};
+        if(!rr::editable_text(bytes))return {false,u8"内容里有无法保存的字符，没有保存"};
+        if(rr::inspect_managed_block(bytes).state==rr::MarkerState::Malformed)
+            return {false,u8"受管区块的标记不完整，没有保存。请保留 AGENTTRACE:BEGIN 和 AGENTTRACE:END 两行，或把它们一起删除"};
+        auto options=impl_->discovery();Impl::select_target(options,file->path);
+        const auto plan=rr::make_edit_plan(options,bytes);
+        if(!plan.valid)throw std::runtime_error(joined(plan.diagnostics));
+        if(!plan.files.empty()&&(plan.files[0].before_exists!=file->exists||plan.files[0].before_sha256!=file->current_sha256))return {false,changed};
+        rr::ApplyOptions apply;apply.confirmed=true;apply.expected_plan_token=plan.plan_token;
+        const auto result=impl_->engine().apply(plan,apply);
+        if(!result.success)return {false,(result.conflict?u8"文件被占用、只读或刚被修改，没有保存：":u8"没有保存：")+result.diagnostic};
+        ActionResult out{true,u8"已保存 "+current.name};
+        impl_->invalidate();
+        if(!result.batch_id.empty()) {
+            impl_->status.last_batch_id=result.batch_id;impl_->status.can_rollback=true;
+            try {impl_->persist();}catch(const std::exception& e){out.message+="; WARNING_METADATA_NOT_PERSISTED: "+error_text(e);}
+        }
+        return out;
+    }catch(const std::exception& e){return {false,error_text(e)};}
+}
 RuleSyncPreview RealGuiBackend::preview_rule_sync(const std::vector<std::string>& ids,const std::vector<RuleSnippet>& snippets) {
     RuleSyncPreview out;
     try {
@@ -955,12 +1022,7 @@ RuleSyncPreview RealGuiBackend::preview_rule_sync(const std::vector<std::string>
         for(const auto& target:targets)if(target.selected&&target.editable)checked.insert(target.id);
         if(requested.empty()||requested.size()!=ids.size()||requested!=checked)throw std::invalid_argument("SELECTED_TARGET_SET_CHANGED");
         auto options=impl_->discovery();options.selected_target_paths=std::vector<fs::path>{};
-        for(const auto& target:targets)if(requested.count(target.id)) {
-            const auto path=fs::u8path(target.path);options.selected_target_paths->push_back(path);
-            if(path.parent_path().filename()==".clinerules")options.selected_clinerules.push_back(fs::path(".clinerules")/path.filename());
-            if(path.parent_path().filename()=="rules"&&path.parent_path().parent_path().filename()==".qoder")
-                options.selected_qoder_rules.push_back(fs::path(".qoder/rules")/path.filename());
-        }
+        for(const auto& target:targets)if(requested.count(target.id))Impl::select_target(options,fs::u8path(target.path));
         auto plan=rr::make_sync_plan(options,impl_->fragments(snippets));
         if(!plan.valid)throw std::runtime_error(joined(plan.diagnostics));
         out.ok=true;out.plan_token=plan.plan_token;out.target_ids=ids;out.changed_files=plan.files.size();

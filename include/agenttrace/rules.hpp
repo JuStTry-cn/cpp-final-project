@@ -34,6 +34,11 @@ struct BlockUpdate {
 };
 ManagedBlock inspect_managed_block(std::string_view bytes);
 BlockUpdate update_managed_block(std::string_view bytes, std::string_view canonical);
+// Text for an editor: without a BOM, every line ending as LF. Empty if the bytes are not UTF-8 text.
+std::optional<std::string> editable_text(std::string_view bytes);
+// Puts edited text back into the original bytes. The BOM and the line endings of
+// untouched lines are kept; new lines use the ending of the file.
+std::string merge_edited_text(std::string_view original, std::string_view edited);
 
 enum class DiffKind { Equal, Delete, Insert };
 struct DiffLine {
@@ -109,6 +114,9 @@ struct SyncPlan {
 };
 SyncPlan make_sync_plan(const DiscoveryOptions& options,
                         const std::vector<RuleFragment>& fragments);
+// A direct edit of the single file in options.selected_target_paths. Same authorization,
+// journal and restore as a sync, but the whole file is replaced with after_bytes.
+SyncPlan make_edit_plan(const DiscoveryOptions& options, const std::string& after_bytes);
 // Zero based file index. fail_after_index=1 fails the second file before replacement.
 enum class TransactionStage { Prepared, TempFlushed, Replaced, Recorded };
 struct ApplyOptions {

@@ -376,6 +376,18 @@ struct RuleTarget {
     std::string managed_block_note;
 };
 
+// One rule file opened in the editor.
+struct RuleFileContent {
+    bool ok = false;       // the text below can be shown
+    bool exists = false;   // false: saving creates the file
+    bool editable = false;
+    std::string id, name, path;
+    std::string text;      // UTF-8, LF line endings
+    std::string version;   // identifies the bytes this text came from
+    std::string message;   // why it cannot be shown or edited
+};
+constexpr std::size_t max_rule_file_bytes = 1024 * 1024;
+
 struct DiffLine {
     DiffLineKind kind = DiffLineKind::context;
     std::string old_line_no;
@@ -512,6 +524,9 @@ public:
     virtual ActionResult set_rule_snippet_enabled(std::string_view snippet_id, bool enabled) = 0;
     virtual std::vector<RuleTarget> list_rule_targets() = 0;
     virtual ActionResult set_rule_target_selected(std::string_view target_id, bool selected) = 0;
+    virtual RuleFileContent load_rule_file(std::string_view target_id) = 0;
+    // Refused if the file no longer matches `version` from load_rule_file().
+    virtual ActionResult save_rule_file(std::string_view target_id, std::string_view text, std::string_view version) = 0;
 
     // Builds an immutable whole-batch preview for the selected target ids and
     // the supplied rule snippet snapshot. Any target-selection or snippet
@@ -1025,6 +1040,42 @@ public:
         return result;
     }
 
+    RuleFileContent load_rule_file(std::string_view target_id) override {
+        RuleFileContent file;
+        const RuleTarget* target = find_target(target_id);
+        if (target == nullptr) { file.message = u8"未找到规则目标文件"; return file; }
+        file.ok = true;
+        file.id = target->id;
+        file.name = target->display_name;
+        file.path = target->path;
+        file.editable = target->editable;
+        file.text = current_target_body(target->id);
+        file.exists = !file.text.empty();
+        file.version = ::agenttrace::sha256(file.text);
+        if (!file.editable) file.message = u8"此文件只读，仅供查看";
+        return file;
+    }
+
+    ActionResult save_rule_file(std::string_view target_id, std::string_view text, std::string_view version) override {
+        const RuleFileContent current = load_rule_file(target_id);
+        if (!current.ok || !current.editable) return {false, current.message};
+        if (current.version != version) return {false, u8"文件已被其他程序修改，没有覆盖"};
+        RollbackBatch batch;
+        batch.batch_id = next_token("batch");
+        batch.target_summary = current.name;
+        batch.time = u8"刚刚";
+        batch.before_bodies.emplace_back(current.id, current.text);
+        set_target_body(current.id, std::string(text));
+        pending_sync_.reset();
+        pending_restore_.reset();
+        last_batch_id_ = batch.batch_id;
+        sync_status_.stage = RuleSyncStage::applied;
+        sync_status_.last_target_name = batch.target_summary;
+        sync_status_.last_time = batch.time;
+        batches_[batch.batch_id] = std::move(batch);
+        return {true, u8"已保存 " + current.name + u8"，演示模式未写入真实磁盘"};
+    }
+
     RuleSyncPreview preview_rule_sync(const std::vector<std::string>& target_ids,
                                       const std::vector<RuleSnippet>& snippets) override {
         RuleSyncPreview preview;
@@ -1167,7 +1218,7 @@ public:
 
             RuleDiffPreview file_preview =
                 make_file_preview(*target, planned.before_body, planned.after_body);
-            file_preview.managed_block_note = u8"将恢复到上次同步前的完整文件内容（反向 Diff）";
+            file_preview.managed_block_note = u8"将恢复到上次写入前的完整文件内容（反向 Diff）";
             preview.added_lines += file_preview.added_lines;
             preview.removed_lines += file_preview.removed_lines;
             preview.files.push_back(std::move(file_preview));
@@ -1201,7 +1252,7 @@ public:
             }
         }
         for (const auto& file : plan.files) {
-            target_bodies_[file.target_id] = file.after_body;
+            set_target_body(file.target_id, file.after_body);
         }
         batches_.erase(plan.batch_id);
         last_batch_id_.clear();
@@ -1551,6 +1602,17 @@ private:
         const auto body_it = target_bodies_.find(target_id);
         if (body_it == target_bodies_.end()) return {};
         return body_it->second;
+    }
+
+    // A later sync must keep whatever stands outside the managed block now.
+    void set_target_body(const std::string& target_id, std::string body) {
+        const std::string begin = "<!-- agenttrace:rules:begin -->\n", end = "<!-- agenttrace:rules:end -->\n";
+        const auto first = body.find(begin), last = body.find(end);
+        if (first != std::string::npos && last != std::string::npos && last > first)
+            target_docs_[target_id] = TargetDoc{body.substr(0, first), body.substr(last + end.size())};
+        else if (!body.empty())
+            target_docs_[target_id] = TargetDoc{body + (body.back() == '\n' ? "" : "\n"), {}};
+        target_bodies_[target_id] = std::move(body);
     }
 
     RuleDiffPreview make_file_preview(const RuleTarget& target, const std::string& before,

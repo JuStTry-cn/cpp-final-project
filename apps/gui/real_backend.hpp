@@ -52,6 +52,8 @@ public:
     ActionResult set_rule_snippet_enabled(std::string_view, bool) override;
     std::vector<RuleTarget> list_rule_targets() override;
     ActionResult set_rule_target_selected(std::string_view, bool) override;
+    RuleFileContent load_rule_file(std::string_view) override;
+    ActionResult save_rule_file(std::string_view, std::string_view, std::string_view) override;
     RuleSyncPreview preview_rule_sync(const std::vector<std::string>&, const std::vector<RuleSnippet>&) override;
     ActionResult apply_rule_sync(std::string_view) override;
     RuleRestorePreview preview_restore_batch(std::string_view) override;

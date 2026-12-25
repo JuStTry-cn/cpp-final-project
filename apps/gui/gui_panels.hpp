@@ -31,6 +31,7 @@ public:
     bool prepare_diagnostic_smoke(int frame); // --smoke --demo only, before NewFrame()
     bool show_demo_view(std::string_view name); // --smoke --demo only, before the first draw()
     bool scanning() const noexcept;
+    bool has_unsaved_changes() const;
     bool stop_for_close();
 
 private:

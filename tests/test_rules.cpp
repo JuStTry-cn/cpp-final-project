@@ -145,6 +145,7 @@ protected:
         test("recovery external-edit pause + corrupt-backup refusal", &RuleSyncUnitTest::crash_conflict_and_corrupt_backup);
         test("partial temp crash recovery + non-standard callback failure", &RuleSyncUnitTest::partial_temp_recovery);
         test("explicit selection + sealed preview and expected plan tokens", &RuleSyncUnitTest::selected_targets_and_plan_tokens);
+        test("direct edit: line endings, authorization, restore", &RuleSyncUnitTest::direct_edit);
         test("Diff budgets + UTF-16/NUL + damaged marker refusal", &RuleSyncUnitTest::diff_budgets_and_encoding_refusal);
         test("whole-batch prebackup + foreign CREATE_NEW collision ownership", &RuleSyncUnitTest::whole_batch_backups_and_temp_ownership);
         test("temp hash/identity tamper + post-replace conflict evidence", &RuleSyncUnitTest::temp_tamper_and_actual_conflict_evidence);
@@ -172,6 +173,7 @@ private:
     void crash_conflict_and_corrupt_backup();
     void partial_temp_recovery();
     void selected_targets_and_plan_tokens();
+    void direct_edit();
     void diff_budgets_and_encoding_refusal();
     void whole_batch_backups_and_temp_ownership();
     void temp_tamper_and_actual_conflict_evidence();
@@ -579,6 +581,50 @@ void RuleSyncUnitTest::selected_targets_and_plan_tokens() {
     REQUIRE(!make_sync_plan(other, fragments).valid);
     other.selected_target_paths = std::vector<fs::path>{f.project / ".cursorrules"};
     rejects([&] { make_sync_plan(other, fragments); });
+}
+void RuleSyncUnitTest::direct_edit() {
+    const std::string bom = "\xef\xbb\xbf";
+    REQUIRE(editable_text(bom + "a\r\nb\n") == std::string("a\nb\n"));
+    REQUIRE(!editable_text("\xff\xfe") && !editable_text(std::string("a\0b", 3)) && !editable_text("\xc3"));
+    REQUIRE(merge_edited_text(bom + "a\r\nb\r\nc", "a\nX\nY\nc") == bom + "a\r\nX\r\nY\r\nc");
+    REQUIRE(merge_edited_text("a\nb\r\nc\n", "a\nb\nc\nd") == "a\nb\r\nc\nd"); // Mixed endings stay as they were.
+    REQUIRE(merge_edited_text("", "new\n") == "new\n" && merge_edited_text("a\r\n", "").empty());
+    std::mt19937 random(0x5eed);
+    const std::vector<std::string> pieces = {"a\n", "b\r\n", "\n", "\r\n", u8"中\r\n", "c"};
+    for (int trial = 0; trial < 400; ++trial) {
+        std::string original = trial % 3 ? "" : bom, edited;
+        for (auto i = random() % 9; i > 0; --i) original += pieces[random() % pieces.size()];
+        REQUIRE(merge_edited_text(original, *editable_text(original)) == original);
+        for (auto i = random() % 9; i > 0; --i) edited += *editable_text(pieces[random() % pieces.size()]);
+        REQUIRE(editable_text(merge_edited_text(original, edited)) == edited);
+    }
+
+    Fixture f; RuleSync engine(f.state);
+    const auto target = f.project / "AGENTS.md", other = f.project / "CLAUDE.md";
+    auto options = f.discovery; options.selected_target_paths = std::vector<fs::path>{target};
+    std::string large;
+    for (int i = 0; i < 3000; ++i) large += "rule " + std::to_string(i) + "\n"; // Beyond the minimal diff budget.
+    const auto plan = make_edit_plan(options, large);
+    REQUIRE(plan.valid && plan.files.size() == 1 && plan.files[0].hunks.size() == 1);
+    const auto applied = engine.apply(plan, confirmed());
+    REQUIRE(applied.success && read(target) == large && read(other) == f.second);
+    REQUIRE(make_edit_plan(options, large).files.empty());
+    const auto restore = engine.preview_restore_batch(applied.batch_id);
+    REQUIRE(restore.valid && restore.files.at(0).hunks.at(0).old_count == 3000);
+    REQUIRE(engine.restore_batch(applied.batch_id, restore, confirmed()).success && read(target) == f.first);
+
+    const auto stale = make_edit_plan(options, "mine\n");
+    write(target, "theirs\n");
+    REQUIRE(!engine.apply(stale, confirmed()).success && read(target) == "theirs\n");
+    REQUIRE(!engine.apply(make_edit_plan(options, "<!-- AGENTTRACE:BEGIN -->\n"), confirmed()).success && read(target) == "theirs\n");
+    options.selected_target_paths = std::vector<fs::path>{target, other};
+    REQUIRE(!make_edit_plan(options, "x").valid);
+    options.selected_target_paths = {};
+    REQUIRE(!make_edit_plan(options, "x").valid);
+    options.selected_target_paths = std::vector<fs::path>{f.project / "notes.md"};
+    rejects([&] { make_edit_plan(options, "x"); });
+    options.selected_target_paths = std::vector<fs::path>{target}; options.read_only_roots = {f.project};
+    REQUIRE(!make_edit_plan(options, "x").valid);
 }
 void RuleSyncUnitTest::diff_budgets_and_encoding_refusal() {
     DiffBudget budget;

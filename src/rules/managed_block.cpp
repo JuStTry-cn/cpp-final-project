@@ -78,6 +78,44 @@ bool at_line_end(std::string_view s, std::size_t p) {
     return p == s.size() || s[p] == '\n' || (s[p] == '\r' && p + 1 < s.size() && s[p + 1] == '\n');
 }
 }
+std::optional<std::string> editable_text(std::string_view bytes) {
+    if (!encoding_error(bytes).empty()) return {};
+    if (bytes.substr(0, 3) == "\xef\xbb\xbf") bytes.remove_prefix(3);
+    return lf_normalized(bytes);
+}
+std::string merge_edited_text(std::string_view original, std::string_view edited) {
+    std::string out;
+    if (original.substr(0, 3) == "\xef\xbb\xbf") { out = original.substr(0, 3); original.remove_prefix(3); }
+    const auto split = [](std::string_view s) {
+        std::vector<std::string_view> lines; // Each line keeps its terminator.
+        while (!s.empty()) {
+            const auto lf = s.find('\n');
+            const auto size = lf == std::string_view::npos ? s.size() : lf + 1;
+            lines.push_back(s.substr(0, size)); s.remove_prefix(size);
+        }
+        return lines;
+    };
+    const auto crlf = [](std::string_view line) { return line.size() > 1 && line.substr(line.size() - 2) == "\r\n"; };
+    const auto same = [&](std::string_view old_line, std::string_view new_line) {
+        if (!crlf(old_line)) return old_line == new_line;
+        return old_line.size() == new_line.size() + 1 && new_line.back() == '\n' &&
+            old_line.substr(0, old_line.size() - 2) == new_line.substr(0, new_line.size() - 1);
+    };
+    const auto before = split(original), after = split(edited);
+    const bool file_crlf = !before.empty() && crlf(before.front());
+    std::size_t head = 0, tail = 0;
+    const auto shorter = std::min(before.size(), after.size());
+    while (head < shorter && same(before[head], after[head])) ++head;
+    while (tail < shorter - head && same(before[before.size() - 1 - tail], after[after.size() - 1 - tail])) ++tail;
+    for (std::size_t i = 0; i < head; ++i) out += before[i];
+    for (std::size_t i = head; i < after.size() - tail; ++i) {
+        const auto line = after[i];
+        if (file_crlf && line.back() == '\n') out.append(line.substr(0, line.size() - 1)).append("\r\n");
+        else out += line;
+    }
+    for (std::size_t i = before.size() - tail; i < before.size(); ++i) out += before[i];
+    return out;
+}
 std::string compose_rules(const std::vector<RuleFragment>& fragments) {
     auto sorted = fragments;
     std::stable_sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {

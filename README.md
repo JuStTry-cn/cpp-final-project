@@ -23,6 +23,7 @@ AgentTrace 是一个 C++17 课程项目，提供 Windows 中文桌面程序和 L
 - **五种文件证据**：写入成功、写入失败、仅读取、仅提及、结果未知。只有工具调用配对到明确的成功返回，才算写入成功。文件现在是否在磁盘上单独显示。
 - **脱敏导出**：先预览、再保存为 Markdown，保存的内容与预览完全一致。只创建新文件，不覆盖已有文件，也不写进会话、工作区或规则目录。
 - **规则同步（RuleSync）**：只改文件里的受管区块。写入前整批备份，写入时核对哈希，中途出错会还原，之后也能回滚。
+- **直接编辑规则文件**：点一个目标文件就能查看和修改全文，带行号和 Markdown 着色。保存前自动备份，文件被其他程序改过时拒绝覆盖。
 - **桌面界面**：浅色和深色主题，扫描在后台进行并可随时取消，支持高分屏缩放。
 
 ### 支持的 Agent
@@ -95,7 +96,8 @@ Windows 程序静态链接 C/C++ 运行库，打包脚本会检查它只依赖�
 | `StreamUnitTest` | `core_stream` | 压缩日志、并行扫描、增量导入、并发提交 |
 | `ExportUnitTest` | `core_export` | 脱敏、预览与导出保护 |
 | `PersistenceUnitTest` | `core_persistence` | 重新打开、中断恢复、数据库校验 |
-| `GuiBackendUnitTest` | `core_persistence` | 桌面程序后端：授权、后台扫描、规则同步、设置 |
+| `GuiBackendUnitTest` | `core_persistence` | 桌面程序后端：授权、后台扫描、规则同步、规则文件编辑、设置 |
+| `EditorUnitTest` | `editor` | 规则编辑器：输入、撤销、翻页、滚动、只读、大文件 |
 | `RuleSyncUnitTest` | `rules` | 差异算法、受管区块、事务、崩溃恢复、NTFS 行为 |
 
 测试程序可以独立运行，不依赖 CTest：

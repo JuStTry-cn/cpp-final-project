@@ -10,6 +10,7 @@ void add_basic_tests(TestRunner& runner);
 void add_core_tests(TestRunner& runner);
 void add_gui_backend_tests(TestRunner& runner);
 void add_rule_tests(TestRunner& runner);
+void add_editor_tests(TestRunner& runner);
 #ifdef _WIN32
 void run_rule_crash_child();
 #endif
@@ -34,6 +35,7 @@ int main(int argc, char** argv) {
         add_core_tests(runner);
         add_gui_backend_tests(runner);
         add_rule_tests(runner);
+        add_editor_tests(runner);
         if (filter == "--list") {
             runner.list();
             return 0;

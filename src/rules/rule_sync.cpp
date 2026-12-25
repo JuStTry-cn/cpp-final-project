@@ -473,13 +473,31 @@ void seal(SyncPlan& plan) { plan.plan_sha256 = fingerprint(plan); plan.plan_toke
 bool authorized(const fs::path& p, const std::vector<fs::path>& paths) {
     return std::any_of(paths.begin(), paths.end(), [&](const auto& selected) { return same_path(p, selected); });
 }
+// Shown when an edit is too large for a minimal diff: everything out, everything in.
+std::vector<DiffHunk> whole_file_diff(std::string_view before, std::string_view after) {
+    DiffHunk hunk;
+    const auto add = [&](std::string_view text, DiffKind kind, std::size_t& count) {
+        while (!text.empty()) {
+            const auto lf = text.find('\n');
+            const bool ended = lf != std::string_view::npos;
+            const auto line = text.substr(0, lf);
+            ++count;
+            hunk.lines.push_back({kind, std::string(line), kind == DiffKind::Delete ? count : 0, kind == DiffKind::Insert ? count : 0, ended});
+            text.remove_prefix(line.size() + (ended ? 1 : 0));
+        }
+    };
+    add(before, DiffKind::Delete, hunk.old_count); add(after, DiffKind::Insert, hunk.new_count);
+    hunk.old_start = hunk.old_count ? 1 : 0; hunk.new_start = hunk.new_count ? 1 : 0;
+    return {hunk};
+}
 FileChange change(const fs::path& p, const Snapshot& before, bool after_exists,
-                  const std::string& after, const std::string& diagnostic, const DiffBudget& budget = {}) {
+                  const std::string& after, const std::string& diagnostic, const DiffBudget& budget = {}, bool any_size = false) {
     FileChange file;
     file.path = absolute_path(p); file.before_exists = before.exists; file.after_exists = after_exists;
     file.before_bytes = before.bytes; file.after_bytes = after;
     file.before_sha256 = before.hash; file.after_sha256 = agenttrace::sha256(after);
-    file.hunks = myers_diff(before.bytes, after, 3, budget);
+    try { file.hunks = myers_diff(before.bytes, after, 3, budget); }
+    catch (const DiffBudgetExceeded&) { if (!any_size) throw; file.hunks = whole_file_diff(before.bytes, after); }
     file.diff = unified_diff(file.hunks, before.exists ? "a/" + path_text(p) : "/dev/null",
                              after_exists ? "b/" + path_text(p) : "/dev/null");
     if (file.diff.empty() && before.exists != after_exists)
@@ -798,13 +816,14 @@ std::vector<RuleFile> discover_rules(const DiscoveryOptions& options, const std:
     }
     return result;
 }
-SyncPlan make_sync_plan(const DiscoveryOptions& options, const std::vector<RuleFragment>& fragments) {
-    SyncPlan plan; plan.read_only_roots = options.read_only_roots;
+namespace {
+// Records the selected targets in the plan and rejects any that may not be written.
+std::vector<RuleFile> authorize_targets(SyncPlan& plan, const DiscoveryOptions& options, const std::vector<RuleFragment>& fragments) {
+    plan.read_only_roots = options.read_only_roots;
     if (!options.selected_target_paths) {
         plan.valid = false; plan.diagnostics.push_back("explicit selected_target_paths are required; no targets are authorized");
-        seal(plan); return plan;
+        return {};
     }
-    const auto canonical = compose_rules(fragments);
     for (const auto& p : *options.selected_target_paths) {
         if (!p.is_absolute() || !allowed_target(p)) throw Conflict("selected target is not an absolute whitelisted rule path");
         const auto path = absolute_path(p);
@@ -818,6 +837,25 @@ SyncPlan make_sync_plan(const DiscoveryOptions& options, const std::vector<RuleF
             plan.valid = false; plan.diagnostics.push_back("selected target is not authorized by discovery/root protections: " + path_text(p));
         }
     }
+    return discovered;
+}
+}
+SyncPlan make_edit_plan(const DiscoveryOptions& options, const std::string& after_bytes) {
+    SyncPlan plan;
+    const auto discovered = authorize_targets(plan, options, {});
+    if (plan.valid && plan.authorized_target_paths.size() != 1) { plan.valid = false; plan.diagnostics.push_back("an edit needs exactly one target"); }
+    if (plan.valid) {
+        const auto before = snapshot(plan.authorized_target_paths.front());
+        if (!before.exists || before.bytes != after_bytes)
+            plan.files.push_back(change(plan.authorized_target_paths.front(), before, true, after_bytes, "direct edit", options.diff_budget, true));
+    }
+    seal(plan); return plan;
+}
+SyncPlan make_sync_plan(const DiscoveryOptions& options, const std::vector<RuleFragment>& fragments) {
+    SyncPlan plan;
+    const auto discovered = authorize_targets(plan, options, fragments);
+    if (!options.selected_target_paths) { seal(plan); return plan; }
+    const auto canonical = compose_rules(fragments);
     for (const auto& f : discovered) {
         if (f.status == DriftStatus::MalformedMarker) {
             plan.valid = false; plan.diagnostics.push_back(path_text(f.path) + ": " + f.diagnostic); continue;
@@ -1018,7 +1056,7 @@ SyncPlan RuleSync::preview_restore_batch(const std::string& batch_id) const {
             if (!matches(current, e, "after")) throw Conflict("manual restore SHA-256 conflict: " + path_text(p));
             const auto original = backup_bytes(batch, e);
             plan.authorized_target_paths.push_back(p);
-            plan.files.push_back(change(p, current, e.at("before_exists").get<bool>(), original, "restore original bytes from batch " + batch_id));
+            plan.files.push_back(change(p, current, e.at("before_exists").get<bool>(), original, "restore original bytes from batch " + batch_id, {}, true));
         }
     } catch (const std::exception& e) { plan.valid = false; plan.diagnostics.push_back(e.what()); }
     seal(plan); return plan;
