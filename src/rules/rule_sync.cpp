@@ -143,11 +143,35 @@ fs::path resolved_path(const fs::path& input) {
     for (auto it = suffix.rbegin(); it != suffix.rend(); ++it) final /= *it;
     return absolute_path(final);
 }
+// A read-only root may itself have become a link after its data moved to another
+// drive. Follow it, so that the real location is protected as well.
+fs::path protected_location(const fs::path& root) {
+#ifdef _WIN32
+    const HANDLE h = CreateFileW(absolute_path(root).c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        std::vector<wchar_t> name(32768);
+        const DWORD size = GetFinalPathNameByHandleW(h, name.data(), static_cast<DWORD>(name.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        const auto error = GetLastError(); CloseHandle(h);
+        if (!size || size >= name.size()) { SetLastError(error); os_error("resolve read-only root"); }
+        const std::wstring native(name.data(), size);
+        // A network target cannot contain a rule target: those are native drive paths only.
+        if (native.rfind(L"\\\\?\\UNC\\", 0) == 0) return absolute_path(root);
+        return absolute_path(fs::path(native.rfind(L"\\\\?\\", 0) == 0 ? native.substr(4) : native));
+    }
+    const auto error = GetLastError();
+    // A missing directory or a dangling link has no real location to protect.
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return absolute_path(root);
+    SetLastError(error); os_error("open read-only root");
+#else
+    return resolved_path(root);
+#endif
+}
 void protect(const fs::path& p, const std::vector<fs::path>& roots) {
     no_links(p);
     const auto final = resolved_path(p);
     for (const auto& root : roots)
-        if (within(p, root) || within(final, resolved_path(root)))
+        if (within(p, root) || within(final, protected_location(root)))
             throw Conflict("write forbidden in read-only source tree: " + path_text(p));
 }
 std::string identity(const fs::path& p) {
@@ -757,7 +781,7 @@ std::vector<RuleFile> discover_rules(const DiscoveryOptions& options, const std:
             const auto s = snapshot(path); file.exists = s.exists; file.bytes = s.bytes; file.current_sha256 = s.hash;
             const auto block = inspect_managed_block(s.bytes); file.managed = block.state == MarkerState::Valid;
             for (const auto& ro : options.read_only_roots)
-                if (within(path, ro) || within(resolved_path(path), resolved_path(ro))) file.writable = false;
+                if (within(path, ro) || within(resolved_path(path), protected_location(ro))) file.writable = false;
             if (!file.writable) {
                 file.status = DriftStatus::ReadOnlyDiscovered;
                 file.diagnostic = "discovered for read-only display; not an automatic write target";

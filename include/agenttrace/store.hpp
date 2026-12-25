@@ -64,6 +64,7 @@ public:
     std::optional<SessionRecord> session(std::string_view id) const;
     std::vector<TurnRecord> turns(std::string_view session_id) const;
     std::vector<EventRecord> events(std::string_view session_id) const;
+    std::optional<EventRecord> event(std::string_view event_id) const;
     std::vector<FileRecord> files(std::string_view session_id = {},std::string_view file_key = {}) const;
     // Index metadata only; no disk probes during session-card rendering.
     std::map<RecordId,std::string> artifact_previews() const;

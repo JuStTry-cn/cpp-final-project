@@ -53,7 +53,7 @@ bool drive_path(std::string_view p) {
 }
 std::string uri_path(std::string_view path) {
     if(path.rfind("file:///",0)!=0)return std::string(path);
-    path.remove_prefix(7);if(drive_path(path.substr(1)))path.remove_prefix(1);
+    path.remove_prefix(7);
     std::string out;
     for(std::size_t i=0;i<path.size();++i) {
         if(path[i]=='%'&&i+2<path.size()) {
@@ -63,7 +63,27 @@ std::string uri_path(std::string_view path) {
         }
         out+=path[i];
     }
+    // Decode first: some tools write the drive as file:///c%3A/.
+    if(drive_path(std::string_view(out).substr(1)))out.erase(0,1);
     return out;
+}
+// Drops the location from a.cpp:42, a.cpp:42:7, a.cpp:42-50, a.cpp#L10 and a.cpp#L10-L20.
+std::string_view without_location(std::string_view token) {
+    auto end=token.size();
+    const auto digits=[&](std::size_t from){while(from&&token[from-1]>='0'&&token[from-1]<='9')--from;return from;};
+    const auto hash=token.rfind("#L");
+    if(hash!=token.npos&&hash+2<token.size()&&token[hash+2]>='0'&&token[hash+2]<='9'&&
+       token.find_first_not_of("0123456789LC-",hash+2)==token.npos)end=hash;
+    else for(int part=0;part<2;++part) {
+        auto start=digits(end);
+        if(start<end&&start&&token[start-1]=='-')if(const auto first=digits(start-1);first<start-1)start=first;
+        if(start==end||!start||token[start-1]!=':')break;
+        end=start-1;
+    }
+    const auto path=token.substr(0,end);
+    // Keep names made of digits, such as the time in /logs/12:30.
+    const auto slash=path.find_last_of("/\\");const auto name=slash==path.npos?path:path.substr(slash+1);
+    return std::any_of(name.begin(),name.end(),[](unsigned char c){return c>=128||std::isalpha(c);})?path:token;
 }
 bool base64_segment(std::string_view part) {
     if(part.size()<=32)return false;
@@ -112,6 +132,7 @@ void scan_paths(std::string_view text,std::set<std::string>& out,bool tool) {
             }
             while(!token.empty()&&(token.back()=='.'||token.back()==':'))token.remove_suffix(1);
         }
+        token=without_location(token);
         if(token.empty()||token=="/"||token.size()>4096)return;
         auto p=uri_path(token);
         if(encoded_media(p))return;
@@ -185,7 +206,7 @@ std::vector<std::string> call_paths(const EventRecord& e) {
     try {
         const auto args=tool_json(e.arguments);
         if(args.is_object()) {
-            for(const auto* key:{"path","file_path","image_path","notebook_path","filepath","filename","target_file","file","Path","AbsolutePath","TargetFile"})
+            for(const auto* key:{"path","file_path","filePath","absolute_path","image_path","notebook_path","filepath","filename","target_file","file","Path","AbsolutePath","TargetFile"})
                 if(args.contains(key)&&args[key].is_string())targets.insert(args[key].get<std::string>());
             if(basename_tool(e.tool_name)=="apply_patch")for(const auto* key:{"patch","input"})
                 if(args.contains(key)&&args[key].is_string())patch=args[key].get<std::string>();
@@ -411,7 +432,8 @@ void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes,co
     auto add=[&](const EventRecord& e,const std::string& path,EvidenceState state,bool candidate,const std::string& reason,bool infer_folder=true) {
         check_scan_stop(stop_flag);
         try {
-            if(path.empty()||path.size()>4096||path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789")==path.npos)return;
+            // In prose OUTPUT_DIR is a placeholder, but a tool argument can name LICENSE.
+            if(path.empty()||path.size()>4096||(e.role!="tool_call"&&path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789")==path.npos))return;
             auto f=describe_file(uri_path(path),e.cwd.empty()?bases[e.session_id]:fs::u8path(e.cwd));
             if(f.domain==PathDomain::posix&&f.normalized_path.find('/',1)==std::string::npos&&e.role!="tool_call")return;
             if(!files.count(f.key)){refresh_existence(f,{},b.existence_roots);files[f.key]=f;}

@@ -532,6 +532,15 @@ void test_diff_budgets_and_encoding_refusal() {
         RULE_CHECK(inspect_managed_block(broken).state == MarkerState::Malformed);
         RULE_CHECK(!update_managed_block(broken, "safe").writable);
     }
+    // Ordinary prose, generics and comments are not damaged markers.
+    for (const std::string text : {"Return `List<AgentTask>` from the scheduler.", "See <AgentTool> docs", "if agentTokens < 5",
+                                   "<!-- agent -->", "<!-- agents and tools -->", "AgentTrace: a local tool", "x < 5 in agent traces"}) {
+        RULE_CHECK(inspect_managed_block(text).state == MarkerState::Absent);
+        const auto update = update_managed_block(text + "\n", text);
+        RULE_CHECK(update.writable && update_managed_block(update.bytes, text).bytes == update.bytes);
+    }
+    RULE_CHECK(compose_rules({{"a", "Keep x < 5.", 0}, {"b", "Prefer AgentTask objects. <!-- note -->", 1}}).find("AgentTask") != std::string::npos);
+    rejects([] { compose_rules({{"x", "ok\n<!-- AGENTTRACE:BEGN -->"}}); });
     const auto h = myers_diff("one\n", "two\n");
     RULE_CHECK(unified_diff(h, "old", "new") == unified_diff("one\n", "two\n", "old", "new"));
 }

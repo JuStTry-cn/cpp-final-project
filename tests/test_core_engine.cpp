@@ -45,6 +45,8 @@ void regression_final_review();
 void regression_redaction();
 void regression_result_status();
 void regression_interrupted_checkpoint();
+void regression_path_forms();
+void regression_qoder_bad_rows();
 void regression_agent_families();
 void regression_migrated_container();
 void regression_partial_scan();
@@ -690,6 +692,7 @@ void regression_qoder() {
 }
 void test_core_adapters() {
     regression_qoder();
+    regression_qoder_bad_rows();
     regression_adapters();
     regression_agent_families();
     regression_antigravity();
@@ -897,6 +900,7 @@ void test_core_evidence() {
     }
     regression_native_artifacts();
     regression_result_status();
+    regression_path_forms();
     regression_evidence();
     Temp temp;Store s(temp.path/"evidence.sqlite3");import_source(s,fixtures()/"desktop","desktop");
     const auto rows=s.trace("/synthetic/course/report.md");
@@ -1727,6 +1731,57 @@ void regression_stream() {
     REQUIRE(scalar(raw,"SELECT count(*) FROM diagnostics WHERE message='RECORD_INCOMPLETE_DEFERRED'")=="1");sqlite3_close(raw);
     // Truncation to empty cannot keep the previous active session.
     write(file,"");const auto rebuilt=import_source(store,file,"cli");REQUIRE(rebuilt.rebuilt&&store.sessions_for_source(source_id).empty());
+}
+void regression_path_forms() {
+    Temp temp;Store store(temp.path/"state/index.sqlite3");const auto file=temp.path/"logs/paths.jsonl";
+    write(file,R"LOG({"session_id":"paths","cwd":"C:/synthetic","role":"user","content":"go"}
+{"type":"function_call","call_id":"camel","name":"write_to_file","arguments":{"filePath":"C:/synthetic/camel.txt"}}
+{"type":"function_call_output","call_id":"camel","success":true,"output":"ok"}
+{"type":"function_call","call_id":"gemini","name":"write_file","arguments":{"absolute_path":"C:/synthetic/gemini.txt"}}
+{"type":"function_call_output","call_id":"gemini","success":true,"output":"ok"}
+{"type":"custom_tool_call","name":"apply_patch","call_id":"patch","input":"*** Begin Patch\n*** Add File: LICENSE\n+x\n*** End Patch"}
+{"type":"custom_tool_call_output","call_id":"patch","output":"Success. Updated the following files:\nA LICENSE"}
+{"role":"assistant","content":"See C:/synthetic/src/a.cpp:42, C:/synthetic/src/b.cpp:10:5, C:/synthetic/src/c.cpp:7-9, `C:/synthetic/src/d.cpp#L10-L20`, src/e.cpp:3 and file:///c%3A/synthetic/my%20shot.png with OUTPUT_DIR. Log /logs/12:30 stays."}
+)LOG");
+    import_source(store,file,"cli");
+    for(const auto* path:{"C:/synthetic/camel.txt","C:/synthetic/gemini.txt","C:/synthetic/LICENSE"}) {
+        const auto rows=store.trace(path);
+        if(rows.size()!=1||rows.front().state!=EvidenceState::WriteSucceeded)throw std::runtime_error(std::string("Written path lost: ")+path);
+    }
+    for(const auto* path:{"C:/synthetic/src/a.cpp","C:/synthetic/src/b.cpp","C:/synthetic/src/c.cpp","C:/synthetic/src/d.cpp","C:/synthetic/src/e.cpp","C:/synthetic/my shot.png","/logs/12:30"})
+        if(store.trace(path).size()!=1)throw std::runtime_error(std::string("Mentioned path lost: ")+path);
+    for(const auto& f:store.files())if(f.normalized_path!="/logs/12:30")
+        REQUIRE(f.normalized_path.find(':',2)==std::string::npos&&f.normalized_path.find('#')==std::string::npos&&f.normalized_path.find("OUTPUT_DIR")==std::string::npos);
+    // The evidence view reads one event, and a turn holds only its own events.
+    const auto row=store.trace("C:/synthetic/camel.txt").front();const auto event=store.event(row.event_id);
+    REQUIRE(event&&event->call_id=="camel"&&event->tool_name=="write_to_file"&&!store.event("missing"));
+    const auto all=store.events(row.session_id);const auto detail=store.get_turn_detail(row.turn_id);REQUIRE(detail);
+    std::vector<std::string> expected,actual;
+    for(const auto& e:all)if(e.turn_id==row.turn_id)expected.push_back(e.id);
+    for(const auto& e:detail->events)actual.push_back(e.id);
+    REQUIRE(expected==actual&&detail->source_paths.size()==1);
+    std::cout<<"PASS path forms: filePath, all-caps names, line references, encoded drive letters\n";
+}
+void regression_qoder_bad_rows() {
+    Temp temp;const auto file=temp.path/"Qoder_data/main.sqlite";fs::create_directories(file.parent_path());
+    sqlite3* handle=nullptr;REQUIRE(sqlite3_open(file.u8string().c_str(),&handle)==SQLITE_OK);
+    std::string big,wide;for(int i=0;i<1500;++i)big+=u8"长";for(int i=0;i<5000;++i)wide+='x';
+    const auto sql=std::string(R"(CREATE TABLE workspaces(workspace_id TEXT, name TEXT, root_paths_json TEXT, deleted_at INTEGER);
+        CREATE TABLE chat_sessions(session_id TEXT, title TEXT, cwd TEXT, workspace_id TEXT, git_branch TEXT,created_at INTEGER,updated_at INTEGER,deleted_at INTEGER);
+        CREATE TABLE chat_session_messages(session_id TEXT, message_id TEXT,turn_id TEXT,sequence INTEGER,role TEXT,status TEXT,created_at INTEGER,payload_json TEXT);
+        INSERT INTO workspaces VALUES('broken','Broken','["C:/unterminated',NULL),('good','Good','["C:/synthetic"]',NULL);
+        INSERT INTO chat_sessions VALUES('good','正常',NULL,'good','main',1,NULL,NULL),('long',')")+big+R"(',NULL,'broken','main',1,NULL,NULL),
+          ('oversized','x',')"+wide+R"(','good','main',1,NULL,NULL),('','no id',NULL,'good','main',1,NULL,NULL),('good','duplicate',NULL,'good','main',1,NULL,NULL);
+        INSERT INTO chat_session_messages VALUES('good','a','t',1,'user','completed',1,'{"parts":[{"type":"text","text":"保留的问题"}]}'),
+          ('long','b','t',1,'user','completed',1,'{"parts":[{"type":"text","text":"另一问题"}]}'),
+          ('oversized','c','t',1,'user','completed',1,'{"parts":[{"type":"text","text":"skipped"}]}');)";
+    REQUIRE(sqlite3_exec(handle,sql.c_str(),nullptr,nullptr,nullptr)==SQLITE_OK);sqlite3_close(handle);
+    ReadOptions options;options.authorized_root=file.parent_path();
+    Store store(temp.path/"state/index.sqlite3");const auto report=import_source(store,file,"qoder_sqlite",options);
+    REQUIRE(store.stats().sessions==2&&report.diagnostics.size()==4);
+    REQUIRE(store.turns(native(store,"good").id).front().user_text==u8"保留的问题"&&native(store,"good").title==u8"正常");
+    const auto title=native(store,"long").title;REQUIRE(!title.empty()&&title.size()%3==0&&big.compare(0,title.size(),title)==0);
+    std::cout<<"PASS Qoder bad rows: long title, broken workspace, oversized, empty and duplicate sessions do not block the rest\n";
 }
 void regression_redaction() {
     // Every credential contains FAKE. Nothing else may be needed to recognise a leak.

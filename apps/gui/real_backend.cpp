@@ -104,6 +104,11 @@ std::string joined(const std::vector<std::string>& values) {
     std::string text; for (const auto& value : values) { if (!text.empty()) text += "\n"; text += value; } return text;
 }
 bool same_path(const fs::path& a, const fs::path& b) { return path_within(a, b) && path_within(b, a); }
+// A saved directory can later become a link, for example when its data moves to
+// another drive. It stays in the settings, but nothing reads or writes through it.
+bool reachable(const fs::path& path) {
+    try { validate_no_links(path, true); return true; } catch (const std::exception&) { return false; }
+}
 AgentProbeRoots environment_probe_roots() {
     AgentProbeRoots roots;
 #ifdef _WIN32
@@ -156,6 +161,8 @@ struct RealGuiBackend::Impl {
     std::vector<fs::path> source_roots() const {
         auto roots=store->protected_roots();
         roots.source_roots.insert(roots.source_roots.end(),roots.workspace_roots.begin(),roots.workspace_roots.end());
+        // The store may not know an unreachable directory; keep it write-protected here.
+        roots.source_roots.insert(roots.source_roots.end(),authorized.begin(),authorized.end());
         return roots.source_roots;
     }
     void invalidate() { plans.clear(); restores.clear(); status.stage = RuleSyncStage::idle; }
@@ -176,12 +183,14 @@ struct RealGuiBackend::Impl {
     }
     void open(ProtectedRoots roots = {}) {
         roots = effective(std::move(roots)); validate_state_path(database, roots);
+        auto& sources = roots.source_roots;
+        sources.erase(std::remove_if(sources.begin(), sources.end(), [](const auto& p) { return !reachable(p); }), sources.end());
         auto next = std::make_unique<Store>(database, roots); store = std::move(next);
     }
     rr::RuleSync engine() const { return rr::RuleSync(state / "rules", source_roots()); }
     rr::DiscoveryOptions discovery() const {
         rr::DiscoveryOptions o; o.read_only_roots = source_roots();
-        for (const auto& item : rule_roots) (item.second == RuleScope::global ? o.global_roots : o.project_roots).push_back(item.first);
+        for (const auto& item : rule_roots) if (reachable(item.first)) (item.second == RuleScope::global ? o.global_roots : o.project_roots).push_back(item.first);
         return o;
     }
     std::vector<rr::RuleFragment> fragments(const std::vector<RuleSnippet>& values) const {
@@ -324,17 +333,17 @@ RealGuiBackend::RealGuiBackend(fs::path state, ProtectedRoots roots, std::option
         impl_->auto_workspaces=j.contains("auto_authorize_workspaces")&&j["auto_authorize_workspaces"]==true;
         if(j.contains("theme")&&j["theme"].is_string()&&(j["theme"]=="dark"||j["theme"]=="light"))impl_->theme=j["theme"];
         for (const auto& p : j.at("authorized")) {
-            auto root = fs::u8path(p.get<std::string>());validate_no_links(root,true);
+            auto root = fs::u8path(p.get<std::string>());
             if(std::none_of(impl_->authorized.begin(),impl_->authorized.end(),[&](const auto& r){return same_path(root,r);}))
                 impl_->authorized.push_back(root);
         }
         if (j.contains("inputs")) for (const auto& p : j.at("inputs")) {
-            auto input = fs::u8path(p.get<std::string>()); validate_no_links(input, true);
+            auto input = fs::u8path(p.get<std::string>());
             if (std::none_of(impl_->authorized.begin(), impl_->authorized.end(), [&](const auto& root) { return path_within(input, root); }))
                 throw std::invalid_argument("RESCAN_INPUT_OUTSIDE_AUTHORIZATION");
             impl_->rescan_paths.push_back(input);
         }
-        for (const auto& r : j.at("rule_roots")) { auto root = fs::u8path(r.at("path").get<std::string>()); validate_no_links(root, true); impl_->rule_roots.emplace_back(root, r.at("global").get<bool>() ? RuleScope::global : RuleScope::project); }
+        for (const auto& r : j.at("rule_roots")) { auto root = fs::u8path(r.at("path").get<std::string>()); impl_->rule_roots.emplace_back(root, r.at("global").get<bool>() ? RuleScope::global : RuleScope::project); }
         for (const auto& s : j.at("snippets")) impl_->snippets.push_back({s.at("id"), s.at("title"), s.at("body"), s.at("enabled")});
         impl_->status.last_batch_id = j.value("last_batch_id", std::string());
     } else impl_->snippets = {{"cpp17", u8"工程规范", "Use C++17. Preserve user-authored content outside managed blocks.\n", true},
@@ -368,6 +377,7 @@ std::vector<AgentSourceInfo> RealGuiBackend::list_authorized_sources() {
     for(const auto& root:impl_->authorized) {
         auto name=root.filename().u8string();
         if(name.empty())name=root.root_path().u8string();
+        if(!reachable(root))name+=u8"（已变为链接，未扫描）";
         out.push_back({AgentSourceKind::manual_import,std::move(name),root.u8string(),0});
     }
     return out;
@@ -794,9 +804,7 @@ FileEvidence RealGuiBackend::load_file_evidence(std::string_view key,std::string
                 event.agent_name=canonical_agent(s->agent);view.project_id=s->project_id;
                 if(sources.count(s->source_id))event.source_kind=source_kind(sources.at(s->source_id).kind);
             }
-            if(const auto detail=impl_->store->get_turn_detail(e.turn_id))for(const auto& raw:detail->events)if(raw.id==e.event_id) {
-                event.timestamp=raw.timestamp;event.tool_name=raw.tool_name;
-            }
+            if(const auto raw=impl_->store->event(e.event_id)) {event.timestamp=raw->timestamp;event.tool_name=raw->tool_name;}
             event.summary=e.reason+(e.candidate_deliverable?" [CandidateDeliverable]":"")+
                 "\n"+e.source_path+":"+std::to_string(e.source_offset)+e.json_pointer+"; call_id="+e.call_id;
             view.timeline.push_back(std::move(event));
@@ -877,7 +885,14 @@ ActionResult RealGuiBackend::set_rule_snippet_enabled(std::string_view id,bool e
 }
 std::vector<RuleTarget> RealGuiBackend::list_rule_targets() {
     const auto fragments=impl_->fragments(impl_->snippets);auto options=impl_->discovery();
+    std::vector<RuleTarget> out;
     for(const auto& root:impl_->rule_roots) {
+        if(!reachable(root.first)) {
+            RuleTarget target;target.id=stable_id("rule-root",root.first.u8string());target.path=root.first.u8string();
+            target.display_name=root.first.filename().u8string();target.scope=root.second;target.editable=false;
+            target.drift=RuleDriftStatus::unsupported;target.format_label=u8"目录已变为链接，已跳过";
+            target.managed_block_note=target.format_label;out.push_back(std::move(target));continue;
+        }
         const auto collect=[&](const fs::path& relative_dir,std::vector<fs::path>& selected) {
             const auto directory=root.first/relative_dir;validate_no_links(directory,true);
             std::error_code ec;
@@ -891,7 +906,6 @@ std::vector<RuleTarget> RealGuiBackend::list_rule_targets() {
         collect(".clinerules",options.selected_clinerules);
         collect(".qoder/rules",options.selected_qoder_rules);
     }
-    std::vector<RuleTarget> out;
     for(const auto& file:rr::discover_rules(options,fragments)) {
         RuleTarget target;target.id=stable_id("rule",file.path.u8string());target.path=file.path.u8string();
         target.display_name=file.path.filename().u8string();target.project_name=file.path.parent_path().filename().u8string();

@@ -989,32 +989,48 @@ void qoder_message(Parser& parser,const J& meta,std::uint64_t rowid,const std::s
 void qoder_rows(const sqlite_source::Snapshot& db,Parser& parser,bool workspaces) {
     using sqlite_source::Rows;
     auto& b=parser.b;auto& budget=parser.budget;const auto& o=parser.o;
+    const auto diagnose=[&](sqlite3_int64 rowid,std::string issue) {
+        if(b.diagnostics.size()>=10000)throw SourceLimit("SOURCE_DIAGNOSTIC_BUDGET_EXCEEDED");
+        budget.account(b.source.path.size()+issue.size());
+        b.diagnostics.push_back({b.source.path,std::move(issue),std::uint64_t(rowid)});
+    };
     struct Workspace {std::string name,root;};
     std::map<std::string,Workspace> roots;
     if(workspaces) {
-        Rows ws(db,"SELECT workspace_id,name,root_paths_json FROM workspaces WHERE deleted_at IS NULL");
+        // Titles and names are only shown, so 1024 characters (at most 4096 bytes) are enough.
+        Rows ws(db,"SELECT workspace_id,substr(name,1,1024),root_paths_json FROM workspaces WHERE deleted_at IS NULL");
         while(ws.next()) {
             check_scan_stop(o.stop_flag);
             if(roots.size()>=max_source_events)throw SourceLimit("SOURCE_EVENT_BUDGET_EXCEEDED");
-            const auto id=ws.text(0),name=ws.text(1),paths=ws.text(2,max_jsonl_record_bytes);
-            budget.account(id.size()+name.size());
-            std::string root;
-            if(!paths.empty()) {
-                const auto value=bounded_json(paths,budget,o.stop_flag);
-                if(value.is_array()&&!value.empty()&&value[0].is_string())root=value[0].get<std::string>();
-            }
-            roots.emplace(id,Workspace{name,root});
+            std::string id,name,root;
+            try {
+                id=ws.text(0);name=ws.text(1);budget.account(id.size()+name.size());
+                const auto paths=ws.text(2,max_jsonl_record_bytes);
+                if(!paths.empty()) {
+                    const auto value=bounded_json(paths,budget,o.stop_flag);
+                    if(value.is_array()&&!value.empty()&&value[0].is_string())root=value[0].get<std::string>();
+                }
+            } catch(const SourceLimit&){throw;}
+              catch(const sqlite_source::FieldTooLarge&){diagnose(0,"RECORD_OVERSIZED: Qoder workspace field");}
+              catch(const ParseLimit&){diagnose(0,"JSON_DOCUMENT_INVALID: Qoder workspace paths");}
+              catch(const std::invalid_argument&){diagnose(0,"JSON_DOCUMENT_INVALID: Qoder workspace paths");}
+            if(!id.empty())roots.emplace(std::move(id),Workspace{std::move(name),std::move(root)});
         }
     }
     std::map<std::string,std::size_t> active;
     std::vector<sqlite3_int64> created;
-    Rows sessions(db,"SELECT session_id,title,cwd,git_branch,created_at,workspace_id FROM chat_sessions WHERE deleted_at IS NULL");
+    Rows sessions(db,"SELECT session_id,substr(title,1,1024),cwd,git_branch,created_at,workspace_id FROM chat_sessions WHERE deleted_at IS NULL");
     while(sessions.next()) {
         check_scan_stop(o.stop_flag);
         if(active.size()>=max_source_events)throw SourceLimit("SOURCE_EVENT_BUDGET_EXCEEDED");
-        const auto id=sessions.text(0),title=clean_session_title(sessions.text(1)),branch=sessions.text(3);
-        if(id.empty()||!active.emplace(id,b.sessions.size()).second)throw std::runtime_error("SQLITE_SOURCE_INVALID_SESSION");
-        const auto workspace=roots.find(sessions.text(5));auto cwd=sessions.text(2);
+        std::string id,title,branch,cwd,owner;
+        try {
+            id=sessions.text(0);title=clean_session_title(sessions.text(1));branch=sessions.text(3);
+            cwd=sessions.text(2);owner=sessions.text(5);
+        } catch(const sqlite_source::FieldTooLarge&) {diagnose(0,"RECORD_OVERSIZED: Qoder session field");continue;}
+        // Messages of a skipped session have no owner and are ignored below.
+        if(id.empty()||!active.emplace(id,b.sessions.size()).second){diagnose(0,"SQLITE_SOURCE_INVALID_SESSION");continue;}
+        const auto workspace=roots.find(owner);
         if(cwd.empty()&&workspace!=roots.end())cwd=workspace->second.root;
         if(cwd.empty())cwd=parser.file.parent_path().u8string();
         budget.account(id.size()+cwd.size()+b.source.path.size());
@@ -1048,11 +1064,6 @@ void qoder_rows(const sqlite_source::Snapshot& db,Parser& parser,bool workspaces
     const auto sql="SELECT role,created_at,CASE WHEN "+length+">?2 THEN NULL ELSE coalesce(payload_json,'') END "
                    "FROM chat_session_messages WHERE rowid=?1";
     Rows message(db,sql.c_str());
-    const auto diagnose=[&](sqlite3_int64 rowid,std::string issue) {
-        if(b.diagnostics.size()>=10000)throw SourceLimit("SOURCE_DIAGNOSTIC_BUDGET_EXCEEDED");
-        budget.account(b.source.path.size()+issue.size());
-        b.diagnostics.push_back({b.source.path,std::move(issue),std::uint64_t(rowid)});
-    };
     for(const auto& ref:order) {
         check_scan_stop(o.stop_flag);
         if(!message.fetch_bounded_row(ref.rowid,limit,2)) {

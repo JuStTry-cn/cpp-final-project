@@ -149,6 +149,8 @@ public:
     }
     sqlite3* get()const{return db_.get();}
 };
+// One oversized field. Callers skip its row instead of refusing the database.
+struct FieldTooLarge final:std::runtime_error {using std::runtime_error::runtime_error;};
 class Rows {
     std::unique_ptr<sqlite3_stmt,decltype(&sqlite3_finalize)> stmt_{nullptr,sqlite3_finalize};
 public:
@@ -182,7 +184,7 @@ public:
     std::string text(int i,std::size_t limit=4096)const {
         const auto value=sqlite3_column_text(stmt_.get(),i);
         const auto bytes=static_cast<std::size_t>(sqlite3_column_bytes(stmt_.get(),i));
-        if(bytes>limit)throw std::runtime_error("SQLITE_SOURCE_RECORD_TOO_LARGE");
+        if(bytes>limit)throw FieldTooLarge("SQLITE_SOURCE_RECORD_TOO_LARGE");
         return value?std::string(reinterpret_cast<const char*>(value),bytes):std::string{};
     }
 };

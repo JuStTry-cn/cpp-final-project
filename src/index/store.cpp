@@ -52,6 +52,7 @@ TurnRecord turn_row(const Stmt& q) {
     TurnRecord t;t.id=q.text(0);t.session_id=q.text(1);t.branch=q.text(2);t.ordinal=q.number(3);
     t.user_text=q.text(4);t.assistant_text=q.text(5);t.tool_text=q.text(6);t.timestamp=q.text(7);return t;
 }
+const std::string event_sql="SELECT id,session_id,turn_id,branch,role,timestamp,call_id,tool_name,status,text,arguments,source_path,json_pointer,source_offset,indexable,cwd FROM events";
 EventRecord event_row(const Stmt& q) {
     EventRecord e;e.id=q.text(0);e.session_id=q.text(1);e.turn_id=q.text(2);e.branch=q.text(3);e.role=q.text(4);
     e.timestamp=q.text(5);e.call_id=q.text(6);e.tool_name=q.text(7);e.status=q.text(8);e.text=q.text(9);e.arguments=q.text(10);
@@ -529,8 +530,13 @@ std::vector<TurnRecord> Store::turns(std::string_view sid)const {
 }
 std::vector<EventRecord> Store::events(std::string_view sid)const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::vector<EventRecord> out;
-    Stmt q(impl_->db,"SELECT id,session_id,turn_id,branch,role,timestamp,call_id,tool_name,status,text,arguments,source_path,json_pointer,source_offset,indexable,cwd FROM events WHERE session_id=? ORDER BY rowid");
+    Stmt q(impl_->db,event_sql+" WHERE session_id=? ORDER BY rowid");
     q.values(sid);while(q.next())out.push_back(event_row(q));return out;
+}
+std::optional<EventRecord> Store::event(std::string_view id)const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    Stmt q(impl_->db,event_sql+" WHERE id=?");q.values(id);if(!q.next())return {};
+    return event_row(q);
 }
 std::map<RecordId,std::string> Store::artifact_previews()const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
@@ -588,9 +594,10 @@ std::vector<FileEvidence> Store::all_file_evidence()const {
 }
 std::optional<StreamCheckpoint> Store::checkpoint(std::string_view path,std::string_view source_id,std::string_view parser_version)const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
-    Stmt q(impl_->db,"SELECT source_path,identity,fingerprint,committed_offset,source_id,parser_version,active_native_id,active_branch,active_cwd,observed_size,revision FROM checkpoints WHERE ((source_path=? AND ?='') OR source_id=?) AND parser_version=?");
+    // One query for both keys would scan the table for every source in a rescan.
+    Stmt q(impl_->db,"SELECT source_path,identity,fingerprint,committed_offset,source_id,parser_version,active_native_id,active_branch,active_cwd,observed_size,revision FROM checkpoints WHERE "+std::string(source_id.empty()?"source_path":"source_id")+"=? AND parser_version=?");
     const auto normalized=path.empty()?std::string():fs::absolute(fs::u8path(path)).lexically_normal().u8string();
-    q.values(normalized,source_id,source_id,parser_version);if(!q.next())return {};
+    q.values(source_id.empty()?std::string_view(normalized):source_id,parser_version);if(!q.next())return {};
     StreamCheckpoint result;result.source_path=q.text(0);result.identity=q.text(1);result.boundary_fingerprint=q.text(2);result.committed_offset=q.number(3);
     result.source_id=q.text(4);result.parser_version=q.text(5);result.active_native_id=q.text(6);result.active_branch=q.text(7);result.active_cwd=q.text(8);result.observed_size=q.number(9);result.revision=q.number(10);
     if(q.next())throw std::runtime_error("CHECKPOINT_ADAPTER_AMBIGUOUS");
@@ -621,7 +628,8 @@ std::optional<TurnDetail> Store::get_turn_detail(std::string_view id)const {
         Stmt q(impl_->db,"SELECT id,session_id,branch,ordinal,user_text,assistant_text,tool_text,timestamp FROM turns WHERE id=?");q.values(id);
         if(!q.next()){sql(impl_->db,"COMMIT;");return {};}
         TurnDetail result;result.turn=turn_row(q);
-        for(auto& event:events(result.turn.session_id))if(event.turn_id==id){result.source_paths.push_back(event.source_path);result.events.push_back(std::move(event));}
+        Stmt rows(impl_->db,event_sql+" WHERE turn_id=? ORDER BY rowid");rows.values(id);
+        while(rows.next()){result.events.push_back(event_row(rows));result.source_paths.push_back(result.events.back().source_path);}
         std::sort(result.source_paths.begin(),result.source_paths.end());result.source_paths.erase(std::unique(result.source_paths.begin(),result.source_paths.end()),result.source_paths.end());sql(impl_->db,"COMMIT;");return result;
     }catch(...){sql(impl_->db,"ROLLBACK;");throw;}
 }

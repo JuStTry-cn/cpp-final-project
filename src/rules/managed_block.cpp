@@ -10,14 +10,21 @@ namespace {
 bool marker_like(std::string_view line) {
     std::string lower(line);
     for (auto& c : lower) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-    if (lower.find("agenttrace:") != std::string::npos ||
-        (lower.find('<') != std::string::npos && (lower.find("agenttr") != std::string::npos ||
-         lower.find("agentt") != std::string::npos))) return true;
+    // "AGENTTRACE:BEGIN" is reserved; "AgentTrace: a tool" is an ordinary sentence.
+    constexpr std::string_view reserved = "agenttrace:";
+    for (auto p = lower.find(reserved); p != std::string::npos; p = lower.find(reserved, p + 1)) {
+        const auto next = p + reserved.size();
+        if (next < lower.size() && lower[next] >= 'a' && lower[next] <= 'z') return true;
+    }
+    // Only comments can be damaged markers, not generics such as List<AgentTask>.
     if (lower.find("<!") == std::string::npos) return false;
+    if (lower.find("agenttr") != std::string::npos) return true;
+    // An unfinished comment may stop anywhere; a finished one must name more than "agent".
+    const std::size_t shortest = lower.find("-->") == std::string::npos ? 4 : 6;
     std::string word;
     for (char c : lower) if (c >= 'a' && c <= 'z') word += c;
     for (const std::string expected : {"agenttracebegin", "agenttraceend"}) {
-        if (word.size() >= 4 && word.size() < expected.size() && expected.compare(0, word.size(), word) == 0) return true;
+        if (word.size() >= shortest && word.size() < expected.size() && expected.compare(0, word.size(), word) == 0) return true;
         if (word.size() + 3 < expected.size() || expected.size() + 3 < word.size()) continue;
         std::vector<std::size_t> dp(expected.size() + 1);
         for (std::size_t j = 0; j < dp.size(); ++j) dp[j] = j;
@@ -32,6 +39,15 @@ bool marker_like(std::string_view line) {
         if (dp.back() <= 3) return true;
     }
     return false;
+}
+std::size_t marker_lines(std::string_view bytes) {
+    std::size_t count = 0;
+    for (std::size_t start = 0; start < bytes.size();) {
+        auto end = bytes.find('\n', start); if (end == std::string_view::npos) end = bytes.size();
+        if (marker_like(bytes.substr(start, end - start))) ++count;
+        start = end + 1;
+    }
+    return count;
 }
 std::string encoding_error(std::string_view bytes) {
     if (bytes.substr(0, 2) == "\xff\xfe" || bytes.substr(0, 2) == "\xfe\xff")
@@ -75,7 +91,7 @@ std::string compose_rules(const std::vector<RuleFragment>& fragments) {
         (void)agenttrace::to_utf16(fragment.name);
         const auto error = encoding_error(fragment.markdown);
         if (!error.empty()) throw std::invalid_argument(error);
-        if (marker_like(fragment.markdown))
+        if (marker_lines(fragment.markdown))
             throw std::invalid_argument("rule fragment contains a reserved managed marker: " + fragment.name);
         auto text = lf_normalized(fragment.markdown);
         while (!text.empty() && text.back() == '\n') text.pop_back();
@@ -93,12 +109,7 @@ ManagedBlock inspect_managed_block(std::string_view bytes) {
     const auto first_lf = bytes.find('\n');
     if (first_lf != std::string_view::npos && first_lf && bytes[first_lf - 1] == '\r') block.newline = "\r\n";
     const auto begins = occurrences(bytes, begin_marker), ends = occurrences(bytes, end_marker);
-    std::size_t suspect_lines = 0;
-    for (std::size_t start = 0; start < bytes.size();) {
-        auto end = bytes.find('\n', start); if (end == std::string_view::npos) end = bytes.size();
-        if (marker_like(bytes.substr(start, end - start))) ++suspect_lines;
-        start = end + 1;
-    }
+    const auto suspect_lines = marker_lines(bytes);
     if (begins.empty() && ends.empty() && !suspect_lines) return block;
     block.state = MarkerState::Malformed;
     if (begins.empty() && ends.empty()) { block.diagnostic = "MalformedMarker: partial or damaged managed markers"; return block; }
@@ -122,7 +133,7 @@ ManagedBlock inspect_managed_block(std::string_view bytes) {
 BlockUpdate update_managed_block(std::string_view bytes, std::string_view canonical) {
     const auto block = inspect_managed_block(bytes);
     if (block.state == MarkerState::Malformed) return {false, false, {}, block.diagnostic};
-    if (marker_like(canonical))
+    if (marker_lines(canonical))
         return {false, false, {}, "canonical rules contain a reserved managed marker"};
     if (const auto error = encoding_error(canonical); !error.empty()) return {false, false, {}, error};
     auto text = lf_normalized(canonical);

@@ -547,6 +547,41 @@ void test_gui_backend(){
               "full and summary records grouped together");
         std::cout<<"PASS migrated profile: real junctions, explicit target authorization and RuleSync token\n";
     }
+    {
+        // Moving a data directory and leaving a link behind must not lock the user out.
+        const auto root=base/"relocated",logs=root/"logs",moved=root/"moved",other=root/"other",project=root/"project",rules=root/"rules",state_dir=root/"state";
+        for(const auto& dir:{other,project,rules})fs::create_directories(dir);
+        write(logs/"a.jsonl",R"({"role":"user","content":"first"})" "\n");write(other/"b.jsonl",R"({"role":"user","content":"second"})" "\n");
+        {
+            RealGuiBackend gui(state_dir,{},AgentProbeRoots{});
+            check(gui.add_authorized_directory(logs.u8string()).ok&&gui.add_authorized_directory(other.u8string()).ok,"authorize two sources");
+            check(gui.add_rule_directory(rules.u8string(),RuleScope::project).ok,"authorize rule root");
+        }
+        fs::rename(logs,moved);fs::rename(rules,root/"rules-moved");
+        TestJunction link(logs,moved),rule_link(rules,root/"rules-moved");check(link.created&&rule_link.created,"leave links behind");
+        RealGuiBackend gui(state_dir,{},AgentProbeRoots{});
+        check(gui.list_agents().front().session_count==2,"existing index opens");
+        const auto sources=gui.list_authorized_sources();
+        check(sources.size()==2&&sources[0].name.find(u8"已变为链接")!=std::string::npos&&sources[1].name=="other","unavailable source is marked");
+        gui.set_theme_mode("light");
+        check(gui.add_rule_directory(project.u8string(),RuleScope::project).ok,"settings remain writable");
+        check(!gui.add_rule_directory(moved.u8string(),RuleScope::project).ok||[&]{
+            const auto targets=gui.list_rule_targets();
+            return std::none_of(targets.begin(),targets.end(),[&](const auto& t){return t.editable&&agenttrace::path_within(fs::u8path(t.path),moved);});
+        }(),"new location of a protected source stays read-only");
+        const auto targets=gui.list_rule_targets();
+        const auto broken=std::find_if(targets.begin(),targets.end(),[&](const auto& t){return t.path==rules.u8string();});
+        check(broken!=targets.end()&&!broken->editable,"linked rule root is listed as unavailable");
+        const auto target=std::find_if(targets.begin(),targets.end(),[&](const auto& t){return fs::u8path(t.path).filename()=="AGENTS.md"&&agenttrace::path_within(fs::u8path(t.path),project);});
+        check(target!=targets.end()&&target->editable&&gui.set_rule_target_selected(target->id,true).ok,"other rule targets still work");
+        const auto plan=gui.preview_rule_sync({target->id},gui.list_rule_snippets());
+        check(plan.ok&&gui.apply_rule_sync(plan.plan_token).ok&&fs::exists(project/"AGENTS.md"),"sync works beside a linked source");
+        const auto rescan=gui.rebuild_index();
+        check(!rescan.ok&&rescan.errors==1&&rescan.imported>=1,"rescan reports only the linked source");
+        check(gui.remove_authorized_source(logs.u8string()).ok&&gui.list_authorized_sources().size()==1&&gui.rebuild_index().ok,"linked source can be removed");
+        check(read(moved/"a.jsonl").find("first")!=std::string::npos,"moved data untouched");
+        std::cout<<"PASS relocated directories: startup, settings, sync, rescan and removal with links left behind\n";
+    }
     // Only injected synthetic profiles are probed; never touch the real user profile.
     const auto probe_state=base/"probe-state",home=base/"synthetic-home",roaming=base/"synthetic-roaming";
     const auto claude=home/".claude/projects/course",codex=home/".codex/sessions/2026/01/01";
