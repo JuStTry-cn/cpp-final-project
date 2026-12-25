@@ -199,6 +199,9 @@ struct AgentDirectoryCandidate {
     std::string diagnostic;
 };
 
+struct AgentGroup { std::string name; std::size_t session_count=0; std::uintmax_t bytes=0; };
+struct TurnLink { std::string id; std::size_t ordinal; std::string timestamp, summary; };
+struct WorkspaceChoice { std::string path; std::uint64_t frequency=0; bool checked=false; };
 struct ProjectSummary {
     std::string id;
     std::string name;
@@ -255,6 +258,8 @@ struct FileProvenanceSummary {
     std::size_t read_only = 0;
     std::size_t mention_only = 0;
     ManualTag tag = ManualTag::none;
+    bool candidate=false, directory=false, authorized=false;
+    std::string size_label{};
 };
 
 struct SearchFilters {
@@ -262,6 +267,8 @@ struct SearchFilters {
     std::string project_id; // Empty selects all projects.
     bool allow[agent_source_kind_count] = {true, true, true, true};
     std::size_t limit = 50, offset = 0;
+    std::string agent_name{};
+    bool include_files=true, files_page=false;
 };
 
 struct SearchResults {
@@ -293,7 +300,7 @@ struct EvidenceEvent {
     std::string summary;
 };
 
-struct TurnMessage { std::string role, text; };
+struct TurnMessage { std::string role, text; std::string raw{}; };
 struct TurnDetail {
     bool ok = true;
     std::string error;
@@ -308,6 +315,8 @@ struct TurnDetail {
     std::string timestamp;
     std::string content;
     std::vector<TurnMessage> messages;
+    std::vector<TurnLink> turns;
+    std::vector<FileProvenanceSummary> files;
     std::string conversation_log_path;
     std::vector<std::string> intermediate_paths;
     std::vector<CandidateArtifact> candidate_artifacts;
@@ -439,6 +448,12 @@ public:
     virtual void set_theme_mode(std::string_view) {}
     virtual std::vector<AgentSourceInfo> list_sources() = 0;
     virtual std::vector<ProjectSummary> list_projects() = 0;
+    virtual std::vector<AgentGroup> list_agents() = 0;
+    virtual std::vector<std::string> list_workspace_roots() {return {};}
+    virtual std::vector<WorkspaceChoice> suggest_external_workspace_roots() {return {};}
+    virtual ActionResult update_workspace_roots(const std::vector<std::string>&,const std::vector<std::string>&,const GuiScanControl&) {
+        return {false,u8"演示模式不访问磁盘"};
+    }
     virtual std::uintmax_t total_logical_bytes() {
         std::uintmax_t total = 0; for (const auto& source : list_sources()) total += source.bytes; return total;
     }
@@ -526,6 +541,16 @@ public:
 
     std::vector<AgentSourceInfo> list_sources() override { return sources_; }
     std::vector<ProjectSummary> list_projects() override { return projects_; }
+    std::vector<AgentGroup> list_agents() override {
+        std::vector<AgentGroup> groups;
+        for(const auto& session:sessions_) {
+            const auto& name=session.summary.agent_name;
+            auto it=std::find_if(groups.begin(),groups.end(),[&](const auto& g){return g.name==name;});
+            if(it==groups.end()){groups.push_back({name});it=groups.end()-1;}
+            ++it->session_count;it->bytes+=total_logical_bytes()/sessions_.size();
+        }
+        return groups;
+    }
 
     ActionResult add_authorized_directory(std::string_view path_utf8, const GuiScanControl& = {}) override {
         ActionResult result;
@@ -598,6 +623,7 @@ public:
         for (const auto& session : sessions_) {
             const SessionSummary& summary = session.summary;
             if (!filters.project_id.empty() && summary.project_id != filters.project_id) continue;
+            if (!filters.agent_name.empty()&&summary.agent_name!=filters.agent_name)continue;
             if (!source_allowed(summary.source_kind)) continue;
 
             bool session_matches = !has_query;
@@ -643,7 +669,7 @@ public:
             if (!filters.project_id.empty() && file.project_id != filters.project_id) continue;
             bool allowed = file.events.empty();
             for (const auto& event : file.events) {
-                if (source_allowed(event.source_kind)) {
+                if (source_allowed(event.source_kind)&&(filters.agent_name.empty()||filters.agent_name==event.agent_name)) {
                     allowed = true;
                     break;
                 }
@@ -703,7 +729,16 @@ public:
                 const auto assistant=turn.content.find(u8"助手：");
                 if(assistant!=std::string::npos) {
                     detail.messages.push_back({"user",turn.content.substr(0,assistant)});
-                    detail.messages.push_back({"assistant",turn.content.substr(assistant)});
+                    detail.messages.push_back({"assistant",turn.content.substr(assistant+std::string_view(u8"助手：").size())});
+                }
+                for(const auto& item:session.turns)detail.turns.push_back({item.turn_id,item.turn_index,item.timestamp,item.content.substr(0,item.content.find('\n'))});
+                for(const auto& file:files_) {
+                    if(std::none_of(file.events.begin(),file.events.end(),[&](const auto& e){return std::any_of(session.turns.begin(),session.turns.end(),[&](const auto& t){return t.turn_id==e.turn_id;});}))continue;
+                    auto summary_file=make_file_summary(file);
+                    summary_file.directory=file.display_name=="Captures";summary_file.authorized=true;
+                    summary_file.size_label=file.size_text;
+                    summary_file.candidate=std::any_of(session.artifacts.begin(),session.artifacts.end(),[&](const auto& a){return a.file_key==file.file_key;});
+                    detail.files.push_back(std::move(summary_file));
                 }
                 detail.conversation_log_path = session.conversation_log_path;
                 detail.intermediate_paths = session.intermediate_paths;
@@ -1765,6 +1800,23 @@ inline void MockGuiBackend::seed_demo_data() {
     };
 
     // ---- sessions ---------------------------------------------------------
+    const std::string captures=R"(C:\projects\3DGS\lhm++\unity_projects\lhm++_3dgs\Captures)";
+    projects_.insert(projects_.begin(),{"unity","Unity 3DGS",R"(C:\projects\3DGS\lhm++)",1,9437184});
+    add_session(make_summary("unity-render","unity","Unity 3DGS",AgentSourceKind::cli,"Codex CLI","2026-12-24 16:28",
+        u8"导出 Unity 渲染帧并整理预览图",u8"将正面和侧面视角保存到 Captures 目录。",1,0,1,2,4),
+        R"(C:\Users\demo\.codex\sessions\rollout-unity.jsonl)",{R"(C:\projects\3DGS\lhm++\Temp\RenderCache)"},
+        {make_artifact(captures,"Captures")},
+        {make_turn("render-1",1,"2026-12-24 16:28",u8"请导出 Unity 的正面和侧面渲染帧，方便对比。\n助手：两个视角已保存到 Captures，预览图为 frame_001.png。"),
+         make_turn("render-2",2,"2026-12-24 16:36",u8"检查导出尺寸。\n助手：两张预览图的尺寸均为 1920 × 1080。"),
+         make_turn("render-3",3,"2026-12-24 16:42",u8"补充导出说明。\n助手：已更新 export.md。")});
+    auto render_file=[&](std::string path,const char* name,const char* size,const char* id,const char* tool,EvidenceStatus status,const char* reason){
+        add_file(path,name,"unity","Unity 3DGS",DiskExistence::exists,size,"2026-12-24 16:42",id,ManualTag::none,
+            {make_event(id,AgentSourceKind::cli,"Codex CLI","2026-12-24 16:42",tool,status,reason)});
+    };
+    render_file(captures,"Captures",u8"3 个文件","render-1","assistant",EvidenceStatus::mention_only,u8"助手最终回复提及的目录");
+    render_file(captures+"\\export.md","export.md","1 KB","render-3","apply_patch",EvidenceStatus::write_success,u8"补丁成功写入");
+    render_file(captures+"\\frame_001.png","frame_001.png","2 MB","render-2","view_image",EvidenceStatus::read_only,u8"读取预览图");
+    render_file(captures+"\\frame_002.png","frame_002.png","2 MB","render-1","exec_command",EvidenceStatus::mention_only,u8"工具输出提及");
 
     add_session(
         make_summary("s-at-001", "p-agenttrace", u8"AgentTrace 桌面端", AgentSourceKind::desktop_ide,

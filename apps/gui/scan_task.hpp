@@ -4,11 +4,11 @@
 #include <thread>
 
 namespace agenttrace::gui {
-enum class ScanKind { directory, import_path, candidates, rescan, probe, custom_probe };
+enum class ScanKind { directory, import_path, candidates, rescan, probe, custom_probe, workspace };
 struct ScanRequest {
     ScanKind kind;
     std::string path{};
-    std::vector<std::string> ids{};
+    std::vector<std::string> ids{}, removed{};
 };
 struct ScanSnapshot {
     std::size_t current = 1, total = 1, visited = 0;
@@ -18,6 +18,7 @@ struct ScanSnapshot {
 struct ScanView {
     std::vector<AgentSourceInfo> sources;
     std::vector<ProjectSummary> projects;
+    std::vector<AgentGroup> agents;
     std::uintmax_t logical_bytes = 0;
     SearchResults results;
     std::string project_id;
@@ -89,6 +90,7 @@ public:
                     backend.probe_custom_directory(request.path,control);
                 output.result.ok=true;output.result.cancelled=stopping();
                 return;
+            case ScanKind::workspace: output.result=backend.update_workspace_roots(request.ids,request.removed,control);break;
             case ScanKind::directory: output.result=backend.add_authorized_directory(request.path,control);break;
             case ScanKind::import_path: output.result=backend.import_path(request.path,control);break;
             case ScanKind::candidates: output.result=backend.scan_agent_candidates(request.ids,control);break;
@@ -106,6 +108,7 @@ public:
             view.sources=backend.list_sources();
             if (closing_) return;
             view.projects=backend.list_projects();
+            view.agents=backend.list_agents();
             view.logical_bytes=backend.total_logical_bytes();
             if (closing_) return;
             if (std::none_of(view.projects.begin(),view.projects.end(),[&](const auto& project){return project.id==filters.project_id;}))

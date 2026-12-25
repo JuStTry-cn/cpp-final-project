@@ -99,7 +99,9 @@ int run_rules_cli(const std::vector<std::string>& args) {
     agenttrace::validate_no_links(db,true);
     if(fs::exists(fs::symlink_status(db)))protection=agenttrace::Store::inspect_protected_roots(db,protection);
     agenttrace::validate_state_path(state/"rules"/"state-check.json",protection);
-    const auto protected_roots=protection.source_roots;rr::RuleSync engine(state/"rules",protected_roots);const auto cache=state/"rules"/"cli-plans";
+    auto protected_roots=protection.source_roots;
+    protected_roots.insert(protected_roots.end(),protection.workspace_roots.begin(),protection.workspace_roots.end());
+    rr::RuleSync engine(state/"rules",protected_roots);const auto cache=state/"rules"/"cli-plans";
     if(o.action=="discover"||o.action=="plan") {
         rr::DiscoveryOptions d;d.project_roots=o.project;d.global_roots=o.global;d.read_only_roots=protected_roots;
         for(auto& p:o.targets) {

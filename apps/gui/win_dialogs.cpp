@@ -1,3 +1,4 @@
+#include "agenttrace/models.hpp"
 #include "win_dialogs.hpp"
 
 #include <windows.h>
@@ -402,6 +403,8 @@ DialogResult reveal_in_explorer(void* owner_hwnd, const std::string& path_utf8) 
         result.message = "仅支持本地盘符绝对路径，已拒绝 UNC、设备或相对路径";
         return result;
     }
+    try {agenttrace::validate_no_links(std::filesystem::path(path),true);}
+    catch(const std::exception&){result.message=u8"已拒绝不安全的路径或重解析点";return result;}
     const DWORD attributes = GetFileAttributesW(path.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES) {
         result.message = "路径不存在：" + path_utf8;

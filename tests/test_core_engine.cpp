@@ -275,7 +275,111 @@ void test_core_search() {
     write(file,"{\"role\":\"user\",\"content\":\"ALPHABET\"}\n");
     import_source(s,file,"cli");REQUIRE(query(s,"alpha").empty()); // Exact English token candidate gate.
 }
+namespace {
+void regression_native_artifacts() {
+    using J=nlohmann::json;
+    Temp temp;
+    const auto db=temp.path/"state/index.sqlite3",root=temp.path/"logs",captures=temp.path/"external/Captures";
+    const auto stream=root/".codex/sessions/rollout-one.jsonl";
+    const std::string win="C:/projects/3DGS/lhm++/unity_projects/lhm++_3dgs/Captures";
+    write(captures/"frame_001.png","synthetic");
+    write(stream,R"LOG({"type":"session_meta","payload":{"id":"one","cwd":"C:/synthetic"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for demo\n<INSTRUCTIONS>noise</INSTRUCTIONS>"}]}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>nothing</environment_context>\n渲染预览"}]}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"patch","input":"*** Begin Patch\n*** Add File: first.md\n+hello\n*** Update File: second.md\n*** Move to: moved.md\n*** Delete File: old.md\n*** End Patch"}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"patch","output":"Success. Updated the following files:\nA first.md"}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"shell","input":"python render.py --out C:\\projects\\3DGS\\lhm++\\unity_projects\\lhm++_3dgs\\Captures\\frame_001.png"}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"shell","output":"Process exited with code 0\nC:/results/cache/only-output.mp4"}}
+{"type":"response_item","payload":{"type":"function_call","call_id":"f1","name":"write_file","arguments":"{\"path\":\"good.txt\"}"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"f1","output":"Process exited with code 0"}}
+{"type":"response_item","payload":{"type":"function_call","call_id":"f2","name":"write_file","arguments":"{\"path\":\"bad.txt\"}"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"f2","output":"Process exited with code 123"}}
+{"type":"response_item","payload":{"type":"function_call","call_id":"f3","name":"view_image","arguments":"{\"path\":\"image.png\"}"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"f3","output":"{\"exit_code\":0}"}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"p2","input":"*** Update File: broken.md"}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"p2","output":"Error: invalid patch"}}
+{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"f4","arguments":"{\"cmd\":\"render --out Captures/render.png\"}"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"f4","output":{"exit_code":1,"output":"C:/results/failed.mp4"}}}
+{"role":"assistant","content":"目录：C:\\projects\\3DGS\\lhm++\\unity_projects\\lhm++_3dgs\\Captures，另见 [文件](file:///C:/results/My%20File.pdf)"}
+{"role":"user","content":"<system-reminder data-id='1'>noise</system-reminder>\n核对本地目录"}
+)LOG");
+    write(stream,J({{"role","assistant"},{"content","`"+captures.u8string()+"` `"+(captures/"frame_001.png").u8string()+"` `"+(captures/"missing.png").u8string()+"`"}}).dump()+"\n",true);
+    const auto claude=root/".claude/projects/chat.jsonl";
+    write(claude,R"LOG({"type":"user","sessionId":"two","cwd":"C:/synthetic/claude","message":{"content":"渲染报告"}}
+{"type":"assistant","sessionId":"two","message":{"content":[{"type":"tool_use","name":"Write","id":"a","input":{"file_path":"a.md"}},{"type":"tool_use","name":"Edit","id":"b","input":{"file_path":"b.md"}},{"type":"tool_use","name":"MultiEdit","id":"c","input":{"file_path":"c.md"}},{"type":"tool_use","name":"NotebookEdit","id":"d","input":{"notebook_path":"d.ipynb"}},{"type":"tool_use","name":"Read","id":"r","input":{"file_path":"in.txt"}},{"type":"tool_use","name":"Bash","id":"e","input":{"command":"run -o C:/out/movie.mp4"}},{"type":"tool_use","name":"mcp__unityMCP__execute_code","id":"m","input":{"code":"Save('C:/out/unity.png')"}}]}}
+{"type":"user","sessionId":"two","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"done"},{"type":"tool_result","tool_use_id":"b","is_error":true,"content":"denied"},{"type":"tool_result","tool_use_id":"c","is_error":false},{"type":"tool_result","tool_use_id":"d"},{"type":"tool_result","tool_use_id":"r","content":"Error: literal text from file"},{"type":"tool_result","tool_use_id":"e","content":"C:/out/movie.mp4"},{"type":"tool_result","tool_use_id":"m","content":[{"type":"text","text":"C:/out/screen.png"}]}]}}
+)LOG");
+    const auto buddy=root/".codebuddy/projects/chat.jsonl";
+    write(buddy,R"({"sessionId":"three","role":"user","content":[{"type":"input_text","text":"渲染请求"}]}
+{"role":"assistant","content":[{"type":"output_text","text":"渲染完成 C:/out/buddy.png"}]}
+)");
+    const auto archive=root/"archive/chat.jsonl";
+    write(archive,R"LOG({"session_id":"archived","agent":"Codex CLI (archive)","role":"user","content":"渲染旧版"}
+)LOG");
+    const auto originals=source_snapshot(root),external=source_snapshot(captures);
+    {
+        Store store(db);for(const auto& path:{stream,claude,buddy,archive})import_source(store,path,"cli");
+        auto has=[&](const std::string& path,EvidenceState state,bool candidate=false){
+            const auto trace=store.trace(path);
+            return std::any_of(trace.begin(),trace.end(),[&](const auto& e){return e.state==state&&e.candidate_deliverable==candidate;});
+        };
+        for(const auto* path:{"first.md","second.md","old.md","moved.md","good.txt","claude/a.md","claude/c.md","claude/d.ipynb"})
+            REQUIRE(has(std::string("C:/synthetic/")+path,EvidenceState::WriteSucceeded));
+        for(const auto* path:{"bad.txt","broken.md","claude/b.md"})REQUIRE(has(std::string("C:/synthetic/")+path,EvidenceState::WriteFailed));
+        REQUIRE(has("C:/synthetic/image.png",EvidenceState::Read));REQUIRE(has("C:/synthetic/claude/in.txt",EvidenceState::Read));
+        for(const auto& path:std::vector<std::string>{win+"/frame_001.png","C:/results/cache/only-output.mp4","C:/results/failed.mp4","C:/synthetic/Captures/render.png","C:/out/movie.mp4","C:/out/unity.png","C:/out/screen.png"}) {
+            REQUIRE(has(path,EvidenceState::Mentioned));REQUIRE(!has(path,EvidenceState::WriteSucceeded));
+        }
+        REQUIRE(has(win,EvidenceState::Mentioned,true));REQUIRE(has("C:/results/My File.pdf",EvidenceState::Mentioned,true));
+        REQUIRE(has("C:/out/buddy.png",EvidenceState::Mentioned,true));REQUIRE(query(store,u8"渲染完成").size()==1);
+        const auto one=native(store,"one");const auto turns=store.list_session_turns(one.id);
+        REQUIRE(turns.size()==2&&turns[0].summary==u8"渲染预览"&&turns[1].summary==u8"核对本地目录");
+        REQUIRE(store.get_turn_detail(turns[0].turn_id)->turn.user_text.find("noise")!=std::string::npos);
+        REQUIRE(store.list_agents().size()==3&&store.list_agents()[0].session_count==2&&store.list_agents()[0].logical_bytes>0);
+        REQUIRE(store.timeline({},"Codex CLI").size()==2&&store.timeline(one.project_id,"Codex CLI").size()==1);
+        REQUIRE(store.list_files(one.project_id,"Claude Code").empty()&&!store.list_files(one.project_id,"Codex CLI").empty());
+        SearchQuery q;q.text=u8"渲染";q.agent_name="Codex CLI";REQUIRE(store.search(q).size()==2);
+        q.project_id=one.project_id;REQUIRE(store.search(q).size()==1);q.agent_name="Claude Code";REQUIRE(store.search(q).empty());
+        const auto suggestions=store.suggest_external_workspace_roots();
+        REQUIRE(std::any_of(suggestions.begin(),suggestions.end(),[&](const auto& d){return d.path==win;}));
+        REQUIRE(std::any_of(suggestions.begin(),suggestions.end(),[&](const auto& d){return d.path==captures.generic_u8string()&&d.frequency>=3;}));
+        REQUIRE(store.list_workspace_roots().empty());
+        const auto key=describe_file(captures.u8string()).key;store.tag(key,"final");
+        for(const auto& f:store.list_session_files(one.id))if(f.file.key==key)REQUIRE(f.file.existence==DiskExistence::Unknown);
+        rejects([&]{store.register_workspace_root(temp.path);});rejects([&]{store.register_workspace_root(captures/"frame_001.png");});
+        rejects([&]{store.register_workspace_root(fs::u8path(R"(\\server\share\data)"));});
+        store.register_workspace_root(captures);store.register_workspace_root(captures);REQUIRE(store.list_workspace_roots().size()==1);
+        rejects([&]{validate_export_path(captures/"report.md",store.protected_roots());});
+        auto remaining=store.suggest_external_workspace_roots();REQUIRE(std::none_of(remaining.begin(),remaining.end(),[&](const auto& d){return d.path==captures.generic_u8string();}));
+        bool directory=false,frame=false,missing=false;
+        for(const auto& f:store.list_session_files(one.id)) {
+            if(f.file.key==key)directory=f.file.existence==DiskExistence::Exists&&f.file.is_directory&&f.file.directory_files==1&&f.tag=="final"&&f.latest_ordinal==2&&f.candidate_deliverable;
+            if(f.file.normalized_path==(captures/"frame_001.png").generic_u8string())frame=f.file.existence==DiskExistence::Exists&&f.file.logical_bytes==9;
+            if(f.file.normalized_path==(captures/"missing.png").generic_u8string())missing=f.file.existence==DiskExistence::Missing;
+        }
+        REQUIRE(directory&&frame&&missing);
+    }
+    // Simulate the exact legacy v2 table layout, including a v3 parser checkpoint.
+    sqlite3* raw=nullptr;REQUIRE(sqlite3_open(db.u8string().c_str(),&raw)==SQLITE_OK);
+    REQUIRE(scalar(raw,"PRAGMA user_version")=="2");
+    REQUIRE(sqlite3_exec(raw,"DROP INDEX events_turn;DROP INDEX evidence_turn;DROP INDEX evidence_event;DROP INDEX session_files_key;UPDATE checkpoints SET parser_version='agenttrace-parser-v3';",nullptr,nullptr,nullptr)==SQLITE_OK);sqlite3_close(raw);
+    {
+        Store migrated(db);REQUIRE(migrated.list_workspace_roots().size()==1&&migrated.list_agents().size()==3);
+        REQUIRE(import_source(migrated,stream,"cli").rebuilt);REQUIRE(import_source(migrated,stream,"cli").unchanged);
+        REQUIRE(!migrated.tags(describe_file(captures.u8string()).key).empty());
+        migrated.remove_workspace_root(captures);REQUIRE(migrated.list_workspace_roots().empty());
+        for(const auto& f:migrated.files(native(migrated,"one").id))REQUIRE(f.existence==DiskExistence::Unknown);
+    }
+    REQUIRE(source_snapshot(root)==originals&&source_snapshot(captures)==external);
+    REQUIRE(clean_display_text("<user_info>abc</user_info><CONTEXT_SUMMARY>no</CONTEXT_SUMMARY>real")=="real");
+    REQUIRE(clean_display_text("You are working inside Orca...\nmetadata\n=== TASK ===\nhello")=="hello");
+    REQUIRE(clean_display_text("Name this chat from the user's first request...\nFirst request: hello")=="hello");
+    REQUIRE(clean_display_text("Name this chat from the user's first request...")==u8"[自动标题生成]");
+    REQUIRE(extract_user_intent(u8"提问摘要\nsecond",2)==u8"提问…");
+}
+}
 void test_core_evidence() {
+    regression_native_artifacts();
     regression_evidence();
     Temp temp;Store s(temp.path/"evidence.sqlite3");import_source(s,fixtures()/"desktop","desktop");
     const auto rows=s.trace("/synthetic/course/report.md");

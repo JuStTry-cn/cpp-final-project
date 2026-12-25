@@ -155,7 +155,8 @@ std::string text_content(const J& v) {
         for(const auto& x:v) {
             const auto type=str(x,"type");
             if(type=="tool_use" || type=="tool_result" || type=="thinking" || type=="redacted_thinking") continue;
-            auto s=x.is_string()?x.get<std::string>():str(x,"text",str(x,"value",str(x,"content")));
+            // CodeBuddy and Responses both use input_text/output_text blocks.
+            auto s=x.is_string()?x.get<std::string>():str(x,"text",str(x,"value",str(x,"content",(type=="input_text"||type=="output_text")?str(x,type.c_str()):"")));
             if(!s.empty()) { if(!out.empty()) out+='\n'; out+=s; }
         }
         return out;
@@ -211,6 +212,7 @@ struct Parser {
             for(const auto& prior:o.prior_sessions)if(prior.source_id==b.source.id&&prior.native_id==current.native_id&&prior.branch==current.branch){current=prior;break;}
         }
         if(current.native_id.empty())current.native_id=file.filename().u8string();
+        if(o.checkpoint&&b.source.agent==b.source.kind&&!current.agent.empty())b.source.agent=current.agent;
         reindex();
     }
     void reindex() {
@@ -228,7 +230,7 @@ struct Parser {
             if(current.native_id==native&&current.branch==branch)next=current;
             for(const auto& prior:o.prior_sessions)if(prior.source_id==b.source.id&&prior.native_id==native&&prior.branch==branch){next=prior;break;}
             next.id=sid;next.source_id=b.source.id;next.native_id=native;next.branch=branch;
-            next.agent=context_string(meta,"agent",context_string(meta,"provider",b.source.agent));
+            next.agent=b.source.agent==b.source.kind?context_string(meta,"agent",context_string(meta,"provider",next.agent.empty()?b.source.agent:next.agent)):b.source.agent;
             next.title=context_string(meta,"title",context_string(meta,"aiTitle",next.title.empty()?native:next.title));
             next.source_path=file.u8string();next.imported=b.source.imported;
             if(next.cwd.empty())next.cwd=current.cwd.empty()?file.parent_path().u8string():current.cwd;
@@ -236,7 +238,7 @@ struct Parser {
             session_indices[sid]=b.sessions.size();b.sessions.push_back(std::move(next));found=session_indices.find(sid);
         }
         auto& next=b.sessions[found->second];
-        next.agent=context_string(meta,"agent",context_string(meta,"provider",b.source.agent));
+        next.agent=b.source.agent==b.source.kind?context_string(meta,"agent",context_string(meta,"provider",next.agent.empty()?b.source.agent:next.agent)):b.source.agent;
         next.title=context_string(meta,"title",context_string(meta,"aiTitle",next.title));
         next.cwd=context_string(meta,"cwd",context_string(meta,"project_path",context_string(meta,"project",next.cwd)));
         if(next.cwd.empty())next.cwd=file.parent_path().u8string();
@@ -266,9 +268,11 @@ struct Parser {
         if(row.contains("operation")||nonconversation(str(row,"type")))return;
         J j=row;
         const auto outer_type=str(row,"type");
-        if(outer_type=="session_meta"||outer_type=="response_item"||outer_type=="turn_context")b.source.agent="Codex CLI";
-        else if((outer_type=="user"||outer_type=="assistant")&&row.contains("message"))b.source.agent="Claude Code";
-        else if(row.contains("providerData")||row.contains("aiTitle"))b.source.agent="CodeBuddy";
+        if(b.source.agent==b.source.kind) {
+            if(row.contains("providerData")||row.contains("aiTitle"))b.source.agent="CodeBuddy";
+            else if(outer_type=="session_meta"||outer_type=="response_item"||outer_type=="turn_context")b.source.agent="Codex CLI";
+            else if((outer_type=="user"||outer_type=="assistant")&&row.contains("message"))b.source.agent="Claude Code";
+        }
         // Metadata updates context, but never creates an empty conversation/turn.
         if(row.contains("attachment")&&row["attachment"].is_object()) {
             const auto snapshot=row["attachment"].value("snapshot",J::object());
@@ -294,7 +298,7 @@ struct Parser {
         auto type=str(j,"type"), role=str(j,"role");
         if(type=="function_call" || type=="custom_tool_call") {
             emit(j,offset,pointer,"tool_call",{},str(j,"call_id",str(j,"id")),str(j,"name"),
-                 str(j,"arguments",str(j,"input"))); return;
+                 type=="custom_tool_call"?str(j,"input",str(j,"arguments")):str(j,"arguments",str(j,"input"))); return;
         }
         if(type=="function_call_output" || type=="custom_tool_call_output") {
             emit(j,offset,pointer,"tool",tool_output(j.value("output",J(""))),
@@ -366,8 +370,15 @@ struct Parser {
         if(content.is_array()) for(std::size_t i=0;i<content.size();++i) {
             const auto& c=content[i]; const auto ct=str(c,"type"); auto ptr=pointer+"/content/"+std::to_string(i);
             if(ct=="tool_use") emit(j,offset,ptr,"tool_call",{},str(c,"id"),str(c,"name"),str(c,"input"));
-            if(ct=="tool_result") emit(j,offset,ptr,"tool",tool_output(c.value("content",J(""))),str(c,"tool_use_id"),
-                                       {},{},explicit_status(c));
+            if(ct=="tool_result") {
+                auto status=explicit_status(c);
+                // Only Anthropic's native envelope defines omitted is_error as false.
+                if(b.source.agent=="Claude Code") {
+                    if(c.contains("is_error")&&c["is_error"]==true)status="error";
+                    else if((status.empty()&&!c.contains("is_error"))||(c.contains("is_error")&&c["is_error"]==false))status="anthropic:ok";
+                }
+                emit(j,offset,ptr,"tool",tool_output(c.value("content",J(""))),str(c,"tool_use_id"),{},{},status);
+            }
         }
         if(j.contains("tool_calls") && j["tool_calls"].is_array()) {
             std::size_t i=0;

@@ -174,13 +174,21 @@ struct Fonts {
         if(FAILED(SHGetFolderPathW(nullptr,CSIDL_FONTS,nullptr,SHGFP_TYPE_CURRENT,path)))return false;
         folder=path;const wchar_t* body=L"msyh.ttc";int length=0;if(!bytes(body,length))return false;
         const auto* heading=bytes(L"msyhbd.ttc",length)?L"msyhbd.ttc":body;
-        theme::fonts.body=add(body,17.5f*scale,ranges.Data);theme::fonts.heading=add(heading,22.f*scale,ranges.Data);
-        theme::fonts.small=add(body,15.f*scale,ranges.Data);static const ImWchar ascii[]{0x20,0x7E,0};
+        // YaHei omits the two navigation triangles; merge only those symbols at each size.
+        static const ImWchar arrows[]{0x25B6,0x25B6,0x25C0,0x25C0,0};
+        const auto face=[&](const wchar_t* file,float size){
+            auto* font=add(file,size*scale,ranges.Data);
+            if(font)add(L"seguisym.ttf",size*scale,arrows,true);
+            return font;
+        };
+        theme::fonts.body=face(body,17.5f);theme::fonts.bold=face(heading,17.5f);
+        theme::fonts.heading=face(heading,22.f);
+        theme::fonts.small=face(body,15.f);static const ImWchar ascii[]{0x20,0x7E,0};
         theme::fonts.mono=add(L"consola.ttf",16.f*scale,ascii);
-        if(!theme::fonts.mono||!add(body,16.f*scale,ranges.Data,true))return false;
-        if(!theme::fonts.body||!theme::fonts.heading||!theme::fonts.small||!atlas.Build())return false;
+        if(!theme::fonts.mono||!add(body,16.f*scale,ranges.Data,true)||!add(L"seguisym.ttf",16.f*scale,arrows,true))return false;
+        if(!theme::fonts.body||!theme::fonts.bold||!theme::fonts.heading||!theme::fonts.small||!atlas.Build())return false;
         const auto text=agenttrace::to_utf16(std::string(agenttrace::gui::ui_extra_glyphs())+agenttrace::gui::real_backend_glyphs()+u8"● · →");
-        for(auto* font:{theme::fonts.body,theme::fonts.heading,theme::fonts.small,theme::fonts.mono})
+        for(auto* font:{theme::fonts.body,theme::fonts.bold,theme::fonts.heading,theme::fonts.small,theme::fonts.mono})
             for(char16_t c:text)if(c>32&&!font->FindGlyphNoFallback(static_cast<ImWchar>(c)))return false;
         ImGui::GetIO().FontDefault=theme::fonts.body;return true;
     }
@@ -285,11 +293,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     int argc = 0;
     auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return 2;
-    bool smoke = false, warp = false, demo = false;
+    bool smoke = false, warp = false, demo = false, compact = false;
     std::filesystem::path state,dump;
     std::string initial_theme;
     for (int i = 1; i < argc; ++i) {
         if (std::wstring_view(argv[i]) == L"--smoke") smoke = true;
+        else if (std::wstring_view(argv[i]) == L"--smoke-compact") compact = true;
         else if (std::wstring_view(argv[i]) == L"--warp") warp = true;
         else if (std::wstring_view(argv[i]) == L"--demo") demo = true;
         else if (std::wstring_view(argv[i]) == L"--state-dir" && i + 1 < argc) state = argv[++i];
@@ -302,7 +311,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         else { LocalFree(argv); return 2; }
     }
     LocalFree(argv);
-    if(!dump.empty()&&!smoke)return 2;
+    if((!dump.empty()||compact)&&!smoke)return 2;
     bool owned_smoke_state = false;
     if (smoke && !demo && state.empty()) {
         state = std::filesystem::temp_directory_path() / ("AgentTrace-GuiSmoke-" +
@@ -334,6 +343,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         CW_USEDEFAULT, CW_USEDEFAULT, std::min(int(1760 * scale), GetSystemMetrics(SM_CXSCREEN)),
         std::min(int(1000 * scale), GetSystemMetrics(SM_CYSCREEN)-40), nullptr, nullptr, instance, nullptr);
     if (!window) return 4;
+    if(compact) {
+        RECT client{},outer{};GetClientRect(window,&client);GetWindowRect(window,&outer);
+        SetWindowPos(window,nullptr,0,0,1280+outer.right-outer.left-client.right,800+outer.bottom-outer.top-client.bottom,
+                     SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+    }
     int result = 18;
     std::string detail;
     try { result = run(window, smoke, warp, demo, state,initial_theme,dump); }

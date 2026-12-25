@@ -14,6 +14,7 @@ struct SearchQuery {
     std::size_t limit = 100, offset = 0;
     // Single Chinese codepoint queries require at least one explicit scope.
     bool include_tools = true;
+    std::string agent_name{};
 };
 struct SearchHit {
     RecordId turn_id, session_id, project_id;

@@ -141,7 +141,11 @@ struct RealGuiBackend::Impl {
     std::string theme="dark";
     std::optional<AgentProbeRoots> probe_roots;
     std::map<std::string,AgentDirectoryCandidate> probed;
-    std::vector<fs::path> source_roots() const { return store->protected_roots().source_roots; }
+    std::vector<fs::path> source_roots() const {
+        auto roots=store->protected_roots();
+        roots.source_roots.insert(roots.source_roots.end(),roots.workspace_roots.begin(),roots.workspace_roots.end());
+        return roots.source_roots;
+    }
     void invalidate() { plans.clear(); restores.clear(); status.stage = RuleSyncStage::idle; }
     void persist() {
         J j = {{"schema", 1}, {"authorized", J::array()}, {"inputs", J::array()}, {"rule_roots", J::array()}, {"snippets", J::array()},
@@ -197,31 +201,47 @@ struct RealGuiBackend::Impl {
         std::map<std::string,ManualTag> tags;
         std::map<std::string,SessionSummary> counts;
     };
-    QueryView query_view() const {
+    QueryView query_view(const SearchFilters& filters) const {
         QueryView view;view.sources=sources();view.projects=projects();
-        for(auto& s:store->sessions())view.sessions.emplace(s.id,std::move(s));
-        view.files=store->files();view.memberships=store->file_sessions();
+        for(auto& s:store->timeline(filters.project_id,filters.agent_name))view.sessions.emplace(s.id,std::move(s));
+        if(filters.include_files){view.files=store->list_files(filters.project_id,filters.agent_name);view.memberships=store->file_sessions();}
+        std::set<std::tuple<RecordId,RecordId,EvidenceState>> counted;
         for(const auto& [key,ids]:view.memberships) { (void)key;for(const auto& id:ids)++view.counts[id].artifact_count; }
         for(auto& e:store->all_file_evidence()) {
+            if(!view.sessions.count(e.session_id))continue;
             auto& count=view.counts[e.session_id];
-            if(e.state==EvidenceState::WriteSucceeded)++count.write_success;
-            if(e.state==EvidenceState::WriteFailed)++count.write_failed;
-            if(e.state==EvidenceState::Read)++count.read_only;
-            if(e.state==EvidenceState::Mentioned)++count.mention_only;
-            view.evidence[e.file_key].push_back(std::move(e));
+            if(counted.emplace(e.session_id,e.file_key,e.state).second) {
+                if(e.state==EvidenceState::WriteSucceeded)++count.write_success;
+                if(e.state==EvidenceState::WriteFailed)++count.write_failed;
+                if(e.state==EvidenceState::Read)++count.read_only;
+                if(e.state==EvidenceState::Mentioned)++count.mention_only;
+            }
+            if(filters.include_files)view.evidence[e.file_key].push_back(std::move(e));
         }
+        for(const auto& [id,path]:store->artifact_previews())if(view.sessions.count(id))view.counts[id].preview=path;
         for(const auto& t:store->tags()) {
             if(t.tag=="final")view.tags[t.file_key]=ManualTag::final_deliverable;
             else if(t.tag=="intermediate"&&view.tags[t.file_key]!=ManualTag::final_deliverable)view.tags[t.file_key]=ManualTag::intermediate;
         }
         return view;
     }
+    static std::string title(const SessionRecord& s,const std::vector<TurnSummary>& turns) {
+        for(const auto& t:turns)if(!t.summary.empty()&&t.summary!=u8"[自动标题生成]")return extract_user_intent(t.summary);
+        if(!turns.empty()&&turns.front().summary==u8"[自动标题生成]")return turns.front().summary;
+        auto fallback=extract_user_intent(s.title);
+        return fallback.empty()||fallback==s.native_id||(fallback.size()==36&&std::count(fallback.begin(),fallback.end(),'-')==4)?u8"未记录用户提问":fallback;
+    }
     SessionSummary summary(const SessionRecord& s,const QueryView& view) const {
         SessionSummary out;if(view.counts.count(s.id))out=view.counts.at(s.id);
         out.id=s.id;out.project_id=s.project_id;out.project_name=view.projects.count(s.project_id)?view.projects.at(s.project_id).name:s.project_id;
         out.title=s.title;out.agent_name=s.agent;out.source_kind=view.sources.count(s.source_id)?source_kind(view.sources.at(s.source_id).kind):AgentSourceKind::manual_import;
-        const auto turns=store->turns(s.id);out.turn_count=turns.size();
-        if(!turns.empty()){out.preview=centered_snippet(turns.front().user_text,{},220);out.preview_turn_id=turns.front().id;out.timestamp=turns.front().timestamp;}
+        const auto turns=store->list_session_turns(s.id);out.turn_count=turns.size();out.title=title(s,turns);
+        if(!turns.empty()) {
+            auto first=std::find_if(turns.begin(),turns.end(),[](const auto& t){return !t.summary.empty()&&t.summary!=u8"[自动标题生成]";});
+            if(first==turns.end())first=turns.begin();
+            if(out.preview.empty())out.preview=first->summary==out.title?out.project_name:first->summary;
+            out.preview_turn_id=first->turn_id;out.timestamp=first->timestamp;
+        }
         return out;
     }
     ActionResult import_one(const fs::path& raw, bool scan, const GuiScanControl& control,
@@ -323,6 +343,38 @@ std::vector<AgentSourceInfo> RealGuiBackend::list_sources() {
         out.push_back({source_kind(source.kind), source.agent + (source.imported ? u8"（导入）" : ""), source.root, bytes});
     }
     return out;
+}
+std::vector<AgentGroup> RealGuiBackend::list_agents() {
+    std::vector<AgentGroup> out;
+    for(const auto& a:impl_->store->list_agents())out.push_back({a.agent_name,a.session_count,a.logical_bytes});
+    return out;
+}
+std::vector<std::string> RealGuiBackend::list_workspace_roots() {
+    std::vector<std::string> paths;
+    for(const auto& p:impl_->store->list_workspace_roots())paths.push_back(p.u8string());
+    return paths;
+}
+std::vector<WorkspaceChoice> RealGuiBackend::suggest_external_workspace_roots() {
+    std::vector<WorkspaceChoice> out;
+    for(const auto& item:impl_->store->suggest_external_workspace_roots())out.push_back({item.path,item.frequency,false});
+    return out;
+}
+ActionResult RealGuiBackend::update_workspace_roots(const std::vector<std::string>& add,const std::vector<std::string>& remove,const GuiScanControl& control) {
+    ScanSummary changes;
+    impl_->invalidate();
+    const auto change=[&](const std::string& raw,bool grant){
+        if(scan_stopped(control.stop_flag)){changes.result.cancelled=true;return;}
+        try {
+            if(grant)impl_->store->register_workspace_root(fs::u8path(raw));
+            else impl_->store->remove_workspace_root(fs::u8path(raw));
+            ++changes.result.imported;
+        }catch(const std::exception& e){changes.add({raw,error_text(e),0,true});}
+    };
+    for(const auto& raw:add)change(raw,true);
+    for(const auto& raw:remove)change(raw,false);
+    auto result=changes.finish();
+    result.message=u8"工作区授权已更新："+std::to_string(result.imported)+u8" 项，失败 "+std::to_string(result.errors)+u8" 项";
+    return result;
 }
 std::vector<ProjectSummary> RealGuiBackend::list_projects() {
     std::vector<ProjectSummary> out;
@@ -479,11 +531,11 @@ SearchResults RealGuiBackend::search(const SearchFilters& filters) {
         const bool all = std::all_of(std::begin(filters.allow), std::end(filters.allow), [](bool b) { return b; });
         if (std::none_of(std::begin(filters.allow), std::end(filters.allow), [](bool b) { return b; }))
             throw std::invalid_argument(u8"请至少选择一个来源");
-        const auto snapshot=impl_->query_view();
+        const auto snapshot=impl_->query_view(filters);
         const auto& sources=snapshot.sources;const auto& projects=snapshot.projects;const auto& sessions=snapshot.sessions;
         std::set<std::string> shown_sessions;
-        if (!filters.query.empty()) {
-            agenttrace::SearchQuery query; query.text = filters.query; query.project_id = filters.project_id;
+        if (!filters.query.empty()&&!filters.files_page) {
+            agenttrace::SearchQuery query; query.text = filters.query; query.project_id = filters.project_id; query.agent_name=filters.agent_name;
             query.limit = filters.limit + 1; query.offset = filters.offset;
             std::vector<SearchHit> hits;
             if (all) hits = impl_->store->search(query);
@@ -503,10 +555,10 @@ SearchResults RealGuiBackend::search(const SearchFilters& filters) {
             for (const auto& hit : hits) {
                 const auto& s = sessions.at(hit.session_id);
                 if (shown_sessions.insert(s.id).second) out.sessions.push_back(impl_->summary(s,snapshot));
-                KeywordHit view; view.turn_id=hit.turn_id; view.session_id=s.id; view.session_title=s.title;
+                KeywordHit view; view.turn_id=hit.turn_id; view.session_id=s.id; view.session_title=out.sessions.back().title;
                 view.project_id=s.project_id; view.project_name=projects.count(s.project_id)?projects.at(s.project_id).name:s.project_id;
                 view.source_kind=source_kind(hit.source); view.agent_name=s.agent; view.turn_index=hit.ordinal;
-                view.snippet=hit.snippet; view.match_count=1;
+                view.snippet=hit.matched_field=="user"?clean_display_text(hit.snippet):hit.snippet; view.match_count=1;
                 if (const auto detail=impl_->store->get_turn_detail(hit.turn_id)) view.timestamp=detail->turn.timestamp;
                 out.keyword_hits.push_back(std::move(view));
             }
@@ -522,12 +574,14 @@ SearchResults RealGuiBackend::search(const SearchFilters& filters) {
             }
         }
         const auto needle=normalize_search_text(filters.query);
+        std::size_t file_index=0;
+        if(filters.files_page)out.has_more=false;
         for (const auto& file:snapshot.files) {
             static const std::vector<agenttrace::FileEvidence> empty;
             const auto found=snapshot.evidence.find(file.key);const auto& trace=found==snapshot.evidence.end()?empty:found->second;
             bool visible=false, matches=filters.query.empty();
             FileProvenanceSummary view; view.file_key=file.key; view.path=file.normalized_path;
-            view.display_name=fs::u8path(file.normalized_path).filename().u8string(); view.existence=disk_state(file.existence);
+            view.display_name=fs::u8path(file.normalized_path).filename().u8string(); view.existence=disk_state(file.existence);view.authorized=file.authorized;
             if(snapshot.tags.count(file.key))view.tag=snapshot.tags.at(file.key);
             std::set<std::string> agents;
             for (const auto& e:trace) {
@@ -535,9 +589,10 @@ SearchResults RealGuiBackend::search(const SearchFilters& filters) {
                 const auto source=sources.find(session->second.source_id); if(source==sources.end()) continue;
                 if (!filters.project_id.empty()&&session->second.project_id!=filters.project_id) continue;
                 if (!filters.allow[agent_source_index(source_kind(source->second.kind))]) continue;
-                visible=true; matches|=shown_sessions.count(e.session_id)!=0;
+                visible=true; matches|=!filters.files_page&&shown_sessions.count(e.session_id)!=0;
                 view.project_id=session->second.project_id; view.project_name=projects.count(view.project_id)?projects.at(view.project_id).name:view.project_id;
-                if(view.sample_turn_id.empty()) view.sample_turn_id=e.turn_id;
+                if(!e.turn_id.empty())view.sample_turn_id=e.turn_id;
+                view.candidate|=e.candidate_deliverable;
                 agents.insert(session->second.agent); ++view.event_count;
                 if(e.state==EvidenceState::WriteSucceeded)++view.write_success;
                 if(e.state==EvidenceState::WriteFailed)++view.write_failed;
@@ -546,15 +601,21 @@ SearchResults RealGuiBackend::search(const SearchFilters& filters) {
             }
             if(trace.empty()) {
                 const auto members=snapshot.memberships.find(file.key);
-                if(members!=snapshot.memberships.end())for(const auto& id:members->second)if(shown_sessions.count(id)) {
+                if(members!=snapshot.memberships.end())for(const auto& id:members->second)if(sessions.count(id)&&(filters.query.empty()||shown_sessions.count(id)||normalize_search_text(file.normalized_path).find(needle)!=std::string::npos)) {
                     const auto& member=sessions.at(id);visible=true;view.project_id=member.project_id;
                     view.project_name=projects.count(member.project_id)?projects.at(member.project_id).name:member.project_id;
                     break;
                 }
             }
-            if(!needle.empty())matches|=normalize_search_text(file.normalized_path).find(needle)!=std::string::npos;
+            if(!needle.empty()) {
+                auto path_needle=needle;std::replace(path_needle.begin(),path_needle.end(),'\\','/');
+                matches|=normalize_search_text(file.normalized_path).find(path_needle)!=std::string::npos;
+            }
             view.agent_count=agents.size();
-            if(visible&&matches&&out.files.size()<filters.limit)out.files.push_back(std::move(view));
+            if(!visible||!matches)continue;
+            if(filters.files_page&&file_index++<filters.offset)continue;
+            if(out.files.size()>=filters.limit){if(filters.files_page)out.has_more=true;break;}
+            out.files.push_back(std::move(view));
         }
         out.notice=u8"本页会话 "+std::to_string(out.sessions.size())+u8" / 命中轮次 "+std::to_string(out.keyword_hits.size())+
             u8"；全局唯一逻辑字节 "+std::to_string(total_logical_bytes());
@@ -571,24 +632,38 @@ TurnDetail RealGuiBackend::load_turn(std::string_view id) {
         const auto session=impl_->store->session(detail->turn.session_id);
         if(!session)throw std::invalid_argument("SESSION_MISSING");
         const auto sources=impl_->sources();const auto projects=impl_->projects();
-        view.turn_id=detail->turn.id;view.session_id=session->id;view.session_title=session->title;
-        view.project_id=session->project_id;view.project_name=projects.count(session->project_id)?projects.at(session->project_id).name:session->project_id;view.agent_name=session->agent;
+        view.turn_id=detail->turn.id;view.session_id=session->id;const auto turns=impl_->store->list_session_turns(session->id);
+        view.session_title=Impl::title(*session,turns);
+        for(const auto& t:turns)view.turns.push_back({t.turn_id,t.ordinal,t.timestamp,t.summary});
+        view.project_id=session->project_id;view.project_name=projects.count(session->project_id)?projects.at(session->project_id).name:session->project_id;view.agent_name=canonical_agent(session->agent);
         view.source_kind=sources.count(session->source_id)?source_kind(sources.at(session->source_id).kind):AgentSourceKind::manual_import;
         view.turn_index=detail->turn.ordinal;view.timestamp=detail->turn.timestamp;
         view.conversation_log_path=detail->source_paths.empty()?session->source_path:detail->source_paths.front();
+        const auto clean=clean_display_text(detail->turn.user_text);
+        view.messages.push_back({"user",clean.empty()?u8"未记录用户提问":clean,clean==detail->turn.user_text?"":detail->turn.user_text});
         for(const auto& e:detail->events) {
-            if((e.role=="user"||e.role=="assistant")&&!e.text.empty())view.messages.push_back({e.role,e.text});
+            if(e.role=="assistant"&&!e.text.empty())view.messages.push_back({e.role,e.text});
             view.content+="["+e.role+(e.tool_name.empty()?"":" / "+e.tool_name)+"]\n"+e.text;
             if(!e.arguments.empty())view.content+="\n"+e.arguments;
             view.content+="\nSource: "+e.source_path+":"+std::to_string(e.source_offset)+e.json_pointer+"\n\n";
         }
-        for(const auto& f:impl_->store->files(session->id)) {
-            bool candidate=impl_->tag(f.key)==ManualTag::final_deliverable;
-            for(const auto& e:impl_->store->trace(f.key))if(e.turn_id==id&&e.candidate_deliverable)candidate=true;
-            if(candidate)view.candidate_artifacts.push_back({f.key,f.normalized_path,fs::u8path(f.normalized_path).filename().u8string(),disk_state(f.existence),impl_->tag(f.key)});
-            if(impl_->tag(f.key)==ManualTag::intermediate||f.normalized_path.find("/scratch/")!=std::string::npos||f.normalized_path.find("\\scratch\\")!=std::string::npos)
-                view.intermediate_paths.push_back(f.normalized_path);
+        for(const auto& item:impl_->store->list_session_files(session->id)) {
+            const auto& f=item.file;
+            FileProvenanceSummary row;row.file_key=f.key;row.path=f.normalized_path;row.sample_turn_id=item.latest_turn_id;
+            row.display_name=fs::u8path(row.path).filename().u8string();row.existence=disk_state(f.existence);
+            row.tag=item.tag=="final"?ManualTag::final_deliverable:item.tag=="intermediate"?ManualTag::intermediate:ManualTag::none;
+            row.write_success=item.writes;row.write_failed=item.failures;row.read_only=item.reads;row.mention_only=item.mentions;
+            row.candidate=item.candidate_deliverable;row.directory=f.is_directory;row.authorized=f.authorized;
+            if(f.existence==agenttrace::DiskExistence::Exists)row.size_label=f.is_directory?
+                std::to_string(f.directory_files)+(f.count_truncated?u8"+ 个文件":u8" 个文件"):std::to_string(f.logical_bytes)+" B";
+            if(row.tag==ManualTag::intermediate||row.path.find("/scratch/")!=std::string::npos)
+                view.intermediate_paths.push_back(f.is_directory?row.path:fs::u8path(row.path).parent_path().u8string());
+            view.files.push_back(std::move(row));
         }
+        const auto rank=[](const auto& r){return r.tag==ManualTag::final_deliverable?0:r.tag==ManualTag::intermediate?7:
+            r.candidate&&r.write_success?1:r.candidate?2:r.write_success?3:r.write_failed?4:r.read_only?5:6;};
+        std::stable_sort(view.files.begin(),view.files.end(),[&](const auto& a,const auto& b){return rank(a)<rank(b);});
+        for(const auto& row:view.files)if(rank(row)<=3)view.candidate_artifacts.push_back({row.file_key,row.path,row.display_name,row.existence,row.tag});
     } catch(const std::exception& e) {view.ok=false;view.error=error_text(e);}
     return view;
 }
@@ -596,7 +671,7 @@ FileEvidence RealGuiBackend::load_file_evidence(std::string_view key,std::string
     FileEvidence view;view.file_key=std::string(key);view.turn_id=std::string(context);
     try {
         bool found=false;
-        for(const auto& f:impl_->store->files())if(f.key==key) {
+        for(const auto& f:impl_->store->files({},key)) {
             found=true;view.path=f.normalized_path;view.display_name=fs::u8path(f.normalized_path).filename().u8string();
             view.existence=disk_state(f.existence);view.disk_state=disk_existence_label(view.existence);break;
         }
@@ -605,7 +680,7 @@ FileEvidence RealGuiBackend::load_file_evidence(std::string_view key,std::string
         for(const auto& e:impl_->store->trace(key)) {
             EvidenceEvent event;event.file_key=e.file_key;event.turn_id=e.turn_id;event.status=evidence_status(e.state);
             if(const auto s=impl_->store->session(e.session_id)) {
-                event.agent_name=s->agent;view.project_id=s->project_id;
+                event.agent_name=canonical_agent(s->agent);view.project_id=s->project_id;
                 if(sources.count(s->source_id))event.source_kind=source_kind(sources.at(s->source_id).kind);
             }
             if(const auto detail=impl_->store->get_turn_detail(e.turn_id))for(const auto& raw:detail->events)if(raw.id==e.event_id) {

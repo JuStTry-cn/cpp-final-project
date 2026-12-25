@@ -36,7 +36,7 @@ std::string quote(std::string_view s) {
 struct Args {
     std::vector<std::string> positional;std::map<std::string,std::string> options;
     explicit Args(const std::vector<std::string>& args) {
-        const std::set<std::string> values={"--db","--kind","--project","--source","--session","--turns","--out","--size-mb","--limit","--offset","--rule-root","--workspace-root","--state-root"};
+        const std::set<std::string> values={"--db","--kind","--project","--agent","--source","--session","--turns","--out","--size-mb","--limit","--offset","--rule-root","--workspace-root","--state-root"};
         for(std::size_t i=0;i<args.size();++i) {
             if(args[i]=="--preview"||args[i]=="--all"){
                 if(options.count(args[i]))throw std::invalid_argument("Duplicate option");
@@ -57,7 +57,7 @@ void help() {
 "Usage: agenttrace_cli --version | --help | self-check\n"
 "  scan <root> --db <path>\n"
 "  import <file_or_dir> --kind <auto|cline|copilot_export|desktop|cli|dsh|workbuddy|generic_json> --db <path>\n"
-"  search <query> --db <path> [--project <id|name|root>] [--source <kind|id>] [--session <id>]\n"
+"  search <query> --db <path> [--project <id|name|root>] [--agent <name>] [--source <kind|id>] [--session <id>]\n"
 "  trace <file_path_or_key> --db <path>\n"
 "  locate --db <path> [--session <id>]\n"
 "  tag <file_key> <intermediate|final|custom> --db <path>\n"
@@ -133,7 +133,7 @@ void validate_arguments(const std::string& command,const Args& args) {
     const std::map<std::string,std::set<std::string>> permitted={
         {"scan",{"--db","--workspace-root","--rule-root","--state-root"}},
         {"import",{"--db","--kind","--workspace-root","--rule-root","--state-root"}},
-        {"search",{"--db","--project","--source","--session","--limit","--offset"}},
+        {"search",{"--db","--project","--agent","--source","--session","--limit","--offset"}},
         {"trace",{"--db"}},{"locate",{"--db","--session"}},{"tag",{"--db"}},
         {"export",{"--db","--session","--turns","--all","--preview","--out","--rule-root","--state-root"}},
         {"bench",{"--db","--size-mb"}}};
@@ -148,7 +148,7 @@ void validate_arguments(const std::string& command,const Args& args) {
     if(command=="search") {
         if(args.positional[0].empty())throw std::invalid_argument("EMPTY_QUERY");
         (void)agenttrace::to_utf16(args.positional[0]);
-        if(tokenize(args.positional[0]).empty()&&args.option("--project").empty()&&args.option("--source").empty()&&args.option("--session").empty())throw NeedsScopeError();
+        if(tokenize(args.positional[0]).empty()&&args.option("--project").empty()&&args.option("--agent").empty()&&args.option("--source").empty()&&args.option("--session").empty())throw NeedsScopeError();
         for(const auto* key:{"--limit","--offset"})if(args.options.count(key))(void)unsigned_argument(args.option(key),"INVALID_PAGE_ARGUMENT");
     }
     if(command=="tag"&&(args.positional[0].empty()||args.positional[1].empty()||args.positional[1].size()>128))throw std::invalid_argument("INVALID_TAG");
@@ -214,7 +214,7 @@ int run(const std::vector<std::string>& all) {
         std::cout<<"discovered="<<locations.size()<<" errors="<<errors<<'\n';if(errors)return 1;
     }
     if(command=="search") {
-        a.count(1);SearchQuery q;q.text=a.positional[0];q.project_id=a.option("--project");q.source=a.option("--source");q.session_id=a.option("--session");if(a.options.count("--limit"))q.limit=unsigned_argument(a.option("--limit"),"INVALID_LIMIT");if(a.options.count("--offset"))q.offset=unsigned_argument(a.option("--offset"),"INVALID_OFFSET");
+        a.count(1);SearchQuery q;q.text=a.positional[0];q.project_id=a.option("--project");q.agent_name=a.option("--agent");q.source=a.option("--source");q.session_id=a.option("--session");if(a.options.count("--limit"))q.limit=unsigned_argument(a.option("--limit"),"INVALID_LIMIT");if(a.options.count("--offset"))q.offset=unsigned_argument(a.option("--offset"),"INVALID_OFFSET");
         const auto hits=store.search(q);
         for(const auto& h:hits)std::cout<<h.session_id<<'\t'<<h.ordinal<<'\t'<<h.source<<'\t'<<h.matched_field<<'\t'<<h.snippet<<'\n';
         std::cout<<"hits="<<hits.size()<<'\n';

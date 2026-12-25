@@ -95,7 +95,23 @@ Check-RealGui $root 'hardware'
 Check-RealGui $root 'warp' '--warp'
 Check-RealGui $root 'studio-hardware' '' 'light'
 Check-RealGui $root 'studio-warp' '--warp' 'light'
-Run-Checked (Join-Path $root 'AgentTrace.exe') '--smoke --demo'
+# Export only our hidden DX11 buffer, never a screenshot of the Windows desktop.
+Add-Type -AssemblyName System.Drawing
+foreach ($name in @('Obsidian-Dark','Studio-Light','Compact-1280')) {
+    $theme = if ($name -eq 'Studio-Light') { 'light' } else { 'dark' }
+    $extra = if ($name -eq 'Compact-1280') { '--smoke-compact' } else { '' }
+    $bmp = Join-Path $root ($name + '.bmp')
+    $png = Join-Path $root ($name + '.png')
+    Check-Absent $bmp
+    Check-Absent $png
+    Run-Checked (Join-Path $root 'AgentTrace.exe') ('--smoke --demo --theme ' + $theme + ' --dump-bmp "' + $bmp + '" ' + $extra)
+    $image = [Drawing.Image]::FromFile($bmp)
+    try {
+        if ($extra -and $image.Width -ne 1280) { throw 'Compact client width mismatch' }
+        $image.Save($png, [Drawing.Imaging.ImageFormat]::Png)
+        Write-Output "PASS synthetic UI: $($image.Width) x $($image.Height) $png"
+    } finally { $image.Dispose() }
+}
 Run-Checked (Join-Path $root 'AgentTrace.exe') '--smoke --theme invalid' 2
 Run-Checked (Join-Path $root 'AgentTrace.exe') '--dump-bmp invalid.bmp' 2
 foreach ($path in $links + @($reg, $target)) { Check-Absent $path }

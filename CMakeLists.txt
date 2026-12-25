@@ -22,7 +22,7 @@ endif()
 
 add_library(agenttrace_core STATIC
   src/domain/core.cpp src/paths/paths.cpp src/index/database.cpp
-  src/domain/models.cpp src/sources/discovery.cpp src/sources/adapters.cpp src/index/search.cpp
+  src/domain/models.cpp src/domain/display.cpp src/sources/discovery.cpp src/sources/adapters.cpp src/index/search.cpp
   src/index/store.cpp src/evidence/evidence.cpp src/export/exporter.cpp
   src/rules/myers_diff.cpp src/rules/managed_block.cpp src/rules/rule_sync.cpp)
 target_include_directories(agenttrace_core PUBLIC include)

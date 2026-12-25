@@ -14,6 +14,17 @@ std::filesystem::path default_data_directory();
 inline constexpr int agenttrace_application_id = 0x41545243;
 struct TurnDetail { TurnRecord turn; std::vector<EventRecord> events; std::vector<std::string> source_paths; };
 struct SessionSnapshot { SessionRecord session; std::vector<TurnRecord> turns; std::vector<EventRecord> events; };
+struct AgentSummary { std::string agent_name; std::uint64_t session_count = 0, logical_bytes = 0; };
+struct TurnSummary { RecordId turn_id; std::uint64_t ordinal; std::string timestamp, summary; };
+struct SessionFile {
+    FileRecord file;
+    RecordId latest_turn_id;
+    std::uint64_t latest_ordinal = 0;
+    std::size_t writes = 0, failures = 0, reads = 0, mentions = 0, unknown = 0;
+    bool candidate_deliverable = false;
+    std::string tag;
+};
+struct WorkspaceSuggestion { std::string path; std::uint64_t frequency; };
 class Store final {
 public:
     explicit Store(const std::filesystem::path& database_path = {}, const ProtectedRoots& roots = {});
@@ -23,9 +34,18 @@ public:
     Store& operator=(const Store&) = delete;
     const std::filesystem::path& path() const noexcept;
     ImportReport ingest(ImportBatch batch, const std::atomic<bool>* stop_flag = nullptr);
+    std::vector<AgentSummary> list_agents() const;
+    std::vector<SessionRecord> timeline(std::string_view project_id = {}, std::string_view agent_name = {}) const;
+    std::vector<FileRecord> list_files(std::string_view project_id = {}, std::string_view agent_name = {}) const;
+    std::vector<SessionFile> list_session_files(std::string_view session_id) const;
+    std::vector<TurnSummary> list_session_turns(std::string_view session_id) const;
+    void register_workspace_root(const std::filesystem::path& path);
+    void remove_workspace_root(const std::filesystem::path& path);
+    std::vector<std::filesystem::path> list_workspace_roots() const;
+    std::vector<WorkspaceSuggestion> suggest_external_workspace_roots(std::size_t limit = 50) const;
     void register_authorized_source_root(const std::filesystem::path& path);
     std::optional<StreamCheckpoint> checkpoint(std::string_view source_path, std::string_view source_id = {},
-                                                std::string_view parser_version = "agenttrace-parser-v3") const;
+                                                std::string_view parser_version = "agenttrace-parser-v4") const;
     std::vector<SourceRecord> sources() const;
     std::vector<ProjectRecord> projects() const;
     std::vector<SessionRecord> sessions(std::string_view project_id = {}) const;
@@ -33,7 +53,9 @@ public:
     std::optional<SessionRecord> session(std::string_view id) const;
     std::vector<TurnRecord> turns(std::string_view session_id) const;
     std::vector<EventRecord> events(std::string_view session_id) const;
-    std::vector<FileRecord> files(std::string_view session_id = {}) const;
+    std::vector<FileRecord> files(std::string_view session_id = {},std::string_view file_key = {}) const;
+    // Index metadata only; no disk probes during session-card rendering.
+    std::map<RecordId,std::string> artifact_previews() const;
     std::map<RecordId, std::vector<RecordId>> file_sessions() const;
     std::vector<FileEvidence> all_file_evidence() const;
     std::vector<FileEvidence> trace(std::string_view path_or_key) const;

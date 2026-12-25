@@ -21,6 +21,10 @@ public:
     void set_theme_mode(std::string_view) override;
     std::vector<AgentSourceInfo> list_sources() override;
     std::vector<ProjectSummary> list_projects() override;
+    std::vector<AgentGroup> list_agents() override;
+    std::vector<std::string> list_workspace_roots() override;
+    std::vector<WorkspaceChoice> suggest_external_workspace_roots() override;
+    ActionResult update_workspace_roots(const std::vector<std::string>&,const std::vector<std::string>&,const GuiScanControl& = {}) override;
     std::uintmax_t total_logical_bytes() override;
     ActionResult add_authorized_directory(std::string_view, const GuiScanControl& = {}) override;
     std::vector<AgentDirectoryCandidate> probe_agent_directories() override;

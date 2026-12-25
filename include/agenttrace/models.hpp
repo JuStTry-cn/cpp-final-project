@@ -9,6 +9,9 @@
 
 namespace agenttrace {
 using RecordId = std::string;
+std::string canonical_agent(std::string_view name);
+std::string clean_display_text(std::string_view raw);
+std::string extract_user_intent(std::string_view raw, std::size_t characters = 38);
 enum class EvidenceState { WriteSucceeded, WriteFailed, Read, Mentioned, UnknownResult };
 const char* to_string(EvidenceState state) noexcept;
 EvidenceState evidence_state(std::string_view name);
@@ -64,6 +67,9 @@ struct FileRecord {
     bool exists_now = false, existence_known = false;
     DiskExistence existence = DiskExistence::Unknown;
     std::uint64_t logical_bytes = 0;
+    bool authorized = false, is_directory = false;
+    std::uint64_t directory_files = 0;
+    bool count_truncated = false;
 };
 struct FileEvidence {
     RecordId id, file_key, session_id, turn_id, event_id;

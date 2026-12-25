@@ -175,6 +175,10 @@ void test_gui_backend(){
         const auto turn=backend.load_turn(page1.keyword_hits[0].turn_id);check(turn.ok&&!turn.conversation_log_path.empty(),"turn details");
         check(std::any_of(turn.messages.begin(),turn.messages.end(),[](const auto& m){return m.role=="user"&&!m.text.empty();}),"role-separated reader preserves user text");
         check(!turn.candidate_artifacts.empty(),"candidate artifact");
+        check(turn.turns.size()==2&&!turn.files.empty()&&turn.session_title.find(u8"显存泄漏")!=std::string::npos,"session navigator and files");
+        SearchFilters agent_scope;agent_scope.agent_name=backend.list_agents().front().name;
+        check(backend.search(agent_scope).sessions.size()==1,"agent view");
+        agent_scope.agent_name="Codex CLI";check(backend.search(agent_scope).files.empty(),"nonmatching agent file filter");
         const auto key=turn.candidate_artifacts.front().file_key;
         auto evidence=backend.load_file_evidence(key,turn.turn_id);
         check(evidence.ok&&evidence.existence==DiskExistence::exists&&!evidence.timeline.empty(),"file key and tri-state existence");
@@ -191,6 +195,10 @@ void test_gui_backend(){
         check(!backend.export_markdown(preview.preview_id,(state/"new.md").u8string()).ok,"state export guard");
         check(!backend.add_authorized_directory(base.u8string()).ok,"cannot authorize a root containing state");
         check(!backend.add_rule_directory(source.u8string(),RuleScope::project).ok,"rule writes cannot target source tree");
+        check(backend.update_workspace_roots({rules.u8string()},{}).ok,"grant external workspace");
+        check(!backend.add_rule_directory(rules.u8string(),RuleScope::project).ok,"workspace cannot become RuleSync write root");
+        check(!backend.export_markdown(preview.preview_id,(rules/"new.md").u8string()).ok,"workspace export guard");
+        check(backend.update_workspace_roots({},{rules.u8string()}).ok,"remove external workspace");
         check(backend.add_rule_directory(rules.u8string(),RuleScope::project).ok,"explicit rule root");
         const auto targets=backend.list_rule_targets();
         const auto target=std::find_if(targets.begin(),targets.end(),[](const auto& t){return fs::u8path(t.path).filename()=="AGENTS.md";});

@@ -210,6 +210,8 @@ Store::Store(const fs::path& requested,const ProtectedRoots& roots):impl_(std::m
         impl_->roots.database=impl_->path;
         impl_->roots.state_roots.push_back(impl_->path.parent_path());
     }
+    // Read authorizations from SQLite on each use so revocation works across open handles.
+    impl_->roots.workspace_roots.clear();
     if(sqlite3_open_v2(impl_->path.u8string().c_str(),&impl_->db,SQLITE_OPEN_READWRITE|SQLITE_OPEN_FULLMUTEX|(memory?SQLITE_OPEN_CREATE:0),nullptr)!=SQLITE_OK)
         throw std::runtime_error("INDEX_OPEN_FAILED");
     if(!memory)validate_state_path(impl_->path,roots);
@@ -243,6 +245,138 @@ void Store::register_authorized_source_root(const fs::path& raw) {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
     auto roots=protected_roots();roots.source_roots.push_back(path);validate_state_path(impl_->path,roots);
     Stmt insert(impl_->db,"INSERT OR IGNORE INTO safety_roots VALUES ('source',?)");insert.values(path.u8string());insert.run();
+}
+namespace {
+fs::path local_workspace(const fs::path& raw) {
+    const auto path=normalize_path(raw.u8string());
+#ifdef _WIN32
+    constexpr auto local=PathDomain::windows_drive;
+#else
+    constexpr auto local=PathDomain::posix;
+#endif
+    if(path.domain!=local||!raw.is_absolute()||path.key.size()<= (local==PathDomain::posix?1u:3u))
+        throw std::invalid_argument("WORKSPACE_MUST_BE_LOCAL_DIRECTORY");
+    for(const auto& part:raw)if(part=="..")throw std::invalid_argument("WORKSPACE_PARENT_TRAVERSAL");
+    return fs::u8path(path.key).make_preferred();
+}
+}
+void Store::register_workspace_root(const fs::path& raw) {
+    const auto path=local_workspace(raw);
+    validate_no_links(path);
+    if(!fs::is_directory(fs::symlink_status(path)))throw std::invalid_argument("WORKSPACE_NOT_DIRECTORY");
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    auto roots=protected_roots();
+    roots.workspace_roots.push_back(path);validate_state_path(impl_->path,roots);
+    Stmt q(impl_->db,"INSERT OR IGNORE INTO safety_roots VALUES ('workspace',?)");q.values(path.u8string());q.run();
+}
+void Store::remove_workspace_root(const fs::path& raw) {
+    const auto path=local_workspace(raw);
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    Stmt q(impl_->db,"DELETE FROM safety_roots WHERE kind='workspace' AND root=?");
+    for(const auto& old:list_workspace_roots())if(path_within(old,path)&&path_within(path,old)) {
+        q.values(old.u8string());q.run();q.reset();
+    }
+}
+std::vector<fs::path> Store::list_workspace_roots()const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    std::vector<fs::path> out;
+    // Early v2 also persisted the source itself as a workspace. It is not revocable here.
+    Stmt q(impl_->db,R"(SELECT root FROM safety_roots WHERE kind='workspace'
+        EXCEPT SELECT root FROM sources EXCEPT SELECT root FROM safety_roots WHERE kind='source' ORDER BY root)");
+    while(q.next())out.push_back(fs::u8path(q.text(0)));
+    return out;
+}
+std::vector<WorkspaceSuggestion> Store::suggest_external_workspace_roots(std::size_t limit)const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    // Do not call files(), fs::absolute, status, canonical or a directory iterator here.
+    auto roots=protected_roots();std::set<std::string> authorized;
+    const auto comparable=[](std::string p) {
+        if(p.size()>1&&p[1]==':')for(auto& c:p)if(c>='A'&&c<='Z')c=char(c+32);
+        return p;
+    };
+    for(auto* group:{&roots.source_roots,&roots.workspace_roots})for(const auto& root:*group)
+        authorized.insert(comparable(normalize_path(root.u8string()).key));
+    std::map<std::string,WorkspaceSuggestion> counts;
+    Stmt q(impl_->db,R"(SELECT f.normalized_path,count(*) FROM evidence e JOIN files f ON f.key=e.file_key GROUP BY f.key)");
+    while(q.next()) {
+        const auto path=normalize_path(q.text(0));if(path.domain==PathDomain::wsl_share)continue;
+        auto dir=path.key;const auto slash=dir.rfind('/');
+        if(dir.find('.',slash+1)!=dir.npos)dir.resize(slash);
+        const std::size_t root_size=path.domain==PathDomain::posix?1:3;
+        if(dir.size()<=root_size)continue;
+        auto key=comparable(dir);
+        bool covered=authorized.count(key.substr(0,root_size))!=0;
+        for(std::size_t n=root_size;!covered&&n<=key.size();++n)
+            if(n==key.size()||key[n]=='/')covered=authorized.count(key.substr(0,n))!=0;
+        if(!covered){auto& v=counts[key];v.path=dir;v.frequency+=q.number(1);}
+    }
+    std::vector<WorkspaceSuggestion> result;
+    for(auto& entry:counts)result.push_back(std::move(entry.second));
+    std::sort(result.begin(),result.end(),[](const auto& a,const auto& b){return a.frequency!=b.frequency?a.frequency>b.frequency:a.path<b.path;});
+    if(result.size()>limit)result.resize(limit);
+    return result;
+}
+std::vector<AgentSummary> Store::list_agents()const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    std::map<std::string,AgentSummary> groups;
+    Stmt q(impl_->db,"SELECT agent,count(*) FROM sessions GROUP BY agent");
+    while(q.next()) {
+        auto name=canonical_agent(q.text(0));auto& a=groups[name];a.agent_name=name;a.session_count+=q.number(1);
+    }
+    // Count each physical asset once within an agent, even across archived hard links.
+    std::set<std::pair<std::string,std::string>> seen;
+    Stmt assets(impl_->db,R"(SELECT s.agent,coalesce(a.asset_key,s.source_id),coalesce(a.bytes,s.logical_bytes)
+        FROM (SELECT DISTINCT agent,source_id,logical_bytes FROM sessions) s LEFT JOIN source_assets a ON a.source_id=s.source_id)");
+    while(assets.next()) {
+        auto name=canonical_agent(assets.text(0));
+        if(seen.emplace(name,assets.text(1)).second)groups[name].logical_bytes+=assets.number(2);
+    }
+    std::vector<AgentSummary> out;for(auto& p:groups)out.push_back(std::move(p.second));
+    std::stable_sort(out.begin(),out.end(),[](const auto& a,const auto& b){return a.session_count>b.session_count;});
+    return out;
+}
+std::vector<SessionRecord> Store::timeline(std::string_view pid,std::string_view agent)const {
+    auto out=sessions(pid);
+    for(auto& s:out)s.agent=canonical_agent(s.agent);
+    if(!agent.empty())out.erase(std::remove_if(out.begin(),out.end(),[&](const auto& s){return s.agent!=agent;}),out.end());
+    return out;
+}
+std::vector<FileRecord> Store::list_files(std::string_view pid,std::string_view agent)const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    if(pid.empty()&&agent.empty())return files();
+    std::set<RecordId> included;for(const auto& s:timeline(pid,agent))included.insert(s.id);
+    auto memberships=file_sessions();auto out=files();
+    out.erase(std::remove_if(out.begin(),out.end(),[&](const auto& f){
+        const auto& ids=memberships[f.key];return std::none_of(ids.begin(),ids.end(),[&](const auto& id){return included.count(id);});
+    }),out.end());return out;
+}
+std::vector<TurnSummary> Store::list_session_turns(std::string_view id)const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::vector<TurnSummary> out;
+    Stmt q(impl_->db,"SELECT id,ordinal,timestamp,user_text FROM turns WHERE session_id=? ORDER BY ordinal");q.values(id);
+    while(q.next())out.push_back({q.text(0),q.number(1),q.text(2),extract_user_intent(q.text(3),80)});
+    return out;
+}
+std::vector<SessionFile> Store::list_session_files(std::string_view id)const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::vector<SessionFile> out;
+    if(id.empty())return out;
+    std::map<RecordId,std::size_t> offsets;
+    for(auto& f:files(id)){offsets.emplace(f.key,out.size());out.emplace_back();out.back().file=std::move(f);}
+    Stmt q(impl_->db,R"(SELECT e.file_key,e.state,e.candidate,e.turn_id,t.ordinal FROM evidence e
+        LEFT JOIN turns t ON t.id=e.turn_id WHERE e.session_id=? ORDER BY e.rowid)");q.values(id);
+    while(q.next()) {
+        auto& f=out.at(offsets.at(q.text(0)));
+        if(q.number(4)>=f.latest_ordinal){f.latest_ordinal=q.number(4);f.latest_turn_id=q.text(3);}
+        f.candidate_deliverable|=q.number(2)!=0;
+        switch(evidence_state(q.text(1))) {
+        case EvidenceState::WriteSucceeded:++f.writes;break;
+        case EvidenceState::WriteFailed:++f.failures;break;
+        case EvidenceState::Read:++f.reads;break;
+        case EvidenceState::Mentioned:++f.mentions;break;
+        case EvidenceState::UnknownResult:++f.unknown;break;
+        }
+    }
+    for(auto& tag:tags())if(offsets.count(tag.file_key)&&(tag.tag=="intermediate"||tag.tag=="final"))out[offsets[tag.file_key]].tag=tag.tag;
+    return out;
 }
 std::vector<SourceRecord> Store::sources()const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::vector<SourceRecord> out;
@@ -279,14 +413,27 @@ std::vector<EventRecord> Store::events(std::string_view sid)const {
     Stmt q(impl_->db,"SELECT id,session_id,turn_id,branch,role,timestamp,call_id,tool_name,status,text,arguments,source_path,json_pointer,source_offset,indexable,cwd FROM events WHERE session_id=? ORDER BY rowid");
     q.values(sid);while(q.next())out.push_back(event_row(q));return out;
 }
-std::vector<FileRecord> Store::files(std::string_view sid)const {
+std::map<RecordId,std::string> Store::artifact_previews()const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    std::map<RecordId,std::string> out;
+    Stmt q(impl_->db,R"(SELECT e.session_id,f.normalized_path FROM evidence e JOIN files f ON f.key=e.file_key
+        WHERE e.candidate=1 OR e.state=? ORDER BY e.candidate DESC,e.rowid DESC)");
+    q.values(to_string(EvidenceState::WriteSucceeded));
+    while(q.next())out.emplace(q.text(0),q.text(1));
+    return out;
+}
+std::vector<FileRecord> Store::files(std::string_view sid,std::string_view key)const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::vector<FileRecord> out;
-    Stmt q(impl_->db,R"(SELECT f.key,f.domain,f.original_path,f.normalized_path,f.logical_bytes FROM files f WHERE
-(?='' OR EXISTS(SELECT 1 FROM evidence e WHERE e.file_key=f.key AND e.session_id=?) OR
-EXISTS(SELECT 1 FROM session_files sf WHERE sf.file_key=f.key AND sf.session_id=?)) ORDER BY f.normalized_path)");
-    const auto roots=protected_roots();auto allowed=roots.source_roots;
+    std::string query="SELECT key,domain,original_path,normalized_path,logical_bytes FROM files WHERE 1";
+    if(!sid.empty())query+=" AND key IN (SELECT file_key FROM evidence WHERE session_id=? UNION SELECT file_key FROM session_files WHERE session_id=?)";
+    if(!key.empty())query+=" AND key=?";
+    Stmt q(impl_->db,query+" ORDER BY normalized_path");
+    if(!sid.empty())q.values(sid,sid);
+    if(!key.empty())q.bind(sid.empty()?1:3,key);
+    auto roots=protected_roots();auto& allowed=roots.source_roots;
     allowed.insert(allowed.end(),roots.workspace_roots.begin(),roots.workspace_roots.end());
-    q.values(sid,sid,sid);while(q.next()) {
+    std::sort(allowed.begin(),allowed.end());allowed.erase(std::unique(allowed.begin(),allowed.end()),allowed.end());
+    while(q.next()) {
         FileRecord f;f.key=q.text(0);f.domain=PathDomain(q.number(1));f.original_path=q.text(2);f.normalized_path=q.text(3);f.logical_bytes=q.number(4);
         refresh_existence(f,allowed);out.push_back(std::move(f));
     }return out;
@@ -388,7 +535,13 @@ ImportReport Store::ingest(ImportBatch b,const std::atomic<bool>* stop_flag) {
     check_scan_stop(stop_flag);
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);auto db=impl_->db;
     if(b.source.id.empty()||b.source.root.empty())throw std::invalid_argument("SOURCE_ID_OR_ROOT_MISSING");
-    auto protected_paths=protected_roots();protected_paths.source_roots.push_back(fs::u8path(b.source.root));validate_state_path(impl_->path,protected_paths);
+    auto protected_paths=protected_roots();protected_paths.source_roots.push_back(fs::u8path(b.source.root));
+    for(const auto& root:b.existence_roots)if(root.u8string()!=b.source.root) {
+        const auto path=local_workspace(root);validate_no_links(path);
+        if(!fs::is_directory(fs::symlink_status(path)))throw std::invalid_argument("WORKSPACE_NOT_DIRECTORY");
+        protected_paths.workspace_roots.push_back(path);
+    }
+    validate_state_path(impl_->path,protected_paths);
     ImportReport report;report.diagnostics=b.diagnostics;report.committed_offset=b.checkpoint.committed_offset;report.unchanged=b.unchanged;
     check_scan_stop(stop_flag);
     sql(db,"BEGIN IMMEDIATE;");
@@ -440,10 +593,10 @@ ImportReport Store::ingest(ImportBatch b,const std::atomic<bool>* stop_flag) {
         Stmt source(db,"INSERT INTO sources VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET root=excluded.root,agent=excluded.agent,imported=excluded.imported,path=excluded.path,parser_version=excluded.parser_version");
         source.values(b.source.id,b.source.kind,b.source.root,b.source.agent,std::uint64_t(b.source.imported),b.source.path,b.source.parser_version);source.run();
         Stmt root(db,"INSERT OR IGNORE INTO safety_roots VALUES ('workspace',?)");
-        for(const auto& path:b.existence_roots){root.values(fs::absolute(path).lexically_normal().u8string());root.run();root.reset();}
+        for(const auto& path:b.existence_roots)if(path.u8string()!=b.source.root){root.values(fs::absolute(path).lexically_normal().u8string());root.run();root.reset();}
         Stmt project(db,"INSERT INTO projects VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,root=excluded.root");
         for(const auto& p:b.projects){check_scan_stop(stop_flag);project.values(p.id,p.name,p.root);project.run();project.reset();}
-        Stmt ses(db,"INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,logical_bytes=excluded.logical_bytes,project_id=excluded.project_id,cwd=excluded.cwd");
+        Stmt ses(db,"INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,agent=excluded.agent,logical_bytes=excluded.logical_bytes,project_id=excluded.project_id,cwd=excluded.cwd");
         for(const auto& s:b.sessions){check_scan_stop(stop_flag);ses.values(s.id,s.source_id,s.project_id,s.native_id,s.branch,s.title,s.agent,s.source_path,std::uint64_t(s.imported),s.logical_bytes,s.cwd);ses.run();ses.reset();}
         Stmt turn(db,"INSERT INTO turns VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET user_text=excluded.user_text,assistant_text=excluded.assistant_text,tool_text=excluded.tool_text,user_norm=excluded.user_norm,assistant_norm=excluded.assistant_norm,tool_norm=excluded.tool_norm");
         Stmt erase_post(db,"DELETE FROM postings WHERE turn_id=?"),post(db,"INSERT OR IGNORE INTO postings VALUES (?,?)");
@@ -498,7 +651,7 @@ ImportReport Store::ingest(ImportBatch b,const std::atomic<bool>* stop_flag) {
 std::vector<SearchHit> Store::search(const SearchQuery& input)const {
     if(input.text.empty()||input.limit==0)return {};
     const auto normalized=normalize_search_text(input.text);auto terms=tokenize(input.text);
-    if(terms.empty()&&input.project_id.empty()&&input.source.empty()&&input.session_id.empty())
+    if(terms.empty()&&input.project_id.empty()&&input.source.empty()&&input.session_id.empty()&&input.agent_name.empty())
         throw NeedsScopeError();
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);auto db=impl_->db;
     std::vector<std::string> candidates;
@@ -525,10 +678,10 @@ WHERE (?='' OR s.project_id=? OR s.project_id IN(SELECT id FROM projects WHERE n
         while(q.next())candidates.push_back(q.text(0));
     }
     std::vector<SearchHit> hits;
-    Stmt row(db,R"(SELECT t.id,t.session_id,s.project_id,src.kind,t.branch,t.ordinal,t.user_text,t.assistant_text,t.tool_text,t.user_norm,t.assistant_norm,t.tool_norm
+    Stmt row(db,R"(SELECT t.id,t.session_id,s.project_id,src.kind,t.branch,t.ordinal,t.user_text,t.assistant_text,t.tool_text,t.user_norm,t.assistant_norm,t.tool_norm,s.agent
 FROM turns t JOIN sessions s ON s.id=t.session_id JOIN sources src ON src.id=s.source_id WHERE t.id=?)");
     for(const auto& id:candidates) {
-        row.values(id);if(row.next()) {
+        row.values(id);if(row.next()&&(input.agent_name.empty()||canonical_agent(row.text(12))==input.agent_name)) {
             for(int field=0;field<(input.include_tools?3:2);++field)if(row.text(9+field).find(normalized)!=std::string::npos) {
                 auto snippet=centered_snippet(row.text(6+field),input.text);
                 hits.push_back({row.text(0),row.text(1),row.text(2),row.text(3),row.text(4),snippet,

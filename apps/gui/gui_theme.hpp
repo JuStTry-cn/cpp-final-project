@@ -29,7 +29,7 @@ inline const Tokens studio={
     rgb(0xEFF8FF),rgb(0x175CD3),rgb(0xE6FFEC),rgb(0xFFEBE9),
     rgb(0xFFFFFF),rgb(0xF1F5F9),rgb(0xCBD5E1),rgb(0x94A3B8),rgb(0x1E293B),
     rgb(0xE8EDF4),rgb(0xFFFFFF),rgb(0xD6DFEB),rgb(0x0F172A,15),rgb(0xFFFFFF),rgb(0x2563EB)};
-struct FontStack {ImFont* body=nullptr;ImFont* heading=nullptr;ImFont* small=nullptr;ImFont* mono=nullptr;};
+struct FontStack {ImFont* body=nullptr;ImFont* bold=nullptr;ImFont* heading=nullptr;ImFont* small=nullptr;ImFont* mono=nullptr;};
 inline FontStack fonts;
 inline bool light=false;
 inline float scale=1.f;
