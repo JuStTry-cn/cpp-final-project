@@ -26,7 +26,7 @@ bool write_tool(const std::string& s) {
     return names.count(basename_tool(s))!=0;
 }
 bool read_tool(const std::string& s) {
-    static const std::set<std::string> names={"read_file","read","view_file","view_image","open_file","cat","view"};
+    static const std::set<std::string> names={"read_file","read","view_file","view_image","viewimage","open_file","cat","view"};
     return names.count(basename_tool(s))!=0;
 }
 // Embedded JSON is a second trust boundary: it was originally just a string.
@@ -63,7 +63,7 @@ std::string uri_path(std::string_view path) {
 void scan_paths(std::string_view text,std::set<std::string>& out,bool tool) {
     const auto delimiter=[](unsigned char c){return c<=32||std::string_view("\"'`<>|*?()[]{},;").find(char(c))!=std::string_view::npos;};
     const auto punctuation=[](std::string_view suffix){
-        for(auto s:{u8"。",u8"，",u8"；",u8"：",u8"、",u8"（",u8"）",u8"「",u8"」"})if(suffix.substr(0,3)==s)return true;
+        for(auto s:{u8"。",u8"，",u8"；",u8"：",u8"、",u8"（",u8"）",u8"「",u8"」",u8"“",u8"”",u8"‘",u8"’",u8"【",u8"】",u8"　"})if(suffix.substr(0,3)==s)return true;
         return false;
     };
     const auto consider=[&](std::string_view token,bool quoted) {
@@ -92,11 +92,16 @@ void scan_paths(std::string_view text,std::set<std::string>& out,bool tool) {
     };
     for(std::size_t i=0;i<text.size()&&out.size()<4096;) {
         const auto start=i;
-        if(text[i]=='\''||text[i]=='"'||text[i]=='`') {
-            const auto quote=text[i++];
-            while(i<text.size()&&text[i]!=quote&&text[i]!='\n'&&i-start<=4097)++i;
-            if(i<text.size()&&text[i]==quote){consider(text.substr(start+1,i-start-1),true);++i;continue;}
-            i=start+1;continue;
+        const auto prefix=text.substr(i,3);
+        if(text[i]=='\''||text[i]=='"'||text[i]=='`'||prefix==u8"“"||prefix==u8"‘") {
+            const auto close=prefix==u8"“"?std::string_view(u8"”"):prefix==u8"‘"?std::string_view(u8"’"):text.substr(i,1);
+            i+=close.size();const auto begin=i;
+            // Preserve spaces only within a matched pair. A stray quote in
+            // prose cannot pair across another quote, bracket or line break.
+            while(i<text.size()&&i-begin<=4096&&text[i]!='\n'&&text[i]!='\r'&&text[i]!='\t'&&
+                  std::string_view("\"'`()[]{}<>").find(text[i])==text.npos&&!punctuation(text.substr(i)))++i;
+            if(text.substr(i,close.size())==close){consider(text.substr(begin,i-begin),true);i+=close.size();continue;}
+            i=begin;continue;
         }
         if(delimiter(text[i])){++i;continue;}
         if(punctuation(text.substr(i))){i+=3;continue;}
@@ -131,7 +136,7 @@ std::vector<std::string> call_paths(const EventRecord& e) {
     try {
         const auto args=tool_json(e.arguments);
         if(args.is_object()) {
-            for(const auto* key:{"path","file_path","notebook_path","filepath","filename","target_file","file","Path","AbsolutePath","TargetFile"})
+            for(const auto* key:{"path","file_path","image_path","notebook_path","filepath","filename","target_file","file","Path","AbsolutePath","TargetFile"})
                 if(args.contains(key)&&args[key].is_string())targets.insert(args[key].get<std::string>());
             if(basename_tool(e.tool_name)=="apply_patch")for(const auto* key:{"patch","input"})
                 if(args.contains(key)&&args[key].is_string())patch=args[key].get<std::string>();
@@ -157,10 +162,27 @@ std::vector<std::string> call_paths(const EventRecord& e) {
     }
     return {targets.begin(),targets.end()};
 }
+std::set<std::string> presented_files(const EventRecord& e) {
+    std::set<std::string> out;
+    const auto input=tool_json(e.arguments);
+    const auto file=[&](const J& item) {
+        if(item.is_string())out.insert(item.get<std::string>());
+        else if(item.is_object())for(const auto* key:{"file_path","path","file"})
+            if(item.contains(key)&&item[key].is_string())out.insert(item[key].get<std::string>());
+    };
+    const auto& files=input.contains("files")?input["files"]:input;
+    if(files.is_array())for(const auto& item:files)file(item);
+    else if(files.is_null())return mentions(e.arguments,true);
+    else file(files);
+    return out;
+}
 int result_status(const EventRecord& e) {
     auto status=lower(e.status);
     // The native envelope is authoritative even if the output quotes a
     // successful command or contains a JSON object claiming success.
+    if(status=="qoder:completed")return 1;
+    if(status=="qoder:failed")return -1;
+    if(status=="qoder:unknown")return 0;
     if(status=="agy:done")return 1;
     if(status=="agy:error")return -1;
     if(status=="agy:unknown")return 0;
@@ -357,6 +379,8 @@ void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes,co
         const auto& e=b.events[i];
         if(e.role=="tool_call") {
             const bool write=write_tool(e.tool_name),read=read_tool(e.tool_name);
+            const bool present=b.source.kind=="qoder_sqlite"&&basename_tool(e.tool_name)=="present_files";
+            bool delivered=false;
             EvidenceState state=EvidenceState::UnknownResult;
             std::string reason="Tool call has no unique matched return";
             auto key=PairKey{e.session_id,e.branch,e.call_id};
@@ -364,6 +388,7 @@ void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes,co
             if(!e.call_id.empty()&&calls[key].size()==1&&result!=returns.end()&&result->second.size()==1&&result->second.front()>&e&&
                (result->second.front()->tool_name.empty()||basename_tool(result->second.front()->tool_name)==basename_tool(e.tool_name))) {
                 const auto outcome=result_status(*result->second.front());
+                delivered=present&&outcome>0;
                 if(write&&outcome>0){state=EvidenceState::WriteSucceeded;reason=u8"已按会话、分支和调用 ID 匹配写入成功的返回";}
                 else if(write&&outcome<0){state=EvidenceState::WriteFailed;reason=u8"已匹配失败的写入返回";}
                 else if(read&&outcome>0){state=EvidenceState::Read;reason=u8"已匹配成功的读取返回";}
@@ -371,6 +396,9 @@ void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes,co
             }
             if(write||read) {
                 for(const auto& p:call_paths(e))add(e,p,state,false,reason);
+            } else if(present) {
+                for(const auto& p:presented_files(e))add(e,p,EvidenceState::Mentioned,delivered,
+                    delivered?u8"助手展示的候选交付文件，未确认写入":u8"工具参数提及，未确认交付");
             } else {
                 // Shell success and arbitrary MCP results do not establish what was written.
                 for(const auto& p:mentions(e.arguments,true))add(e,p,EvidenceState::Mentioned,false,u8"工具参数提及，未确认写入");

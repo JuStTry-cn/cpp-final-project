@@ -1,5 +1,6 @@
 #include "agenttrace/directory_walk.hpp"
 #include "agenttrace/sources.hpp"
+#include "sqlite_source.hpp"
 #include "agenttrace/discovery.hpp"
 #include "agenttrace/store.hpp"
 #include "agenttrace/core.hpp"
@@ -477,7 +478,7 @@ void init(ImportBatch& b,const fs::path& file,std::string kind,const ReadOptions
         else if(name==".dsh"||name=="dsh-home"){b.source.agent="DeepSeek Harness";break;} // workspace slugs can be agent names
         else if(name==".codebuddy"||name=="codebuddy-home")b.source.agent="CodeBuddy";
         else if(name==".workbuddy"||name=="workbuddy-home"||name=="workbuddy")b.source.agent="WorkBuddy";
-        else if(name==".qoder"||name=="qoder-home"||name=="qoder-cn"||name=="com.qodercn.app.stable")b.source.agent="Qoder";
+        else if(name==".qoder"||name=="qoder-home"||name=="qoder-cn"||name=="com.qodercn.app.stable"||name=="qoder_data")b.source.agent="Qoder";
     }
     b.source.imported=imported;b.existence_roots.push_back(fs::u8path(b.source.root));
     b.existence_roots.insert(b.existence_roots.end(),o.workspace_roots.begin(),o.workspace_roots.end());
@@ -901,9 +902,196 @@ public:
         return b;
     }
 };
+bool qoder_filename(const fs::path& path) {
+    auto name=path.filename().u8string();
+    for(auto& c:name)if(c>='A'&&c<='Z')c+='a'-'A';
+    return name=="main.sqlite";
+}
+// The WAL is a separate changing file, not a JSONL append to the main DB.
+// Capture stamps before opening the transaction so a concurrent commit can
+// never be mistaken for part of a snapshot that predates that commit.
+bool qoder_files(const fs::path& file,const ReadOptions& o,ImportBatch* batch) {
+    if(!qoder_filename(file))return false;
+#ifdef _WIN32
+    if(normalize_path(file.u8string()).domain!=PathDomain::windows_drive||GetDriveTypeW(file.root_path().c_str())!=DRIVE_FIXED)
+        throw std::invalid_argument("SOURCE_FIXED_DRIVE_REQUIRED");
+#endif
+    if(!safe_regular(file))return false;
+    ReadOnlyFile main(file);
+    if(main.size()<16||main.read(0,16)!=std::string("SQLite format 3\0",16))return false;
+    const auto sidecar=[&](const char* suffix){
+        const auto path=fs::u8path(file.u8string()+suffix);
+        validate_no_links(path,true);
+        if(!fs::exists(fs::symlink_status(path)))return false;
+        if(!safe_regular(validate_source_path(path,o)))throw std::invalid_argument("SQLITE_SIDECAR_REFUSED");
+        return true;
+    };
+    const bool wal=sidecar("-wal"),shm=sidecar("-shm");
+    sidecar("-journal");
+    if(wal&&!shm)throw sqlite_source::Busy(); // Never let a reader initialize shared memory.
+    if(!batch)return true;
+    auto& cp=batch->checkpoint;
+    cp.source_id=batch->source.id;cp.source_path=file.u8string();cp.parser_version=source_parser_version;
+    cp.identity=main.identity();cp.boundary_fingerprint="sqlite-v1";
+    const auto observe=[&](const ReadOnlyFile& f){
+        cp.observed_size+=f.size();
+        cp.boundary_fingerprint+="|"+f.identity()+":"+std::to_string(f.size())+":"+f.modification_stamp()+":"+fingerprint(f,f.size());
+        batch->assets.push_back({stable_id("asset",f.identity()),f.path().u8string(),f.size()});
+        f.verify_unchanged();
+    };
+    observe(main);
+    if(wal)observe(ReadOnlyFile(fs::u8path(file.u8string()+"-wal")));
+    cp.committed_offset=cp.observed_size;
+    return true;
+}
+bool qoder_schema(const sqlite_source::Snapshot& db,bool& workspaces) {
+    sqlite_source::Rows tables(db,"SELECT name FROM sqlite_master WHERE type='table' AND rootpage>0 "
+                                  "AND name IN ('chat_sessions','chat_session_messages','workspaces')");
+    bool sessions=false,messages=false;
+    while(tables.next()) {
+        const auto name=tables.text(0);
+        if(name=="chat_sessions")sessions=true;
+        if(name=="chat_session_messages")messages=true;
+        if(name=="workspaces")workspaces=true;
+    }
+    return sessions&&messages;
+}
+void qoder_message(Parser& parser,const J& meta,std::uint64_t rowid,const std::string& role,const std::string& bytes) {
+    const auto payload=bounded_json(bytes,parser.budget,parser.o.stop_flag,max_jsonl_record_bytes);
+    const auto parts=payload.find("parts");
+    if(parts==payload.end()||!parts->is_array())return;
+    // A single prompt may contain multiple visible parts separated by context
+    // or thinking. Never start a turn for those hidden parts or tool returns.
+    std::string text;
+    for(const auto& part:*parts) {
+        check_scan_stop(parser.o.stop_flag);
+        if(str(part,"type")!="text"||!part.contains("text")||!part["text"].is_string())continue;
+        if(!text.empty())text+='\n';
+        text+=part["text"].get_ref<const std::string&>();
+    }
+    if(text.find_first_not_of(" \t\n\r")!=text.npos&&(role=="user"||role=="assistant"||role=="system"))
+        parser.emit(meta,rowid,"/parts",role,std::move(text));
+    for(std::size_t n=0;n<parts->size();++n) {
+        check_scan_stop(parser.o.stop_flag);
+        const auto& part=(*parts)[n];
+        if(str(part,"type")!="tool"||!part.contains("tool")||!part["tool"].is_object())continue;
+        const auto& tool=part["tool"];
+        const auto call=context_string(tool,"id"),name=context_string(tool,"name"),status=str(tool,"status");
+        const auto pointer="/parts/"+std::to_string(n)+"/tool";
+        parser.emit(meta,rowid,pointer,"tool_call",{},call,name,str(tool,"input"));
+        // A response may itself contain an unrelated exit code or JSON status.
+        parser.emit(meta,rowid,pointer,"tool",str(tool,"response"),call,name,{},
+                    status=="completed"?"qoder:completed":status=="failed"?"qoder:failed":"qoder:unknown");
+    }
+}
+void qoder_rows(const sqlite_source::Snapshot& db,Parser& parser,bool workspaces) {
+    using sqlite_source::Rows;
+    auto& b=parser.b;auto& budget=parser.budget;const auto& o=parser.o;
+    struct Workspace {std::string name,root;};
+    std::map<std::string,Workspace> roots;
+    if(workspaces) {
+        Rows ws(db,"SELECT workspace_id,name,root_paths_json FROM workspaces WHERE deleted_at IS NULL");
+        while(ws.next()) {
+            check_scan_stop(o.stop_flag);
+            if(roots.size()>=max_source_events)throw SourceLimit("SOURCE_EVENT_BUDGET_EXCEEDED");
+            const auto id=ws.text(0),name=ws.text(1),paths=ws.text(2,max_jsonl_record_bytes);
+            budget.account(id.size()+name.size());
+            std::string root;
+            if(!paths.empty()) {
+                const auto value=bounded_json(paths,budget,o.stop_flag);
+                if(value.is_array()&&!value.empty()&&value[0].is_string())root=value[0].get<std::string>();
+            }
+            roots.emplace(id,Workspace{name,root});
+        }
+    }
+    std::map<std::string,std::size_t> active;
+    std::vector<sqlite3_int64> created;
+    Rows sessions(db,"SELECT session_id,title,cwd,git_branch,created_at,workspace_id FROM chat_sessions WHERE deleted_at IS NULL");
+    while(sessions.next()) {
+        check_scan_stop(o.stop_flag);
+        if(active.size()>=max_source_events)throw SourceLimit("SOURCE_EVENT_BUDGET_EXCEEDED");
+        const auto id=sessions.text(0),title=sessions.text(1),branch=sessions.text(3);
+        if(id.empty()||!active.emplace(id,b.sessions.size()).second)throw std::runtime_error("SQLITE_SOURCE_INVALID_SESSION");
+        const auto workspace=roots.find(sessions.text(5));auto cwd=sessions.text(2);
+        if(cwd.empty()&&workspace!=roots.end())cwd=workspace->second.root;
+        if(cwd.empty())cwd=parser.file.parent_path().u8string();
+        budget.account(id.size()+cwd.size()+b.source.path.size());
+        const auto projects=b.projects.size();
+        parser.session({{"session_id",id},{"title",title.empty()?id:title},{"cwd",cwd},{"branch",branch.empty()?"main":branch}});
+        if(b.projects.size()!=projects&&workspace!=roots.end()&&!workspace->second.name.empty()) {
+            budget.account(workspace->second.name.size());b.projects.back().name=workspace->second.name;
+        }
+        created.push_back(sessions.number(4));
+    }
+    // Sort only fixed-size row references. An ORDER BY on payload_json rows
+    // could spool the entire history to a temporary SQLite database. Resolve
+    // each payload exactly once, in order, inside the same read transaction.
+    struct Message {std::size_t session;sqlite3_int64 sequence,rowid;};
+    std::vector<Message> order;
+    Rows keys(db,"SELECT session_id,sequence,rowid FROM chat_session_messages");
+    while(keys.next()) {
+        check_scan_stop(o.stop_flag);
+        const auto it=active.find(keys.text(0));if(it==active.end())continue;
+        if(order.size()>=max_source_events)throw SourceLimit("SOURCE_EVENT_BUDGET_EXCEEDED");
+        order.push_back({it->second,keys.number(1),keys.number(2)});
+    }
+    std::sort(order.begin(),order.end(),[&](const Message& a,const Message& c){
+        if(a.session!=c.session)return b.sessions[a.session].native_id<b.sessions[c.session].native_id;
+        return std::tie(a.sequence,a.rowid)<std::tie(c.sequence,c.rowid);
+    });
+    Rows message(db,"SELECT role,created_at,payload_json FROM chat_session_messages WHERE rowid=?");
+    for(const auto& ref:order) {
+        check_scan_stop(o.stop_flag);
+        message.bind_row(ref.rowid);
+        if(!message.next())throw std::runtime_error("SQLITE_SOURCE_ROW_MISSING");
+        const auto& s=b.sessions[ref.session];const auto when=message.number(1);
+        const J meta={{"session_id",s.native_id},{"branch",s.branch},{"created_at",when?when:created[ref.session]}};
+        const auto bytes=message.text(2,std::min(o.max_record_bytes,max_jsonl_record_bytes));
+        try {qoder_message(parser,meta,ref.rowid,message.text(0),bytes);}
+        catch(const std::invalid_argument&) {
+            if(b.diagnostics.size()>=10000)throw SourceLimit("SOURCE_DIAGNOSTIC_BUDGET_EXCEEDED");
+            budget.account(b.source.path.size());
+            b.diagnostics.push_back({b.source.path,"JSON_DOCUMENT_INVALID",std::uint64_t(ref.rowid)});
+        }
+    }
+}
+class QoderAdapter final:public ISourceAdapter {
+public:
+    std::string kind()const override{return "qoder_sqlite";}
+    bool accepts(const fs::path& raw,const ReadOptions& o)const override {
+        if(!qoder_filename(raw))return false;
+        const auto file=validate_source_path(raw,o);
+        if(!qoder_files(file,o,nullptr))return false;
+        try {
+            sqlite_source::Snapshot db(file,o.stop_flag);bool workspaces=false;
+            return qoder_schema(db,workspaces);
+        }catch(const ScanCancelled&){throw;}catch(const sqlite_source::Busy&){throw;}
+        catch(const std::runtime_error&){return false;}
+    }
+    ImportBatch read(const fs::path& raw,const ReadOptions& o)const override {
+        check_scan_stop(o.stop_flag);
+        const auto file=validate_source_path(raw,o);
+        ImportBatch b;init(b,file,kind(),o);b.source.agent="Qoder";
+        if(!qoder_files(file,o,&b))throw std::invalid_argument("SQLITE_SOURCE_UNSUPPORTED");
+        b.expected_checkpoint=o.checkpoint;b.checkpoint_cas=true;
+        const auto& cp=b.checkpoint;
+        if(o.checkpoint&&o.checkpoint->source_id==cp.source_id&&o.checkpoint->parser_version==cp.parser_version&&
+           o.checkpoint->identity==cp.identity&&o.checkpoint->observed_size==cp.observed_size&&
+           o.checkpoint->boundary_fingerprint==cp.boundary_fingerprint) {
+            b.checkpoint=*o.checkpoint;b.unchanged=true;b.incremental=true;return b;
+        }
+        auto options=o;options.checkpoint.reset();options.prior_sessions.clear();
+        Parser parser(b,file,options);
+        sqlite_source::Snapshot db(file,o.stop_flag);bool workspaces=false;
+        if(!qoder_schema(db,workspaces))throw std::invalid_argument("SQLITE_SOURCE_UNSUPPORTED");
+        qoder_rows(db,parser,workspaces);
+        return b;
+    }
+};
 struct Registration {
     Registration() {
         auto& r=AdapterRegistry::instance();
+        r.add(std::make_unique<QoderAdapter>());
         r.add(std::make_unique<DesktopAdapter>());r.add(std::make_unique<ClineAdapter>());
         r.add(std::make_unique<DshAdapter>());r.add(std::make_unique<JsonConversationAdapter>(true));
         r.add(std::make_unique<CopilotAdapter>());r.add(std::make_unique<JsonConversationAdapter>(false));r.add(std::make_unique<CliAdapter>());
@@ -946,7 +1134,8 @@ std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptio
         if(unsupported_compression(root))return out;
         ReadOnlyFile verify(root,o.allow_unc);
         try{out.push_back({root,AdapterRegistry::instance().detect(root,o).kind()});}
-        catch(const std::invalid_argument&){if(diagnostics)diagnostics->push_back({root.u8string(),"NO_READABLE_CONVERSATION: unsupported or encrypted file",0});}
+        catch(const sqlite_source::Busy& e){if(diagnostics)diagnostics->push_back({root.u8string(),e.what(),0,true});}
+        catch(const std::invalid_argument&){if(!qoder_filename(root)&&diagnostics)diagnostics->push_back({root.u8string(),"NO_READABLE_CONVERSATION: unsupported or encrypted file",0});}
         return out;
     }
     const auto issue=[&](const fs::path& p,const char* code){
@@ -979,12 +1168,13 @@ std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptio
             if(fs::is_directory(status))return !desktop(path);
             if(fs::is_regular_file(status)&&!orca_root_entry&&
                       path.filename()!="transcript.jsonl"&&!unsupported_compression(path)&&
-                      (path.extension()==".jsonl"||path.extension()==".json"||is_zstd_jsonl(path))) {
+                      (path.extension()==".jsonl"||path.extension()==".json"||qoder_filename(path)||is_zstd_jsonl(path))) {
                 ReadOnlyFile verify(path,o.allow_unc);
                 try {out.push_back({path,AdapterRegistry::instance().detect(path,o).kind()});}
                 catch(const std::invalid_argument&) {} // Non-conversation JSON is normal.
             }
         } catch(const ScanCancelled&){throw;}
+        catch(const sqlite_source::Busy& e){issue(raw_path,e.what());}
         catch(const std::exception& e) {
             // Keep paths separate and never forward raw parser content to diagnostics.
             issue(raw_path,std::string_view(e.what())=="SOURCE_OPEN_FAILED"?"SOURCE_OPEN_FAILED":"SCAN_LINK_OR_ACCESS_REFUSED");
@@ -1012,10 +1202,10 @@ ReadJob prepare_read(Store& store,const fs::path& p,std::string kind,ReadOptions
     if(kind=="workbuddy")kind="workbuddy_history";
     const auto& adapter=kind=="auto"?AdapterRegistry::instance().detect(p,o):AdapterRegistry::instance().get(kind);
     const auto file=adapter.kind()=="desktop_session"?desktop_transcript(p):(adapter.kind()=="cline_task"&&safe_directory(p)?p/"api_conversation_history.json":p);
-    if(adapter.kind()=="cli_jsonl"||adapter.kind()=="desktop_session") {
+    if(adapter.kind()=="cli_jsonl"||adapter.kind()=="desktop_session"||adapter.kind()=="qoder_sqlite") {
         const auto sid=source_record_id(adapter.kind(),file);
         o.checkpoint=store.checkpoint(file.u8string(),sid,source_parser_version);
-        if(o.checkpoint&&!is_zstd_jsonl(file))o.prior_sessions=store.sessions_for_source(sid);
+        if(o.checkpoint&&adapter.kind()!="qoder_sqlite"&&!is_zstd_jsonl(file))o.prior_sessions=store.sessions_for_source(sid);
     }
     return {p,&adapter,std::move(o)};
 }

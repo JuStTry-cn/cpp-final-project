@@ -56,7 +56,7 @@ void help() {
     std::cout<<"AgentTrace "<<version()<<"\n"
 "Usage: agenttrace_cli --version | --help | self-check\n"
 "  scan <root> --db <path>\n"
-"  import <file_or_dir> --kind <auto|cline|copilot_export|desktop|cli|dsh|workbuddy|generic_json> --db <path>\n"
+"  import <file_or_dir> --kind <auto|cline|copilot_export|desktop|cli|dsh|workbuddy|qoder_sqlite|generic_json> --db <path>\n"
 "  search <query> --db <path> [--project <id|name|root>] [--agent <name>] [--source <kind|id>] [--session <id>]\n"
 "  trace <file_path_or_key> --db <path>\n"
 "  locate --db <path> [--session <id>]\n"

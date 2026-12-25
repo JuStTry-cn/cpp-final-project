@@ -441,8 +441,106 @@ void regression_agent_families() {
     }
     std::cout<<"PASS synthetic agent families, nested inventory, summaries and expanded rule whitelist\n";
 }
+int run_cli(std::vector<std::string> args);
+void regression_qoder() {
+    Temp temp;
+    const auto root=temp.path/"Qoder_data",file=root/"main.sqlite",wal=root/"main.sqlite-wal";
+    fs::create_directories(root);
+    sqlite3* handle=nullptr;REQUIRE(sqlite3_open(file.u8string().c_str(),&handle)==SQLITE_OK);
+    std::unique_ptr<sqlite3,decltype(&sqlite3_close_v2)> writer(handle,sqlite3_close_v2);
+    const auto exec=[&](const char* sql){REQUIRE(sqlite3_exec(handle,sql,nullptr,nullptr,nullptr)==SQLITE_OK);};
+    exec("CREATE TABLE unrelated(id TEXT);");
+    ReadOptions o;o.authorized_root=root;
+    const auto& adapter=AdapterRegistry::instance().get("qoder_sqlite");
+    std::vector<Diagnostic> issues;
+    REQUIRE(!adapter.accepts(file,o)&&discover_sources(file,o,&issues).empty()&&issues.empty());
+    exec(R"sql(
+        CREATE TABLE workspaces(workspace_id TEXT, name TEXT, root_paths_json TEXT, deleted_at INTEGER);
+        CREATE TABLE chat_sessions(session_id TEXT, title TEXT, cwd TEXT, workspace_id TEXT, git_branch TEXT,
+                                   created_at INTEGER,updated_at INTEGER,deleted_at INTEGER);
+        CREATE TABLE chat_session_messages(session_id TEXT, message_id TEXT,turn_id TEXT,sequence INTEGER,role TEXT,
+                                           status TEXT,created_at INTEGER,payload_json TEXT);
+        INSERT INTO workspaces VALUES('w','Synthetic project','["C:/synthetic"]',NULL);
+        INSERT INTO chat_sessions VALUES('alive','合成会话',NULL,'w','feature',1704067200123,NULL,NULL),
+                                         ('gone','删除会话','C:/unused','w','other',1704067200123,NULL,1);
+        INSERT INTO chat_session_messages VALUES
+          ('gone','x','t',1,'user','completed',1704067200123,'{"parts":[{"type":"text","text":"deleted prompt"}]}'),
+          ('alive','a','t',2,'assistant','completed',1704067201123,'{"parts":[
+            {"type":"thinking","text":"private hidden reasoning"},
+            {"type":"tool","tool":{"id":"w1","name":"Write","status":"completed","input":{"file_path":"report.md"},"response":{"error":"quoted"}}},
+            {"type":"tool","tool":{"id":"w2","name":"Edit","status":"failed","input":{"file_path":"failed.cpp"},"response":"ok"}},
+            {"type":"tool","tool":{"id":"w3","name":"Write","status":"running","input":{"file_path":"pending.cpp"},"response":{"success":true}}},
+            {"type":"tool","tool":{"id":"r1","name":"Read","status":"completed","input":{"file_path":"read.txt"}}},
+            {"type":"tool","tool":{"id":"r2","name":"ViewImage","status":"completed","input":{"image_path":"photo.png"}}},
+            {"type":"tool","tool":{"id":"p1","name":"present_files","status":"completed","input":{"files":["C:/synthetic/final deck.pdf",{"path":"final.zip"}]}}},
+            {"type":"tool","tool":{"id":"s1","name":"PowerShell","status":"completed","input":{"command":"echo C:/synthetic/cli.txt"},"response":"C:/synthetic/output.txt"}},
+            {"type":"text","text":"完成回复"}]}'),
+          ('alive','u','t',1,'user','completed',1704067200123,'{"parts":[{"type":"text","text":"中文提问"},{"type":"thinking","text":"hidden"},{"type":"text","text":"生成报告"}]}'),
+          ('alive','h','t',1,'user','completed',1704067200456,'{"parts":[{"type":"thinking","text":"hidden"}]}');
+    )sql");
+    const auto before=source_snapshot(root);
+    REQUIRE(discover_local_agents(root).size()==1);
+    const auto sources=discover_sources(root,o,&issues);
+    REQUIRE(sources.size()==1&&sources[0].kind=="qoder_sqlite"&&issues.empty());
+    Store store(temp.path/"state/index.sqlite3");
+    const auto scan=[&] {
+        ImportReport report;bool done=false;
+        REQUIRE(import_sources(store,sources,o,[&](const auto&,const IngestResult& result){
+            if(result.error)std::rethrow_exception(result.error);
+            report=result.report;done=true;
+        }));
+        REQUIRE(done&&report.diagnostics.empty());return report;
+    };
+    REQUIRE(scan().turns==1&&store.stats().sessions==1);
+    const auto session=native(store,"alive");
+    REQUIRE(session.agent=="Qoder"&&session.branch=="feature"&&session.title==u8"合成会话"&&session.cwd=="C:/synthetic");
+    REQUIRE(store.list_agents().size()==1&&store.list_agents().front().agent_name=="Qoder");
+    REQUIRE(store.projects().front().name=="Synthetic project");
+    const auto turns=store.turns(session.id);
+    REQUIRE(turns.size()==1&&turns[0].timestamp=="2024-01-01T00:00:00.123Z");
+    REQUIRE(turns[0].user_text==u8"中文提问\n生成报告"&&turns[0].assistant_text==u8"完成回复");
+    REQUIRE(query(store,u8"中文提问").size()==1&&query(store,"hidden").empty()&&query(store,"deleted").empty());
+    const auto evidence=[&](std::string path,EvidenceState state,bool candidate=false){
+        const auto matches=store.trace("C:/synthetic/"+path);
+        REQUIRE(matches.size()==1&&matches.front().state==state&&matches.front().candidate_deliverable==candidate);
+        REQUIRE(!matches.front().call_id.empty()&&matches.front().turn_id==turns.front().id);
+    };
+    evidence("report.md",EvidenceState::WriteSucceeded);evidence("failed.cpp",EvidenceState::WriteFailed);
+    evidence("pending.cpp",EvidenceState::UnknownResult);evidence("read.txt",EvidenceState::Read);evidence("photo.png",EvidenceState::Read);
+    evidence("final deck.pdf",EvidenceState::Mentioned,true);evidence("final.zip",EvidenceState::Mentioned,true);
+    evidence("cli.txt",EvidenceState::Mentioned);evidence("output.txt",EvidenceState::Mentioned);
+    REQUIRE(scan().unchanged&&source_snapshot(root)==before);
+    exec("BEGIN EXCLUSIVE;");
+    const auto busy=discover_sources(root,o,&issues);
+    exec("ROLLBACK;");
+    REQUIRE(busy.empty()&&issues.size()==1&&issues[0].message=="SQLITE_SOURCE_BUSY");
+    issues.clear();
+    REQUIRE(scalar(handle,"PRAGMA journal_mode=WAL")=="wal");
+    exec("PRAGMA wal_autocheckpoint=0; UPDATE chat_sessions SET updated_at=1704067202123;");
+    const auto main_hash=sha256(read(file)),wal_hash=sha256(read(wal));
+    const auto live=source_snapshot(root);
+    REQUIRE(scan().rebuilt);REQUIRE(scan().unchanged);REQUIRE(source_snapshot(root)==live);
+    exec(R"sql(INSERT INTO chat_session_messages VALUES('alive','u2','t2',3,'user','completed',1704067202123,
+               '{"parts":[{"type":"text","text":"增量追加问题"}]}');)sql");
+    REQUIRE(main_hash==sha256(read(file))&&wal_hash!=sha256(read(wal)));
+    const auto appended=source_snapshot(root);
+    REQUIRE(discover_sources(root,o,&issues).size()==1&&issues.empty());
+    const auto rebuilt=scan();
+    REQUIRE(rebuilt.rebuilt&&!rebuilt.unchanged&&store.turns(session.id).size()==2&&query(store,u8"增量追加").size()==1);
+    REQUIRE(scan().unchanged&&source_snapshot(root)==appended);
+    // Unlike the in-process reader, the CLI cannot reuse the writer's shm mapping.
+    const auto second=temp.path/"independent/index.sqlite3";
+    REQUIRE(run_cli({"scan",root.u8string(),"--db",second.u8string()})==0);
+    {Store check(second);REQUIRE(check.stats().turns==2&&query(check,u8"增量追加").size()==1);}
+    REQUIRE(source_snapshot(root)==appended);
+    writer.reset();
+    const auto bad=root/"bad/main.sqlite";write(bad,"unsupported fixture");
+    REQUIRE(!adapter.accepts(bad,o)&&discover_sources(bad,o,&issues).empty()&&issues.empty());
+    std::cout<<"PASS Qoder synthetic read-only snapshots, busy, evidence and WAL-only append\n";
+}
 }
 void test_core_adapters() {
+    regression_qoder();
     regression_adapters();
     regression_agent_families();
     regression_antigravity();
@@ -455,7 +553,7 @@ void test_core_adapters() {
     regression_cancel_and_noise();
     regression_adapter_boundaries();
     Temp temp;Store store(temp.path/"index.sqlite3");
-    const auto kinds=AdapterRegistry::instance().kinds();REQUIRE(kinds.size()==7);
+    const auto kinds=AdapterRegistry::instance().kinds();REQUIRE(kinds.size()==8);
     const auto root=fixtures();
     auto locations=discover_sources(root);REQUIRE(locations.size()==4);
     const auto before=source_snapshot(root);
@@ -1385,6 +1483,16 @@ void regression_search() {
     const auto detail=store.get_turn_detail(all.front().turn_id);REQUIRE(detail&&detail->turn.user_text.size()>4000&&detail->events.size()==1&&!detail->source_paths.empty());
 }
 void regression_evidence() {
+    {
+        ImportBatch batch;EventRecord e;e.role="tool";e.id="quoted";
+        e.text=R"(C:\Users\demo\installer.exe" 上执行操作 “删除文件”)";
+        batch.events.push_back(e);build_turns_and_evidence(batch);
+        REQUIRE(batch.files.size()==1&&batch.files.front().original_path==R"(C:\Users\demo\installer.exe)");
+        e.text=R"(“C:\Users\demo\test file.txt”后文 (C:\demo\name.exe”后文) `C:\demo\b.cpp" 其他` )";
+        batch.events={e};batch.files.clear();build_turns_and_evidence(batch);
+        std::set<std::string> paths;for(const auto& f:batch.files)paths.insert(f.normalized_path);
+        REQUIRE(paths.count("C:/Users/demo/test file.txt")&&paths.count("C:/demo/name.exe")&&paths.count("C:/demo/b.cpp"));
+    }
     Temp temp;Store store(temp.path/"state/index.sqlite3");const auto file=temp.path/"sources/evidence.jsonl";
     write(file,R"({"session_id":"native","cwd":"C:/synthetic/first","role":"user","content":"first"}
 {"type":"turn_context","payload":{"cwd":"C:/synthetic/second"}}

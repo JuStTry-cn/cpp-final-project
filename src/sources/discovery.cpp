@@ -201,8 +201,9 @@ std::vector<AgentDirectory> discover_local_agents(const fs::path& container, std
         if (name == "projects" && (parent == ".codebuddy" || parent == "codebuddy-home")) return add("CodeBuddy", "cli_jsonl");
         if (name == "tasks" && (parent == "saoudrizwan.claude-dev" || parent == "cline" || parent == "cline-home"))
             return add("Cline", "cline_task");
-        if (name == ".qoder" || name == "qoder-home" || name == "qoder-cn" || name == "com.qodercn.app.stable")
-            return add("Qoder", "generic_json / cli_jsonl");
+        if (name == ".qoder" || name == "qoder-home" || name == "qoder-cn" || name == "com.qodercn.app.stable" ||
+            (name == "qoder_data" && fs::is_regular_file(fs::symlink_status(dir / "main.sqlite"))))
+            return add("Qoder", "qoder_sqlite / generic_json / cli_jsonl");
         return false;
     };
     if (!match(root)) {

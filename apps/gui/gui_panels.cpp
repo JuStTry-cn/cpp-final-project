@@ -279,17 +279,6 @@ ImU32 drift_color(RuleDriftStatus drift) {
     return palette().sub;
 }
 
-ImU32 stage_color(RuleSyncStage stage) {
-    switch (stage) {
-    case RuleSyncStage::idle: return palette().sub;
-    case RuleSyncStage::preview_ready: return palette().blue;
-    case RuleSyncStage::applied: return palette().green;
-    case RuleSyncStage::rolled_back: return palette().blue;
-    case RuleSyncStage::failed: return palette().red;
-    }
-    return palette().sub;
-}
-
 void section_title(const char* title) {
     theme::FontScope font(theme::fonts.heading);
     text_color(palette().ink, title);
@@ -2256,8 +2245,6 @@ struct GuiPanels::Impl {
 
     void draw_rule_diff() {
         const float s = ui_scale();
-        const bool can_sync = has_sync_preview && !sync_preview.plan_token.empty() &&
-                              sync_preview.changed_files > 0 && !snippet_dirty;
         const bool can_rollback = sync_status.can_rollback && !sync_status.last_batch_id.empty();
 
         section_title(u8"Diff 预览");
@@ -2265,25 +2252,22 @@ struct GuiPanels::Impl {
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(9.0f * s, 5.0f * s));
         if (secondary_button(u8"生成预览 Diff")) generate_sync_preview(false);
         ImGui::SameLine(0.0f, 6.0f * s);
+        const bool can_sync = has_sync_preview && !sync_preview_invalidated && sync_preview.ok &&
+                              !sync_preview.plan_token.empty() && sync_preview.changed_files > 0 && !snippet_dirty;
         if (primary_button(u8"确认并原子同步", can_sync)) request_sync_confirm = true;
         ImGui::SameLine(0.0f, 6.0f * s);
         if (danger_button(u8"回滚上次同步", can_rollback)) request_restore_preview();
         ImGui::PopStyleVar();
 
-        RuleSyncStage display_stage = sync_status.stage;
-        std::string display_message = sync_status.message;
-        if (has_sync_preview) {
-            display_stage = RuleSyncStage::preview_ready;
-            display_message = sync_preview.message;
-        } else if (sync_status.stage == RuleSyncStage::idle && sync_preview_invalidated) {
-            display_stage = RuleSyncStage::preview_ready;
+        std::string display_message = has_sync_preview ? sync_preview.message : sync_status.message;
+        if (sync_preview_invalidated && sync_status.stage != RuleSyncStage::failed)
             display_message = u8"预览已作废，请重新点击「生成预览 Diff」";
-        }
-        badge(rule_sync_stage_label(display_stage), stage_color(display_stage));
+        badge(can_sync ? rule_sync_stage_label(RuleSyncStage::preview_ready) : u8"待生成预览",
+              can_sync ? palette().blue : palette().sub);
         ImGui::SameLine(0.0f, 7.0f * s);
         {
             const float message_width = ImGui::GetContentRegionAvail().x;
-            text_color_str(display_stage == RuleSyncStage::failed ? palette().red : palette().sub,
+            text_color_str(!has_sync_preview && sync_status.stage == RuleSyncStage::failed ? palette().red : palette().sub,
                            fit_text(display_message, message_width));
         }
         if (sync_status.can_rollback && !sync_status.last_target_name.empty()) {

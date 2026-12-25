@@ -480,6 +480,7 @@ void test_gui_backend(){
             check(it!=candidates.end(),"probe candidate present");return *it;
         };
         check(find("claude").existence==DiskExistence::exists&&find("codebuddy").existence==DiskExistence::missing,"candidate existence metadata");
+        check(find("qoder-appdata").adapter_kind=="qoder_sqlite / generic_json / cli_jsonl","Qoder SQLite candidate label");
         check(find("dsh").adapter_kind=="cli_jsonl"&&find("orca").adapter_kind=="desktop_session","candidate adapter labels");
         check(find("antigravity").name==u8"Antigravity (本地 .gemini)"&&find("antigravity").adapter_kind=="desktop_session"&&
               find("antigravity").existence==DiskExistence::exists&&find("orca").name=="Antigravity (Orca)","both Antigravity candidates");

@@ -82,7 +82,7 @@ AgentSourceKind source_kind(const std::string& kind) {
     if (kind == "desktop_session") return AgentSourceKind::desktop_ide;
     if (kind == "cline_task") return AgentSourceKind::vscode_plugin;
     if (kind == "cli_jsonl" || kind == "dsh_session") return AgentSourceKind::cli;
-    if (kind == "workbuddy_history" || kind == "generic_json") return AgentSourceKind::desktop_ide;
+    if (kind == "workbuddy_history" || kind == "generic_json" || kind == "qoder_sqlite") return AgentSourceKind::desktop_ide;
     return AgentSourceKind::manual_import;
 }
 DiskExistence disk_state(agenttrace::DiskExistence state) {
@@ -464,14 +464,14 @@ std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_agent_directories() {
         add("workbuddy","WorkBuddy",roots.home/".workbuddy","workbuddy_history / generic_json / cli_jsonl");
         add("dsh","DeepSeek Harness",roots.home/".dsh","cli_jsonl","sessions");
         add("dsh-summary","DeepSeek Harness (summary)",roots.home/".dsh","dsh_session","storages/session_projcache/sessions",true);
-        add("qoder","Qoder",roots.home/".qoder","generic_json / cli_jsonl");
+        add("qoder","Qoder",roots.home/".qoder","qoder_sqlite / generic_json / cli_jsonl");
     }
     if(!roots.roaming_appdata.empty()) {
         add("orca","Antigravity (Orca)",roots.roaming_appdata/"orca/agy-sessions","desktop_session");
         add("cline","VS Code Cline",roots.roaming_appdata/"Code/User/globalStorage/saoudrizwan.claude-dev/tasks","cline_task");
         add("workbuddy-appdata","WorkBuddy (AppData)",roots.roaming_appdata/"WorkBuddy","workbuddy_history / generic_json / cli_jsonl");
-        add("qoder-appdata","Qoder CN",roots.roaming_appdata/"com.qodercn.app.stable","generic_json / cli_jsonl");
-        add("qoder-cn","Qoder CN (history)",roots.roaming_appdata/"qoder-cn","generic_json / cli_jsonl");
+        add("qoder-appdata","Qoder CN",roots.roaming_appdata/"com.qodercn.app.stable","qoder_sqlite / generic_json / cli_jsonl");
+        add("qoder-cn","Qoder CN (history)",roots.roaming_appdata/"qoder-cn","qoder_sqlite / generic_json / cli_jsonl");
     }
     return out;
 }
@@ -594,7 +594,7 @@ SearchResults RealGuiBackend::search(const SearchFilters& filters) {
             if (all) hits = impl_->store->search(query);
             else {
                 query.offset = 0; query.limit = filters.offset + filters.limit + 1;
-                for (const auto& kind : {"desktop_session", "cline_task", "cli_jsonl", "copilot_export"}) {
+                for (const auto& kind : AdapterRegistry::instance().kinds()) {
                     if (!filters.allow[agent_source_index(source_kind(kind))]) continue;
                     query.source = kind; auto page = impl_->store->search(query);
                     hits.insert(hits.end(), page.begin(), page.end());
