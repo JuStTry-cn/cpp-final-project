@@ -42,6 +42,12 @@ J tool_json(std::string_view text) {
         },false);
     } catch(const std::length_error&) {return {};}
 }
+// One tool name covers both directions here; only its command tells them apart.
+bool view_command(const EventRecord& e) {
+    if(basename_tool(e.tool_name)!="str_replace_editor")return false;
+    const auto args=tool_json(e.arguments);
+    return args.is_object()&&args.contains("command")&&args["command"]=="view";
+}
 bool drive_path(std::string_view p) {
     return p.size()>=3&&std::isalpha(static_cast<unsigned char>(p[0]))&&p[1]==':'&&(p[2]=='/'||p[2]=='\\');
 }
@@ -229,7 +235,11 @@ int result_status(const EventRecord& e) {
     if(status=="agy:done")return 1;
     if(status=="agy:error")return -1;
     if(status=="agy:unknown")return 0;
-    if(status=="error"||status=="failed"||status=="failure"||status=="cancelled"||status=="canceled")return -1;
+    const auto failed=[](const std::string& s) {
+        static const std::set<std::string> names={"error","failed","failure","cancelled","canceled","rejected","denied","declined","aborted","timeout","timed_out"};
+        return names.count(s)!=0;
+    };
+    if(failed(status))return -1;
     if(status=="anthropic:ok")return 1;
     try {
         auto j=tool_json(e.text);
@@ -246,18 +256,21 @@ int result_status(const EventRecord& e) {
             if(j.contains("status")&&j["status"].is_string()) {
                 auto s=lower(j["status"].get<std::string>());
                 if(s=="success"||s=="succeeded"||s=="completed")return 1;
-                if(s=="error"||s=="failed")return -1;
+                if(failed(s))return -1;
+                if(s=="pending"||s=="running"||s=="in_progress")return 0;
             }
             if(success)return 1;
         }
     }catch(...) {}
     auto text=std::string_view(e.text);
     constexpr std::string_view prefix="Process exited with code ";
+    const bool declared=status=="success"||status=="succeeded"||status=="ok";
     bool ok=false;
     while(!text.empty()) {
         const auto end=text.find('\n');auto line=text.substr(0,end);
         while(!line.empty()&&(line.front()==' '||line.front()=='\t'))line.remove_prefix(1);
-        if(line.substr(0,6)=="Error:"||line.substr(0,18)=="apply_patch failed")return -1;
+        // An explicit success flag outranks output that merely quotes an error.
+        if((!declared&&line.substr(0,6)=="Error:")||line.substr(0,18)=="apply_patch failed"||line.substr(0,31)=="apply_patch verification failed")return -1;
         if(line.substr(0,prefix.size())==prefix) {
             int code=0;const auto last=line.data()+line.size();
             const auto parsed=std::from_chars(line.data()+prefix.size(),last,code);
@@ -424,7 +437,7 @@ void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes,co
         check_scan_stop(stop_flag);
         const auto& e=b.events[i];
         if(e.role=="tool_call") {
-            const bool write=write_tool(e.tool_name),read=read_tool(e.tool_name);
+            const bool view=view_command(e),write=!view&&write_tool(e.tool_name),read=view||read_tool(e.tool_name);
             const bool present=b.source.kind=="qoder_sqlite"&&basename_tool(e.tool_name)=="present_files";
             bool delivered=false;
             EvidenceState state=EvidenceState::UnknownResult;

@@ -17,6 +17,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <random>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -41,6 +42,9 @@ namespace fs=std::filesystem;
 template<class F>void rejects(F f){try{f();}catch(const std::exception&){return;}throw std::runtime_error("Expected rejection");}
 void regression_adapters(); void regression_search(); void regression_evidence(); void regression_stream(); void regression_export(); void regression_security();
 void regression_final_review();
+void regression_redaction();
+void regression_result_status();
+void regression_interrupted_checkpoint();
 void regression_agent_families();
 void regression_migrated_container();
 void regression_partial_scan();
@@ -48,7 +52,8 @@ void regression_cancel_and_noise();
 void regression_adapter_boundaries();
 struct Temp {
     fs::path path;
-    Temp() {static unsigned sequence=0;path=fs::temp_directory_path()/fs::u8path("agenttrace-test-"+std::to_string(std::chrono::high_resolution_clock::now().time_since_epoch().count())+"-"+std::to_string(++sequence));fs::create_directories(path);}
+    // The Windows clock ticks about once per millisecond, so parallel suites also need a random part.
+    Temp() {static unsigned sequence=0;static const auto process=std::random_device{}();path=fs::temp_directory_path()/fs::u8path("agenttrace-test-"+std::to_string(process)+"-"+std::to_string(std::chrono::high_resolution_clock::now().time_since_epoch().count())+"-"+std::to_string(++sequence));fs::create_directories(path);}
     ~Temp(){std::error_code ec;fs::remove_all(path,ec);}
 };
 void write(const fs::path& p,const std::string& s,bool append=false) {
@@ -261,7 +266,7 @@ void regression_antigravity() {
         if(source.path==local)REQUIRE(report.rebuilt);
     }
     const auto upgraded=store.checkpoint((local/log).u8string());
-    REQUIRE(upgraded&&upgraded->parser_version=="agenttrace-parser-v7");
+    REQUIRE(upgraded&&upgraded->parser_version==source_parser_version);
     const auto agents=store.list_agents();REQUIRE(agents.size()==1&&agents[0].agent_name=="Antigravity"&&agents[0].session_count==2);
     REQUIRE(store.timeline({},"Antigravity").size()==2&&store.timeline({},"Antigravity / Orca").size()==2);
     const auto session=native(store,"local-uuid");const auto turns=store.list_session_turns(session.id);
@@ -891,6 +896,7 @@ void test_core_evidence() {
         std::cout<<"PASS encoded media and data URIs: no false paths, real Windows and POSIX C++ paths retained\n";
     }
     regression_native_artifacts();
+    regression_result_status();
     regression_evidence();
     Temp temp;Store s(temp.path/"evidence.sqlite3");import_source(s,fixtures()/"desktop","desktop");
     const auto rows=s.trace("/synthetic/course/report.md");
@@ -1018,7 +1024,7 @@ void regression_zstd() {
     REQUIRE(fs::equivalent(fs::u8path(patch->source_path),file)&&patch->json_pointer=="/payload");
     REQUIRE(patch->source_offset==text.rfind('\n',text.find("apply_patch"))+1);
     const auto cp=s.checkpoint(file.u8string());
-    REQUIRE(cp&&cp->parser_version=="agenttrace-parser-v7"&&cp->committed_offset==sample.size()&&cp->observed_size==sample.size());
+    REQUIRE(cp&&cp->parser_version==source_parser_version&&cp->committed_offset==sample.size()&&cp->observed_size==sample.size());
     std::size_t progress=0;ReadOptions options;
     options.progress=[&](std::size_t,std::string_view){++progress;};
     REQUIRE(import_source(s,file,"auto",options).unchanged&&progress==1); // initial notification only, no decoder
@@ -1151,6 +1157,7 @@ R"({"type":"event_msg","payload":{"type":"user_message","message":"actual input"
     }
 }
 void test_core_export() {
+    regression_redaction();
     regression_export();
     Temp temp;Store s(temp.path/"export.sqlite3");import_source(s,fixtures()/"copilot-export.json","copilot_export");
     const auto copilot=native(s,"copilot-synthetic");
@@ -1170,6 +1177,7 @@ void test_core_export() {
     for(const auto& v:s.sessions())if(!v.imported)REQUIRE(export_markdown(s,{v.id,{}}).markdown.find("privateToolNeedle")!=std::string::npos);
 }
 void test_core_persistence() {
+    regression_interrupted_checkpoint();
     regression_security();
     regression_final_review();
     Temp temp;const auto db=temp.path/fs::u8path(u8"索引 数据.sqlite3");std::string sid;
@@ -1719,6 +1727,103 @@ void regression_stream() {
     REQUIRE(scalar(raw,"SELECT count(*) FROM diagnostics WHERE message='RECORD_INCOMPLETE_DEFERRED'")=="1");sqlite3_close(raw);
     // Truncation to empty cannot keep the previous active session.
     write(file,"");const auto rebuilt=import_source(store,file,"cli");REQUIRE(rebuilt.rebuilt&&store.sessions_for_source(source_id).empty());
+}
+void regression_redaction() {
+    // Every credential contains FAKE. Nothing else may be needed to recognise a leak.
+    const std::vector<std::string> leaks={
+        R"(curl -H "Authorization: Bearer eyFAKE.secret" https://x)",R"(curl -H 'Authorization: Basic FAKEdXNlcg==' https://x)",
+        R"(curl -H \"Authorization: Bearer eyFAKE.secret\" https://x)","Authorization: token FAKE1\nnext","proxy-authorization: Bearer FAKE1",
+        R"(Authorization: Digest username="FAKE", response="FAKE")",R"(-d "{\"api_key\":\"FAKE one\"}")",R"({\\\"api_key\\\": \\\"FAKE \\\\\\\" x\\\"})",
+        "--api-key FAKE1","--api-key=FAKE1",R"(--api-key "FAKE 1")",R"(openaiApiKey = "FAKE")","X-Api-Key: FAKE1",u8"api_key：FAKE1",
+        R"({"sk-FAKE12345":1,"sk-FAKE67890":2})",R"({"argv":["--api-key","FAKE1"]})",R"({"headers":{"Authorization":"Bearer FAKE1"}})",
+        R"({"command":"curl -H \"Authorization: Bearer FAKE1\" x"})",R"(run("--api-key", "FAKE1"))",R"("api_key=FAKE1")"};
+    for(const auto& text:leaks) {
+        std::size_t count=0;const auto masked=redact(text,&count);
+        if(!count||masked.find("FAKE")!=std::string::npos)throw std::runtime_error("Redaction leak: "+masked);
+    }
+    for(const std::string text:{"authorization is required","the api key rotates","task-abcdefgh bearer","api-key docs","keep \"quotes\" and \\slashes"}) {
+        std::size_t count=0;REQUIRE(redact(text,&count)==text&&count==0);
+    }
+    REQUIRE(redact(R"(curl -H "Authorization: Bearer x" https://keep)").find(R"(" https://keep)")!=std::string::npos);
+    REQUIRE(redact(R"({\"api_key\":\"x\",\"ok\":\"visible\"})").find("visible")!=std::string::npos);
+    REQUIRE(redact("Authorization: Bearer x\nnext line").find("next line")!=std::string::npos);
+    const std::string deep=std::string(100000,'[')+"\"sk-FAKE12345\""+std::string(100000,']');
+    std::size_t count=0;const auto masked=redact(deep,&count);
+    REQUIRE(count==1&&masked.size()<=deep.size()&&masked.find("FAKE")==std::string::npos);
+    std::cout<<"PASS redaction: header schemes, escaped quotes, CLI flags, object keys and deep nesting\n";
+}
+void regression_result_status() {
+    Temp temp;Store store(temp.path/"state/index.sqlite3");const auto file=temp.path/"logs/session.jsonl";
+    struct Case {const char* name;const char* tool;const char* input;const char* result;EvidenceState expected;};
+    const auto ok=EvidenceState::WriteSucceeded,bad=EvidenceState::WriteFailed;
+    const std::vector<Case> cases={
+        {"view","str_replace_editor",R"("command":"view",)",R"("status":"completed","output":"1 x")",EvidenceState::Read},
+        {"create","str_replace_editor",R"("command":"create",)",R"("status":"completed","output":"done")",ok},
+        {"replace","str_replace_editor",R"("command":"str_replace",)",R"("status":"completed","output":"done")",ok},
+        {"plain","write_file","",R"("status":"completed","output":"done")",ok},
+        {"is_error","write_file","",R"("status":"completed","is_error":true,"output":"x")",bad},
+        {"success","write_file","",R"("status":"completed","success":false,"output":"x")",bad},
+        {"exit","write_file","",R"("status":"completed","exit_code":1,"output":"x")",bad},
+        {"error","write_file","",R"("status":"completed","error":"permission denied","output":"x")",bad},
+        {"rejected","write_file","",R"("status":"completed","output":"{\"status\":\"rejected\"}")",bad},
+        {"running","write_file","",R"("status":"completed","output":"{\"status\":\"running\"}")",EvidenceState::UnknownResult},
+        {"verify","write_file","",R"("status":"completed","output":"apply_patch verification failed: no match")",bad},
+        {"quoted","write_file","",R"("success":true,"output":"saved\nError: is only quoted here")",ok},
+        {"unflagged","write_file","",R"("output":"Error: disk full")",bad}};
+    std::string log="{\"session_id\":\"status\",\"cwd\":\"C:/synthetic\",\"role\":\"user\",\"content\":\"go\"}\n";
+    for(const auto& c:cases) {
+        const std::string id=c.name;
+        log+="{\"type\":\"function_call\",\"call_id\":\""+id+"\",\"name\":\""+c.tool+"\",\"arguments\":{"+c.input+"\"path\":\"C:/synthetic/"+id+".txt\"}}\n";
+        log+="{\"type\":\"function_call_output\",\"call_id\":\""+id+"\","+c.result+"}\n";
+    }
+    write(file,log);import_source(store,file,"cli");
+    for(const auto& c:cases) {
+        const auto rows=store.trace(std::string("C:/synthetic/")+c.name+".txt");
+        if(rows.size()!=1||rows.front().state!=c.expected)
+            throw std::runtime_error(std::string("Result status ")+c.name+": "+(rows.empty()?"none":to_string(rows.front().state)));
+    }
+    std::cout<<"PASS result status: read-only view, failure fields outrank completed, explicit success outranks quoted errors\n";
+}
+void regression_interrupted_checkpoint() {
+    Temp temp;const auto live=temp.path/"live/index.sqlite3",torn=temp.path/"torn/index.sqlite3";
+    const auto sidecar=[](const fs::path& p,const char* suffix){return fs::u8path(p.u8string()+suffix);};
+    std::string before,wal;std::size_t sessions=0;
+    {
+        Store store(live);before=read(live);
+        for(int i=0;i<12;++i) {
+            const auto file=temp.path/"logs"/("s"+std::to_string(i)+".jsonl");std::string log;
+            for(int k=0;k<20;++k)log+="{\"session_id\":\"s"+std::to_string(i)+"\",\"role\":\"user\",\"content\":\"synthetic "+std::string(300,'a')+std::to_string(k)+"\"}\n";
+            write(file,log);import_source(store,file,"cli");
+        }
+        sessions=store.stats().sessions;wal=read(sidecar(live,"-wal"));
+    }
+    const auto after=read(live);REQUIRE(sessions==12&&!wal.empty()&&after.size()>before.size()+8*4096);
+    // A checkpoint copies pages in order, so a killed one leaves new pages first and old ones after.
+    for(const std::size_t pages:{std::size_t(1),before.size()/8192,after.size()/8192,after.size()/4096-1}) {
+        auto main=after.substr(0,pages*4096);if(main.size()<before.size())main+=before.substr(main.size());
+        write(torn,main);write(sidecar(torn,"-wal"),wal);write(sidecar(torn,"-shm"),std::string(32768,'\0'));
+        {Store recovered(torn);REQUIRE(recovered.stats().sessions==sessions);}
+        {Store reopened(torn);REQUIRE(reopened.stats().sessions==sessions);}
+        for(const auto* suffix:{"","-wal","-shm"})fs::remove(sidecar(torn,suffix));
+    }
+    // Real corruption has no WAL to repair it and must still be refused.
+    write(torn,after.substr(0,after.size()/2));rejects([&]{Store damaged(torn);});
+    // Opening the index while another connection writes and checkpoints must not fail.
+    std::atomic<bool> stop{false};std::string failure;int opened=0;
+    {
+        Store writer(live);
+        std::thread reader([&]{while(!stop||!opened)try{ProtectedRoots none;Store::inspect_protected_roots(live,none);++opened;}catch(const std::exception& e){failure=e.what();break;}});
+        try {
+            for(int i=0;i<40;++i) {
+                const auto file=temp.path/"logs"/("w"+std::to_string(i)+".jsonl");std::string log;
+                for(int k=0;k<60;++k)log+="{\"session_id\":\"w"+std::to_string(i)+"\",\"role\":\"user\",\"content\":\"synthetic "+std::string(600,'b')+std::to_string(k)+"\"}\n";
+                write(file,log);import_source(writer,file,"cli");
+            }
+        }catch(const std::exception& e){failure=std::string("writer: ")+e.what();}
+        stop=true;reader.join();
+    }
+    if(!failure.empty())throw std::runtime_error("Concurrent index open: "+failure);
+    std::cout<<"PASS interrupted checkpoint: 4 torn states recovered, damage refused, "<<opened<<" opens during writes\n";
 }
 void regression_export() {
     std::size_t count=0;

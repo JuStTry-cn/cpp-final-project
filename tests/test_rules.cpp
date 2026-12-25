@@ -417,6 +417,22 @@ void test_crash_recovery() {
     const auto recovered = RuleSync(fresh.state).recover_interrupted_batches();
     RULE_CHECK(recovered.size() == 1 && recovered[0].recovered && !fs::exists(fresh.project / "AGENTS.md"));
 }
+void test_recovery_keeps_later_sync() {
+    // The user syncs again after a crash. Recovering the first batch must not undo the second.
+    for (const auto stage : {TransactionStage::Prepared, TransactionStage::TempFlushed, TransactionStage::Replaced}) {
+        Fixture f; spawn_crash(f, stage, 0);
+        const auto later = f.plan(); RULE_CHECK(!later.files.empty());
+        const auto applied = RuleSync(f.state).apply(later, confirmed()); RULE_CHECK(applied.success);
+        const auto agents = read(f.project / "AGENTS.md"), claude = read(f.project / "CLAUDE.md");
+        RULE_CHECK(agents != f.first && claude != f.second);
+        const auto recovery = RuleSync(f.state).recover_interrupted_batches();
+        RULE_CHECK(recovery.size() == 1 && recovery[0].conflict && !recovery[0].recovered);
+        RULE_CHECK(read(f.project / "AGENTS.md") == agents && read(f.project / "CLAUDE.md") == claude);
+        const auto restore = RuleSync(f.state).preview_restore_batch(applied.batch_id);
+        RULE_CHECK(restore.valid && RuleSync(f.state).restore_batch(applied.batch_id, restore, confirmed()).success);
+        RULE_CHECK(read(f.project / "CLAUDE.md") == f.second);
+    }
+}
 void test_crash_conflict_and_corrupt_backup() {
     Fixture external; spawn_crash(external, TransactionStage::Replaced, 0);
     write(external.project / "AGENTS.md", "external edit after crash");
@@ -808,6 +824,7 @@ void run_rules_tests() {
         {"read-only source tree zero writes + path confinement", test_read_only_sources},
         {"state lock + last-moment external edit refusal", test_state_lock_and_checkpoint_conflict},
         {"real process crash at 4 stages + missing-file recovery", test_crash_recovery},
+        {"recovery never undoes a later committed sync", test_recovery_keeps_later_sync},
         {"recovery external-edit pause + corrupt-backup refusal", test_crash_conflict_and_corrupt_backup},
         {"partial temp crash recovery + non-standard callback failure", test_partial_temp_recovery},
         {"explicit selection + sealed preview and expected plan tokens", test_selected_targets_and_plan_tokens},

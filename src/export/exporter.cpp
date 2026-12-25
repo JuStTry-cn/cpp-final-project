@@ -27,25 +27,63 @@ bool sensitive(std::string key) {
        (key.size()>std::string_view(word).size()&&key.compare(key.size()-std::string_view(word).size(),std::string_view(word).size(),word)==0))return true;
     return false;
 }
+bool word_char(char c){return alpha(static_cast<unsigned char>(c))||c=='_'||c=='-';}
+// Returns the end of the credential assigned to the key at [begin,key_end), or begin if it has no value.
+std::size_t assignment_end(std::string_view input,std::size_t begin,std::size_t key_end) {
+    // Quotes may be escaped once or more, as in JSON or shell commands stored inside a string.
+    struct Quote {char mark=0;std::size_t slashes=0,end=0;};
+    const auto quote_at=[&](std::size_t p) {
+        auto e=p;while(e<input.size()&&input[e]=='\\')++e;
+        return e<input.size()&&(input[e]=='"'||input[e]=='\'')?Quote{input[e],e-p,e+1}:Quote{};
+    };
+    const auto skip_space=[&](std::size_t p){while(p<input.size()&&space(input[p]))++p;return p;};
+    const auto closing=quote_at(key_end);
+    auto p=skip_space(closing.mark?closing.end:key_end);
+    if(p==input.size())return begin;
+    if(input[p]==':'||input[p]=='=')++p;
+    else if(input.substr(p,3)==u8"：")p+=3;
+    else if(input[begin]=='-'&&p>key_end){if(input[p]==',')++p;} // --api-key VALUE or "--api-key","VALUE"
+    else return begin;
+    const auto first=p=skip_space(p);
+    if(const auto quote=quote_at(p);quote.mark) {
+        for(p=quote.end;p<input.size();) {
+            if(!quote.slashes) {
+                if(input[p]=='\\'){p+=std::min<std::size_t>(2,input.size()-p);continue;}
+                if(input[p++]==quote.mark)return p;
+            } else {
+                auto e=p;while(e<input.size()&&input[e]=='\\')++e;
+                if(e==input.size())return e;
+                if(input[e]==quote.mark&&e-p<=quote.slashes)return e==p?p:e+1; // A bare mark closes the outer string.
+                p=e+1;
+            }
+        }
+        return p;
+    }
+    // In "Authorization: Bearer x" the quote opened before the key, so it also ends the value.
+    const char outer=!closing.mark&&begin>0&&(input[begin-1]=='"'||input[begin-1]=='\'')?input[begin-1]:'\0';
+    // Header credentials contain spaces: a scheme and token, or a list of Digest fields.
+    const auto key=lower(std::string(input.substr(begin,key_end-begin)));
+    constexpr std::string_view header="authorization";
+    const bool whole_line=key.size()>=header.size()&&key.compare(key.size()-header.size(),header.size(),header)==0;
+    const std::string_view stops=whole_line?"\r\n":" \t\r\n,;}`";
+    while(p<input.size()&&stops.find(input[p])==std::string_view::npos) {
+        if(outer&&input[p]==outer){while(p>first&&input[p-1]=='\\')--p;break;}
+        ++p;
+    }
+    return p>first?p:begin;
+}
 std::string scan(std::string_view input,std::size_t& count) {
     auto match=[&](std::size_t p,std::string_view key){if(p+key.size()>input.size())return false;for(std::size_t k=0;k<key.size();++k){auto c=input[p+k];if(c>='A'&&c<='Z')c=char(c+32);if(c!=key[k])return false;}return true;};
     std::string out;out.reserve(input.size());
     for(std::size_t i=0;i<input.size();) {
         std::size_t end=i;const bool boundary=i==0||!alpha(static_cast<unsigned char>(input[i-1]));
-        if(boundary&&match(i,"sk-")){end=i+3;while(end<input.size()&&(alpha(static_cast<unsigned char>(input[end]))||input[end]=='_'||input[end]=='-'))++end;if(end<i+7)end=i;}
+        if(word_char(input[i])&&(i==0||!word_char(input[i-1]))) {
+            auto word=i;while(word<input.size()&&word_char(input[word]))++word;
+            if(sensitive(std::string(input.substr(i,word-i))))end=assignment_end(input,i,word);
+        }
+        if(end==i&&boundary&&match(i,"sk-")){end=i+3;while(end<input.size()&&word_char(input[end]))++end;if(end<i+7)end=i;}
         if(end==i&&boundary&&match(i,"bearer")) {
             auto p=i+6;if(p<input.size()&&space(input[p])){while(p<input.size()&&space(input[p]))++p;const auto first=p;while(p<input.size()&&(alpha(static_cast<unsigned char>(input[p]))||std::string_view("._~+/-=").find(input[p])!=std::string_view::npos))++p;if(p>first)end=p;}
-        }
-        if(end==i&&boundary)for(const auto* key:{"api_key","api-key","apikey","access_token","access-token","accesstoken","secret_key","secret-key","secretkey","authorization"}) {
-            if(!match(i,key))continue;
-            auto p=i+std::string_view(key).size();if(p<input.size()&&(input[p]=='"'||input[p]=='\''))++p;
-            while(p<input.size()&&space(input[p]))++p;
-            if(p==input.size()||(input[p]!=':'&&input[p]!='='))continue;
-            ++p;while(p<input.size()&&space(input[p]))++p;const auto first=p;
-            if(p<input.size()&&(input[p]=='"'||input[p]=='\'')) {
-                const auto quote=input[p++];while(p<input.size()){if(input[p]=='\\'){p+=std::min<std::size_t>(2,input.size()-p);continue;}if(input[p++]==quote)break;}
-            } else while(p<input.size()&&!space(input[p])&&std::string_view(",;}\x60").find(input[p])==std::string_view::npos)++p;
-            if(p>first){end=p;break;}
         }
         if(end>i){out+="[REDACTED]";++count;i=end;}else out+=input[i++];
     }
@@ -58,14 +96,30 @@ std::string markdown_meta(std::string_view input) {
 std::string redact(std::string_view input,std::size_t* replacements) {
     std::size_t count=0;std::string output;
     try {
-        auto document=J::parse(input);
+        // Deep nesting would overflow the stack, and indenting it grows quadratically.
+        auto document=J::parse(input,[](int depth,J::parse_event_t,J&){if(depth>64)throw std::length_error("REDACTION_DEPTH");return true;});
         std::function<void(J&)> visit=[&](J& value){
-            if(value.is_object())for(auto it=value.begin();it!=value.end();++it){if(sensitive(it.key())){it.value()="[REDACTED]";++count;}else visit(it.value());}
-            else if(value.is_array())for(auto& item:value)visit(item);
-            else if(value.is_string())value=scan(value.get_ref<const std::string&>(),count);
+            if(value.is_object()) {
+                J clean=J::object();
+                for(auto it=value.begin();it!=value.end();++it) {
+                    if(sensitive(it.key())){it.value()="[REDACTED]";++count;}else visit(it.value());
+                    auto key=scan(it.key(),count);
+                    if(key!=it.key())for(int copy=2;clean.contains(key)||value.contains(key);++copy)key="[REDACTED] "+std::to_string(copy);
+                    clean[key]=std::move(it.value());
+                }
+                value=std::move(clean);
+            } else if(value.is_array()) {
+                bool flag=false; // ["--api-key","VALUE"]
+                for(auto& item:value) {
+                    const bool next=item.is_string()&&item.get_ref<const std::string&>().rfind('-',0)==0&&sensitive(item.get<std::string>());
+                    if(flag&&!next&&item.is_string()){item="[REDACTED]";++count;}else visit(item);
+                    flag=next;
+                }
+            } else if(value.is_string())value=scan(value.get_ref<const std::string&>(),count);
         };
         visit(document);output=document.dump(2);
-    }catch(const J::exception&){output=scan(input,count);}
+    }catch(const J::exception&){count=0;output=scan(input,count);}
+    catch(const std::length_error&){count=0;output=scan(input,count);}
     if(replacements)*replacements=count;
     return output;
 }

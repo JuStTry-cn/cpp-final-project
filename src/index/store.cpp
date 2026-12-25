@@ -2,6 +2,8 @@
 #include "agenttrace/discovery.hpp"
 #include "agenttrace/search.hpp"
 #include "agenttrace/evidence.hpp"
+#include <thread>
+#include <chrono>
 #include <sqlite3.h>
 #include <algorithm>
 #include <cstdlib>
@@ -145,47 +147,62 @@ std::string readonly_uri(const fs::path& path) {
     }
     return result+"?mode=ro&immutable=1";
 }
-void validate_existing_database(const fs::path& path,ProtectedRoots& roots) {
+std::string schema_problem(sqlite3* db,const std::string& current,const std::string& legacy) {
+    {Stmt version(db,"PRAGMA user_version");version.next();if(version.number(0)!=2)return "INDEX_SCHEMA_VERSION_MISMATCH";}
+    const auto signature=schema_signature(db);if(signature!=current&&signature!=legacy)return "INDEX_SCHEMA_MISMATCH";
+    Stmt integrity(db,"PRAGMA quick_check");
+    return integrity.next()&&integrity.text(0)=="ok"?"":"INDEX_INTEGRITY_FAILED";
+}
+void validate_database_once(const fs::path& path,ProtectedRoots& roots) {
     sqlite3 *readonly=nullptr,*expected=nullptr;
     try {
-        if(sqlite3_open_v2(readonly_uri(path).c_str(),&readonly,SQLITE_OPEN_READONLY|SQLITE_OPEN_URI,nullptr)!=SQLITE_OK)throw std::runtime_error("INDEX_NOT_AGENTTRACE");
-        {Stmt id(readonly,"PRAGMA application_id");id.next();if(id.number(0)!=agenttrace_application_id)throw std::runtime_error("INDEX_APPLICATION_ID_MISMATCH");}
-        {Stmt version(readonly,"PRAGMA user_version");version.next();if(version.number(0)!=2)throw std::runtime_error("INDEX_SCHEMA_VERSION_MISMATCH");}
+        // The header alone identifies our file. SQLite itself refuses to read even
+        // this much when an interrupted checkpoint wrote page 1 but not the rest.
+        {
+            std::string header(100,'\0');std::ifstream input(path,std::ios::binary);
+            if(!input.read(header.data(),std::streamsize(header.size()))||header.compare(0,16,std::string("SQLite format 3\0",16))!=0)throw std::runtime_error("INDEX_NOT_AGENTTRACE");
+            std::uint32_t id=0;for(int k=68;k<72;++k)id=id<<8|static_cast<unsigned char>(header[std::size_t(k)]);
+            if(id!=std::uint32_t(agenttrace_application_id))throw std::runtime_error("INDEX_APPLICATION_ID_MISMATCH");
+        }
         if(sqlite3_open(":memory:",&expected)!=SQLITE_OK)throw std::runtime_error("SCHEMA_VALIDATION_FAILED");
         sql(expected,schema_sql);
         const auto current_schema=schema_signature(expected);
         sql(expected,"DROP INDEX events_turn; DROP INDEX evidence_turn; DROP INDEX evidence_event; DROP INDEX session_files_key;");
         const auto legacy_schema=schema_signature(expected);
-        const auto schema_ok=[&](sqlite3* db){const auto signature=schema_signature(db);return signature==current_schema||signature==legacy_schema;};
-        if(!schema_ok(readonly))throw std::runtime_error("INDEX_SCHEMA_MISMATCH");
-        {Stmt integrity(readonly,"PRAGMA quick_check");if(!integrity.next()||integrity.text(0)!="ok")throw std::runtime_error("INDEX_INTEGRITY_FAILED");}
-        {Stmt source(readonly,"SELECT DISTINCT root FROM sources");while(source.next())roots.source_roots.push_back(fs::u8path(source.text(0)));}
+        const auto wal=fs::u8path(path.u8string()+"-wal"),shm=fs::u8path(path.u8string()+"-shm");
+        // During a checkpoint, or after one was interrupted, the main file alone is
+        // torn. Only a connection that reads the WAL sees the committed state.
+        // Without a WAL, immutable probing guarantees that no sidecar is created.
+        const bool pending=fs::exists(fs::symlink_status(wal))&&fs::file_size(wal)>0;
+        if(pending&&!fs::exists(fs::symlink_status(shm)))throw std::runtime_error("INDEX_PENDING_WAL_REQUIRES_CHECKPOINT");
+        auto uri=readonly_uri(path);if(pending)uri.erase(uri.find("&immutable=1"));
+        if(sqlite3_open_v2(uri.c_str(),&readonly,SQLITE_OPEN_READONLY|SQLITE_OPEN_URI,nullptr)!=SQLITE_OK)throw std::runtime_error("INDEX_READONLY_OPEN_FAILED");
+        sqlite3_busy_timeout(readonly,5000);
+        sql(readonly,"BEGIN;");
+        {Stmt id(readonly,"PRAGMA application_id");id.next();if(id.number(0)!=agenttrace_application_id)throw std::runtime_error("INDEX_WAL_APPLICATION_ID_MISMATCH");}
+        if(const auto problem=schema_problem(readonly,current_schema,legacy_schema);!problem.empty())throw std::runtime_error(problem);
+        auto found=roots;
+        {Stmt source(readonly,"SELECT DISTINCT root FROM sources");while(source.next())found.source_roots.push_back(fs::u8path(source.text(0)));}
         {Stmt saved(readonly,"SELECT kind,root FROM safety_roots");while(saved.next()) {
-            const auto kind=saved.text(0);auto* group=kind=="source"?&roots.source_roots:(kind=="rule"?&roots.rule_roots:(kind=="workspace"?&roots.workspace_roots:nullptr));
+            const auto kind=saved.text(0);auto* group=kind=="source"?&found.source_roots:(kind=="rule"?&found.rule_roots:(kind=="workspace"?&found.workspace_roots:nullptr));
             if(group)group->push_back(fs::u8path(saved.text(1)));
         }}
-        validate_state_path(path,roots);
-        const auto wal=fs::u8path(path.u8string()+"-wal"),shm=fs::u8path(path.u8string()+"-shm");
-        // Immutable probing above guarantees foreign inputs cannot create WAL/SHM.
-        // An active owned index must also validate its committed WAL schema.
-        if(fs::exists(fs::symlink_status(wal))&&fs::file_size(wal)>0) {
-            if(!fs::exists(fs::symlink_status(shm)))throw std::runtime_error("INDEX_PENDING_WAL_REQUIRES_CHECKPOINT");
-            sqlite3_close(readonly);readonly=nullptr;
-            auto uri=readonly_uri(path);uri.erase(uri.find("&immutable=1"));
-            if(sqlite3_open_v2(uri.c_str(),&readonly,SQLITE_OPEN_READONLY|SQLITE_OPEN_URI,nullptr)!=SQLITE_OK)throw std::runtime_error("INDEX_READONLY_WAL_FAILED");
-            sqlite3_busy_timeout(readonly,5000);sql(readonly,"BEGIN;");
-            {Stmt id(readonly,"PRAGMA application_id");id.next();if(id.number(0)!=agenttrace_application_id)throw std::runtime_error("INDEX_WAL_APPLICATION_ID_MISMATCH");}
-            {Stmt version(readonly,"PRAGMA user_version");version.next();if(version.number(0)!=2)throw std::runtime_error("INDEX_WAL_VERSION_MISMATCH");}
-            if(!schema_ok(readonly))throw std::runtime_error("INDEX_WAL_SCHEMA_MISMATCH");
-            {Stmt source(readonly,"SELECT DISTINCT root FROM sources");while(source.next())roots.source_roots.push_back(fs::u8path(source.text(0)));}
-            {Stmt saved(readonly,"SELECT kind,root FROM safety_roots");while(saved.next()) {
-                const auto kind=saved.text(0);auto* group=kind=="source"?&roots.source_roots:(kind=="rule"?&roots.rule_roots:(kind=="workspace"?&roots.workspace_roots:nullptr));
-                if(group)group->push_back(fs::u8path(saved.text(1)));
-            }}
-            validate_state_path(path,roots);sql(readonly,"COMMIT;");
+        validate_state_path(path,found);sql(readonly,"COMMIT;");
+        sqlite3_close(readonly);readonly=nullptr;sqlite3_close(expected);expected=nullptr;roots=std::move(found);
+    } catch(...) {if(readonly)sqlite3_close(readonly);if(expected)sqlite3_close(expected);throw;}
+}
+void validate_existing_database(const fs::path& path,ProtectedRoots& roots) {
+    // Another process may start or finish a checkpoint between the WAL test and
+    // the reads, so a failure only counts once it repeats without a live WAL.
+    const auto wal=fs::u8path(path.u8string()+"-wal");
+    for(int attempt=0;;++attempt) {
+        std::error_code ec;const bool before=fs::exists(fs::symlink_status(wal,ec));
+        try {validate_database_once(path,roots);return;}
+        catch(...) {
+            if(attempt==2||(!before&&!fs::exists(fs::symlink_status(wal,ec))))throw std::runtime_error("INDEX_NOT_VALID_AGENTTRACE_V2");
         }
-        sqlite3_close(readonly);sqlite3_close(expected);
-    } catch(...) {if(readonly)sqlite3_close(readonly);if(expected)sqlite3_close(expected);throw std::runtime_error("INDEX_NOT_VALID_AGENTTRACE_V2");}
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
 }
 void exclusive_database(const fs::path& path) {
 #ifdef _WIN32

@@ -562,7 +562,10 @@ void rollback(const fs::path& batch, json& m, const std::vector<fs::path>& prote
         if (matches(s, e, "after") && !matches(s, e, "before")) {
             auto expected = e.value("actual_identity", std::string());
             if (expected.empty()) expected = e.value("temp_identity", std::string());
-            if (!expected.empty() && s.id != expected) throw Conflict("recovery target identity conflict; evidence retained");
+            // Without a recorded identity this batch never wrote the file; a later sync or an edit did.
+            const bool unowned = expected.empty() && (e.at("after_exists").get<bool>() || e.at("status") == "prepared");
+            if (unowned || (!expected.empty() && s.id != expected))
+                throw Conflict("recovery target was written by a later change, not this batch; current files kept: " + path_text(p));
         }
         (void)backup_bytes(batch, e);
     }

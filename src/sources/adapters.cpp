@@ -183,12 +183,14 @@ std::string text_content(const J& v) {
 }
 std::string tool_output(const J& value){return value.is_object()?value.dump():text_content(value);}
 std::string explicit_status(const J& value) {
-    auto status=str(value,"status");if(!status.empty())return status;
-    if(value.contains("is_error")&&value["is_error"].is_boolean())return value["is_error"].get<bool>()?"error":"success";
-    for(const auto* key:{"success","ok"})if(value.contains(key)&&value[key].is_boolean())return value[key].get<bool>()?"success":"error";
-    for(const auto* key:{"exit_code","exitCode"})if(value.contains(key)&&value[key].is_number_integer())return value[key].get<int>()==0?"success":"error";
+    // "completed" only says the call ended, so any failure field outranks it.
+    const auto is=[&](const char* key,bool wanted){return value.contains(key)&&value[key].is_boolean()&&value[key].get<bool>()==wanted;};
+    if(is("is_error",true)||is("success",false)||is("ok",false))return "error";
+    for(const auto* key:{"exit_code","exitCode"})if(value.contains(key)&&value[key].is_number_integer()&&value[key].get<int>()!=0)return "error";
     if(value.contains("error")&&!value["error"].is_null()&&value["error"]!=false&&value["error"]!="")return "error";
-    return {};
+    auto status=str(value,"status");if(!status.empty())return status;
+    for(const auto* key:{"exit_code","exitCode"})if(value.contains(key)&&value[key].is_number_integer())return "success";
+    return is("is_error",false)||is("success",true)||is("ok",true)?"success":"";
 }
 std::string timestamp(const J& j) {
     for(const auto* key:{"timestamp","time","created_at","createdAt"})if(j.contains(key)) {
