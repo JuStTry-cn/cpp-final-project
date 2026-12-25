@@ -9,3 +9,15 @@ cli.jsonl is a Codex-shaped stream with session metadata and tool calls.
 
 Optional CLI acceptance (Python 3.9+, standard library): python3 tests/fixtures/verify_cli.py build/linux-relwithdebinfo/agenttrace_cli. On Windows, copy fixtures beside the test executable and set AGENTTRACE_FIXTURES to that local directory when running agenttrace_tests.exe; the source fixture hashes must remain unchanged. CMake defines the source fixture path for Linux tests.
 
+
+`zstd/` contains synthetic Zstandard v1.5.7 frames with checksums. The `.frame`
+extension keeps them out of ordinary discovery until copied into test directories.
+To regenerate from this directory using the upstream v1.5.7 CLI (not required for tests):
+
+```sh
+zstd -q -3 -c zstd/rollout.txt > zstd/rollout.frame
+head -c 1048576 /dev/zero | zstd -q -3 -c > zstd/zeros.frame
+```
+
+`zeros.frame` expands to 1 MiB. Tests concatenate 65 copies to check the cumulative
+64 MiB output limit without allocating a 65 MiB input or linking a compressor.

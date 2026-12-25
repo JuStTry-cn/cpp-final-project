@@ -174,9 +174,9 @@ void regression_antigravity() {
     for(const auto& d:discovered)REQUIRE(d.adapter_kind=="desktop_session"&&canonical_agent(d.name)=="Antigravity");
     const auto sources=discover_sources(root);REQUIRE(sources.size()==2);
     Store store(temp.path/"state/index.sqlite3");
-    // A v4 checkpoint at EOF with no parsed messages must not suppress v5 replay.
+    // A v5 checkpoint at EOF with no parsed messages must not suppress v6 replay.
     auto legacy=AdapterRegistry::instance().get("desktop_session").read(local);
-    legacy.source.parser_version=legacy.checkpoint.parser_version="agenttrace-parser-v4";
+    legacy.source.parser_version=legacy.checkpoint.parser_version="agenttrace-parser-v5";
     legacy.events.clear();legacy.sessions.clear();legacy.projects.clear();store.ingest(std::move(legacy));
     REQUIRE(store.stats().turns==0&&store.stats().sessions==0);
     for(const auto& source:sources){
@@ -185,7 +185,7 @@ void regression_antigravity() {
         if(source.path==local)REQUIRE(report.rebuilt);
     }
     const auto upgraded=store.checkpoint((local/log).u8string());
-    REQUIRE(upgraded&&upgraded->parser_version=="agenttrace-parser-v5");
+    REQUIRE(upgraded&&upgraded->parser_version=="agenttrace-parser-v6");
     const auto agents=store.list_agents();REQUIRE(agents.size()==1&&agents[0].agent_name=="Antigravity"&&agents[0].session_count==2);
     REQUIRE(store.timeline({},"Antigravity").size()==2&&store.timeline({},"Antigravity / Orca").size()==2);
     const auto session=native(store,"local-uuid");const auto turns=store.list_session_turns(session.id);
@@ -589,7 +589,111 @@ R"({"role":"user","content":"test"}
 )");
     import_source(s,unknown,"cli");REQUIRE(s.trace("/synthetic/unknown.md").front().state==EvidenceState::UnknownResult);
 }
+namespace {
+// Single-segment Zstd frame with one final raw block, for varying the payload
+// without an encoder. The checked-in rollout/zeros fixtures use compressed blocks.
+std::string raw_frame(const std::string& payload) {
+    REQUIRE(payload.size()<=128*1024);
+    std::string frame="\x28\xb5\x2f\xfd\xa0";
+    const auto append_le=[&](std::size_t n,unsigned count){while(count--){frame.push_back(char(n&255));n>>=8;}};
+    append_le(payload.size(),4);append_le((payload.size()<<3)|1,3);
+    return frame+payload;
+}
+void regression_zstd() {
+    Temp temp;Store s(temp.path/"archive.sqlite3");
+    const auto root=temp.path/"codex-home"/"sessions";
+    const auto file=root/"rollout-01.jsonl.zst",bad=root/"rollout-00.jsonl.zst",plain=root/"rollout-02.jsonl";
+    const auto sample=read(fixtures()/"zstd/rollout.frame"),text=read(fixtures()/"zstd/rollout.txt");
+    write(file,sample);write(bad,sample.substr(0,sample.size()-1));
+    write(plain,R"({"session_id":"plain","role":"user","content":"普通会话"})" "\n");
+    const auto before=source_snapshot(root);
+    std::vector<Diagnostic> issues;const auto locations=discover_sources(root,{},&issues);
+    REQUIRE(issues.empty()&&locations.size()==3&&discover_sources(file).size()==1);
+    for(const auto& loc:locations) {
+        REQUIRE(loc.kind=="cli_jsonl");
+        try {const auto report=import_source(s,loc.path);REQUIRE(loc.path!=bad&&report.diagnostics.empty());}
+        catch(const std::runtime_error& e){REQUIRE(loc.path==bad&&std::string(e.what())=="ZSTD_DECODE_FAILED");}
+    }
+    REQUIRE(!s.checkpoint(bad.u8string())&&s.stats().sources==2&&s.stats().turns==3);
+    REQUIRE(query(s,"普通会话").size()==1&&query(s,"海棠花期").size()==1&&query(s,"霜降日期").size()==1);
+    const auto session=native(s,"archived-synthetic");REQUIRE(session.agent=="Codex CLI"&&s.turns(session.id).size()==2);
+    const auto trace=s.trace("/synthetic/archive/spring.md");
+    const auto patch=std::find_if(trace.begin(),trace.end(),[](const auto& e){return e.state==EvidenceState::WriteSucceeded;});
+    REQUIRE(patch!=trace.end()&&patch->call_id=="patch-1"&&patch->session_id==session.id);
+    REQUIRE(fs::equivalent(fs::u8path(patch->source_path),file)&&patch->json_pointer=="/payload");
+    REQUIRE(patch->source_offset==text.rfind('\n',text.find("apply_patch"))+1);
+    const auto cp=s.checkpoint(file.u8string());
+    REQUIRE(cp&&cp->parser_version=="agenttrace-parser-v6"&&cp->committed_offset==sample.size()&&cp->observed_size==sample.size());
+    std::size_t progress=0;ReadOptions options;
+    options.progress=[&](std::size_t,std::string_view){++progress;};
+    REQUIRE(import_source(s,file,"auto",options).unchanged&&progress==1); // initial notification only, no decoder
+    REQUIRE(s.checkpoint(file.u8string())->revision==cp->revision&&source_snapshot(root)==before);
+
+    // Concatenation, a record crossing a frame and 64 KiB I/O boundary, and
+    // a final valid record without a newline in a sealed archive.
+    const auto prefix=raw_frame(std::string(70000,' ')+R"({"role":"user","content":")");
+    const auto suffix=raw_frame("\"}\n"+std::string(6000,' ')+R"({"type":"operation"})");
+    write(file,prefix+raw_frame("newmiddle")+suffix);
+    REQUIRE(import_source(s,file).rebuilt&&query(s,"newmiddle").size()==1&&query(s,"海棠花期").empty());
+    REQUIRE(s.trace("/synthetic/archive/spring.md").empty());
+    const auto stamp=fs::last_write_time(file);
+    write(file,prefix+raw_frame("altmiddle")+suffix);
+    fs::last_write_time(file,stamp+std::chrono::seconds(5)); // same size and boundaries; mtime differs
+    REQUIRE(import_source(s,file).rebuilt&&query(s,"altmiddle").size()==1&&query(s,"newmiddle").empty());
+    const auto updated=s.checkpoint(file.u8string());
+    const auto failure=[&](const fs::path& p,const std::string& bytes,std::string_view reason){
+        write(p,bytes);
+        try {import_source(s,p);}catch(const std::runtime_error& e){REQUIRE(std::string_view(e.what())==reason);return;}
+        throw std::runtime_error("Expected archive rejection");
+    };
+    auto corrupt=sample;corrupt.back()^=1; // checksum failure after valid rows
+    for(const auto& bytes:{corrupt,sample+"garbage",std::string()})failure(file,bytes,"ZSTD_DECODE_FAILED");
+    REQUIRE(s.checkpoint(file.u8string())->revision==updated->revision&&query(s,"altmiddle").size()==1);
+    const auto zeros=read(fixtures()/"zstd/zeros.frame");std::string bomb;
+    for(unsigned i=0;i<65;++i)bomb+=zeros;
+    REQUIRE(bomb.size()<4096);
+    // A 128 MiB history window must be refused even with a zero-length payload.
+    failure(bad,std::string("\x28\xb5\x2f\xfd\x00\x88\x01\x00\x00",9),"ZSTD_DECOMPRESSED_LIMIT_EXCEEDED");
+    write(bad,bomb.substr(zeros.size())); // Exactly 64 MiB; one oversized record, no frame error.
+    const auto exact=AdapterRegistry::instance().get("cli_jsonl").read(bad);
+    REQUIRE(exact.diagnostics.size()==1&&exact.diagnostics.front().message.rfind("RECORD_OVERSIZED:",0)==0);
+    failure(bad,bomb,"ZSTD_DECOMPRESSED_LIMIT_EXCEEDED");
+    std::atomic<bool> stop{false};progress=0;options.stop_flag=&stop;
+    options.progress=[&](std::size_t,std::string_view){if(++progress==6)stop=true;};
+    REQUIRE(import_source(s,bad,"cli",options).cancelled&&progress==6&&!s.checkpoint(bad.u8string()));
+    std::cout<<"PASS compressed JSONL: search, evidence, unchanged/rebuild, corrupt/truncated frames, 65 MiB cap and cancellation\n";
+}
+void regression_jsonl_large_rows() {
+    Temp temp;Store s(temp.path/"rows.sqlite3");const auto file=temp.path/"codex-home"/"sessions"/"rollout-x.jsonl";
+    const std::string first=R"({"type":"session_meta","payload":{"id":"large","cwd":"/synthetic/base"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":"首轮提问"}}
+)";
+    const std::string tool=R"({"type":"response_item","payload":{"type":"function_call_output","call_id":"image","output":"notindexed)"+std::string(2*1024*1024,'A')+"\"}}\n";
+    const std::string huge=R"({"role":"tool","content":")"+std::string(5*1024*1024,'B')+"\"}\n";
+    // A late schema error after emit() must also undo edits to the existing
+    // session, project, event count, and decoded-byte budget.
+    const std::string invalid=R"({"role":"assistant","cwd":"/wrong","content":")"+std::string(2*1024*1024,'X')+R"(","tool_calls":[1]})" "\n";
+    const std::string last=R"({"type":"response_item","payload":{"type":"message","role":"assistant","content":"首轮回复"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":"继续查询"}}
+)";
+    write(file,first+tool+huge+invalid+last);
+    const auto report=import_source(s,file);
+    REQUIRE(report.diagnostics.size()==2&&!report.diagnostics[0].error);
+    REQUIRE(report.diagnostics[0].offset==first.size()+tool.size()&&report.diagnostics[0].message.rfind("RECORD_OVERSIZED:",0)==0);
+    REQUIRE(report.diagnostics[1].offset==first.size()+tool.size()+huge.size()&&report.diagnostics[1].message=="RECORD_INVALID_JSON_OR_SCHEMA");
+    const auto session=native(s,"large");REQUIRE(session.cwd=="/synthetic/base"&&s.projects().size()==1);
+    REQUIRE(s.stats().events==4&&s.stats().turns==2&&s.stats().sessions==1);
+    REQUIRE(query(s,"首轮提问").size()==1&&query(s,"首轮回复").size()==1&&query(s,"继续查询").size()==1);
+    REQUIRE(query(s,"notindexed").empty());
+    const auto cp=s.checkpoint(file.u8string());REQUIRE(cp&&cp->boundary_fingerprint.rfind("limits-v1:4:",0)==0);
+    REQUIRE(std::stoull(cp->boundary_fingerprint.substr(std::string_view("limits-v1:4:").size()))<5*1024*1024);
+    REQUIRE(import_source(s,file).unchanged);
+    std::cout<<"PASS JSONL: 2 MiB tool output, 5 MiB skipped line, session and budget rollback\n";
+}
+}
 void test_core_stream() {
+    regression_zstd();
+    regression_jsonl_large_rows();
     regression_stream();
     Temp temp;const auto file=temp.path/"sources"/"stream.jsonl";const auto db=temp.path/"stream.sqlite3";
     const std::string head=R"({"session_id":"resume","cwd":"/synthetic/resume","role":"user","content":"显存矩阵"})" "\n"
@@ -941,21 +1045,26 @@ void regression_adapter_boundaries() {
     const auto deep=limits/"deep.json";
     write(deep,"{\"messages\":"+std::string(65,'[')+"null"+std::string(65,']')+"}");
     rejects_limit(deep,"generic_json","JSON_DEPTH_LIMIT");
-    const auto deep_line=limits/"deep.jsonl";write(deep_line,"{\"role\":\"user\",\"content\":\"uncommitted prefix\"}\n"+read(deep)+"\n");
-    rejects_limit(deep_line,"cli","JSON_DEPTH_LIMIT");
+    const auto skips_line=[&](const fs::path& file,const std::string& row,std::string_view reason){
+        const std::string first=R"({"role":"user","content":"first"})" "\n";
+        write(file,first+row+"\n"+R"({"role":"user","content":"last"})" "\n");
+        const auto b=AdapterRegistry::instance().get("cli_jsonl").read(file);
+        REQUIRE(b.events.size()==2&&b.events.front().text=="first"&&b.events.back().text=="last");
+        REQUIRE(b.diagnostics.size()==1&&b.diagnostics.front().message==reason&&!b.diagnostics.front().error);
+        REQUIRE(b.diagnostics.front().offset==first.size()&&b.checkpoint.committed_offset==fs::file_size(file));
+    };
+    skips_line(limits/"deep.jsonl",read(deep),"JSON_DEPTH_LIMIT_EXCEEDED");
     const auto nodes=limits/"nodes.json";std::string many_nodes="{\"messages\":[],\"padding\":[0";
     for(unsigned i=0;i<200001;++i)many_nodes+=",0";
     many_nodes+="]}";write(nodes,many_nodes);rejects_limit(nodes,"generic_json","JSON_NODE_LIMIT");
-    const auto nodes_line=limits/"nodes.jsonl";write(nodes_line,many_nodes+"\n");rejects_limit(nodes_line,"cli","JSON_NODE_LIMIT");
+    skips_line(limits/"nodes.jsonl",many_nodes,"JSON_NODE_LIMIT_EXCEEDED");
     const auto huge=limits/"huge.json";
     {std::ofstream out(huge,std::ios::binary);out.seekp(16*1024*1024);out.put(' ');REQUIRE(bool(out));}
     rejects_limit(huge,"generic_json","JSON_DOCUMENT_SIZE_LIMIT");
     const auto context=limits/"context.json";
     write(context,J({{"cwd",std::string(4097,'x')},{"messages",J::array({{{"role","user"},{"content","small"}}})}}).dump());
     rejects_limit(context,"generic_json","JSON_METADATA_LIMIT");
-    const auto context_line=limits/"context.jsonl";
-    write(context_line,"{\"role\":\"user\",\"content\":\"uncommitted prefix\"}\n"+J({{"role","user"},{"cwd",std::string(4097,'x')},{"content","small"}}).dump()+"\n");
-    rejects_limit(context_line,"cli","JSON_METADATA_LIMIT");
+    skips_line(limits/"context.jsonl",read(context),"JSON_METADATA_LIMIT_EXCEEDED");
     write(context,J({{"cwd",{{"nested","not a scalar context"}}},{"messages",J::array({{{"role","user"},{"content","small"}}})}}).dump());
     rejects_limit(context,"generic_json","JSON_METADATA_TYPE");
     const auto string_limit=limits/"string.json";
@@ -967,6 +1076,9 @@ void regression_adapter_boundaries() {
     std::string expanded="{\"cwd\":\""+std::string(4000,'x')+"\",\"messages\":[";
     for(unsigned i=0;i<20000;++i){if(i)expanded+=',';expanded+="{\"role\":\"user\",\"content\":\"x\"}";}
     expanded+="]}";write(amplification,expanded);rejects_limit(amplification,"generic_json","SOURCE_DECODED_BUDGET");
+    const auto diagnostics=limits/"diagnostics.jsonl";
+    {std::ofstream out(diagnostics,std::ios::binary);for(unsigned i=0;i<10001;++i)out<<"!\n";REQUIRE(bool(out));}
+    rejects_limit(diagnostics,"cli","SOURCE_DIAGNOSTIC_BUDGET");
     const auto events=limits/"events.jsonl";
     {std::ofstream out(events,std::ios::binary);for(unsigned i=0;i<200001;++i)out<<"{\"role\":\"tool\",\"content\":\"\"}\n";REQUIRE(bool(out));}
     rejects_limit(events,"cli","SOURCE_EVENT_BUDGET");

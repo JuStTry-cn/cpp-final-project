@@ -20,7 +20,12 @@ if(NOT WIN32)
   target_link_libraries(sqlite PRIVATE Threads::Threads)
 endif()
 
+# Upstream decoder only; keep third-party C flags separate from our C++ flags.
+add_library(zstd_decoder OBJECT third_party/zstd/zstddeclib.c)
+set_target_properties(zstd_decoder PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+
 add_library(agenttrace_core STATIC
+  $<TARGET_OBJECTS:zstd_decoder>
   src/domain/core.cpp src/paths/paths.cpp src/index/database.cpp
   src/domain/models.cpp src/domain/display.cpp src/sources/discovery.cpp src/sources/adapters.cpp src/index/search.cpp
   src/index/store.cpp src/evidence/evidence.cpp src/export/exporter.cpp

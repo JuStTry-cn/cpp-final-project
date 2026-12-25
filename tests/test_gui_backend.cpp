@@ -8,6 +8,7 @@
 #include "agenttrace/rules.hpp"
 #include <nlohmann/json.hpp>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -59,6 +60,23 @@ void test_gui_backend(){
         check(notice.error&&refreshed.errors==1&&notice.summary.find(u8"×18")!=std::string::npos&&notice.summary.find(u8"×11")!=std::string::npos,"rescan keeps aggregates and separate errors");
         check(notice.summary.find_first_of("\n\r")==std::string::npos,"no multiline banner after refresh");
         std::cout<<"PASS compact notices: 18 + 11 diagnostics, details, dismissal, partial success and single-line cards\n";
+    }
+    {
+        const auto folder=base/"codex-home/sessions";
+        const auto env=std::getenv("AGENTTRACE_FIXTURES");
+        const auto frames=fs::u8path(env?env:AGENTTRACE_FIXTURE_DIR)/"zstd";
+        const auto zeros=read(frames/"zeros.frame");std::string bomb;
+        for(unsigned i=0;i<65;++i)bomb+=zeros;
+        write(folder/"a.jsonl.zst","not zstandard");
+        write(folder/"b.jsonl.zst",bomb);
+        write(folder/"c.jsonl.zst",read(frames/"rollout.frame"));
+        write(folder/"d.jsonl",std::string(5*1024*1024,'X')+"\n"+R"({"role":"user","content":"survived"})" "\n");
+        RealGuiBackend backend(base/"archive-state");
+        const auto mixed=backend.add_authorized_directory(folder.u8string());
+        check(!mixed.ok&&mixed.errors==2&&mixed.imported==2&&mixed.details.size()==3,"failed archives isolated from ordinary and archived sessions");
+        for(const auto label:{u8"Zstd 日志损坏、截断或格式不支持 ×1",u8"Zstd 解压大小或窗口超过 64 MiB ×1",u8"已跳过超长日志行 ×1"})
+            check(mixed.message.find(label)!=std::string::npos,"readable archive and row diagnostics");
+        std::cout<<"PASS GUI archive failures and nonfatal JSONL diagnostics\n";
     }
     {
         using namespace std::chrono_literals;

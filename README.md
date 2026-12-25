@@ -6,7 +6,9 @@ AgentTrace 是一个 C++17 课程项目，提供 Windows 中文桌面界面与 L
 
 ## 核心功能
 
-- 四种只读适配器：桌面合成会话目录 desktop_session（transcript.jsonl、scratch/、artifacts/）、Cline 任务、VS Code Copilot 导出 JSON、CLI JSONL。
+- 四种只读适配器：桌面合成会话目录 desktop_session（transcript.jsonl、scratch/、artifacts/）、Cline 任务、VS Code Copilot 导出 JSON、CLI JSONL（含 Codex `.jsonl.zst` 归档）。
+- `.jsonl.zst` 只读流式解压，不生成明文临时文件；解压总量及窗口分别限 64 MiB。归档内证据和行诊断使用**解压后**的字节偏移。检查点按压缩文件身份、大小、修改时间和首尾指纹复用，变化则整份重建。损坏、截断或超限的归档不会替换已有索引。
+- JSONL 单行上限 4 MiB，元数据上限 4096 字节，嵌套最多 64 层。超限行跳过并报告偏移，其他行继续处理；整源预算耗尽仍会终止该源。升级到解析器 v6 后点「重扫」即可重建旧检查点。
 - SQLite WAL 持久化；自研中文重叠双字 / 英文词元倒排索引，支持项目、来源、会话筛选及分页。单字中文查询需要先限定范围。
 - 文件证据严格分为 WriteSucceeded / WriteFailed / Read / Mentioned / UnknownResult。目录归属和最后回复中的点名不能证明写入成功；磁盘存在性独立显示为存在、缺失或未知。
 - 手动设置或清除 intermediate / final 标签；全局容量按唯一文件逻辑字节统计。

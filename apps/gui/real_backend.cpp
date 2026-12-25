@@ -26,6 +26,13 @@ std::string error_text(const std::exception& e) {
 std::string diagnostic_label(const std::string& code) {
     if(code=="SCAN_ENTRY_BUDGET_REACHED")return u8"已达到扫描上限";
     if(code=="COMPRESSED_ZSTD_UNSUPPORTED")return u8"已跳过 Zstd 压缩日志";
+    if(code=="ZSTD_DECODE_FAILED")return u8"Zstd 日志损坏、截断或格式不支持";
+    if(code=="ZSTD_DECOMPRESSED_LIMIT_EXCEEDED")return u8"Zstd 解压大小或窗口超过 64 MiB";
+    if(code=="RECORD_OVERSIZED")return u8"已跳过超长日志行";
+    if(code=="JSON_DEPTH_LIMIT_EXCEEDED")return u8"JSON 嵌套过深";
+    if(code=="JSON_NODE_LIMIT_EXCEEDED")return u8"JSON 节点过多";
+    if(code=="JSON_STRING_LIMIT_EXCEEDED")return u8"JSON 字符串过长";
+    if(code=="JSON_METADATA_LIMIT_EXCEEDED")return u8"JSON 元数据过长";
     if(code=="SUMMARY_ONLY_NO_USER_MESSAGES")return u8"仅含摘要无用户消息";
     if(code=="SOURCE_OPEN_FAILED")return u8"无法打开文件";
     if(code=="RECORD_INCOMPLETE_DEFERRED")return u8"等待写入完成";

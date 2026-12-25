@@ -5,6 +5,8 @@
 #include "agenttrace/core.hpp"
 #include "agenttrace/evidence.hpp"
 #include <nlohmann/json.hpp>
+#include <zstd/zstd.h>
+#include <zstd/zstd_errors.h>
 #include <algorithm>
 #include <deque>
 #include <array>
@@ -27,17 +29,20 @@ namespace {
 namespace fs = std::filesystem;
 using J = nlohmann::json;
 constexpr std::size_t max_document_bytes=16*1024*1024, max_json_depth=64, max_json_nodes=200000;
-constexpr std::size_t max_string_bytes=1024*1024, max_metadata_bytes=4096;
+constexpr std::size_t max_document_string_bytes=1024*1024, max_metadata_bytes=4096;
+constexpr std::size_t max_jsonl_record_bytes=4*1024*1024;
 constexpr std::size_t max_source_events=200000, max_source_decoded_bytes=64*1024*1024;
-class ParseLimit final:public std::runtime_error {public:using std::runtime_error::runtime_error;};
+constexpr std::size_t max_zstd_decompressed_bytes=max_source_decoded_bytes;
+class ParseLimit:public std::runtime_error {public:using std::runtime_error::runtime_error;};
+class SourceLimit final:public ParseLimit {public:using ParseLimit::ParseLimit;};
 struct ParseBudget {
     std::size_t events=0, decoded=0;
     void account(std::size_t bytes) {
-        if(bytes>max_source_decoded_bytes-decoded)throw ParseLimit("SOURCE_DECODED_BUDGET_EXCEEDED");
+        if(bytes>max_source_decoded_bytes-decoded)throw SourceLimit("SOURCE_DECODED_BUDGET_EXCEEDED");
         decoded+=bytes;
     }
     void event() {
-        if(events>=max_source_events)throw ParseLimit("SOURCE_EVENT_BUDGET_EXCEEDED");
+        if(events>=max_source_events)throw SourceLimit("SOURCE_EVENT_BUDGET_EXCEEDED");
         ++events;
     }
 };
@@ -60,11 +65,12 @@ std::string context_string(const J& j,const char* key,std::string fallback={}) {
 class InputGuard final:public nlohmann::json_sax<J> {
     struct Frame {std::string key;bool metadata=false;std::size_t metadata_bytes=0;};
     const std::atomic<bool>* stop_;
+    const std::size_t max_string_bytes_;
     ParseBudget& budget_;std::vector<Frame> stack_;std::size_t nodes_=0;
     bool metadata()const{return !stack_.empty()&&(stack_.back().metadata||metadata_key(stack_.back().key));}
     void node(){if((nodes_&255)==0)check_scan_stop(stop_);if(++nodes_>max_json_nodes)throw ParseLimit("JSON_NODE_LIMIT_EXCEEDED");}
     void bytes(std::size_t n) {
-        if(n>max_string_bytes)throw ParseLimit("JSON_STRING_LIMIT_EXCEEDED");
+        if(n>max_string_bytes_)throw ParseLimit("JSON_STRING_LIMIT_EXCEEDED");
         if(metadata()&&n>max_metadata_bytes)throw ParseLimit("JSON_METADATA_LIMIT_EXCEEDED");
         for(auto& frame:stack_)if(frame.metadata) {
             if(n>max_metadata_bytes-frame.metadata_bytes)throw ParseLimit("JSON_METADATA_LIMIT_EXCEEDED");
@@ -75,7 +81,8 @@ class InputGuard final:public nlohmann::json_sax<J> {
     bool begin(){node();if(stack_.size()>=max_json_depth)throw ParseLimit("JSON_DEPTH_LIMIT_EXCEEDED");const auto meta=metadata();stack_.push_back({{},meta,0});return true;}
     bool scalar(std::size_t n=1){node();bytes(n);return true;}
 public:
-    InputGuard(ParseBudget& budget,const std::atomic<bool>* stop):stop_(stop),budget_(budget){}
+    InputGuard(ParseBudget& budget,const std::atomic<bool>* stop,std::size_t string_limit)
+        :stop_(stop),max_string_bytes_(string_limit),budget_(budget){}
     bool null()override{return scalar();}
     bool boolean(bool)override{return scalar();}
     bool number_integer(number_integer_t)override{return scalar(sizeof(number_integer_t));}
@@ -94,8 +101,9 @@ public:
     }
     bool parse_error(std::size_t,const std::string&,const nlohmann::detail::exception&)override{return false;}
 };
-J bounded_json(const std::string& bytes,ParseBudget& budget,const std::atomic<bool>* stop) {
-    InputGuard guard(budget,stop);
+J bounded_json(const std::string& bytes,ParseBudget& budget,const std::atomic<bool>* stop,
+               std::size_t string_limit=max_document_string_bytes) {
+    InputGuard guard(budget,stop,string_limit);
     if(!J::sax_parse(bytes,&guard))throw std::invalid_argument("JSON_DOCUMENT_INVALID");
     check_scan_stop(stop);
     return J::parse(bytes);
@@ -207,6 +215,9 @@ struct Parser {
     struct PendingXml { std::string tool, path, call_id; };
     std::vector<PendingXml> xml_calls;
     std::deque<std::string> planner_calls;
+    // All emissions from one JSONL row share a single session. Snapshot its
+    // pre-existing value on first write, not the entire session table per row.
+    std::optional<SessionRecord> saved_session;
     Parser(ImportBatch& batch,fs::path p,const ReadOptions& opts):b(batch),file(std::move(p)),o(opts) {
         current.native_id=file.parent_path().filename().u8string();current.cwd=file.parent_path().u8string();
         if(file.parent_path().filename()=="logs"&&file.parent_path().parent_path().filename()==".system_generated") {
@@ -244,6 +255,7 @@ struct Parser {
             session_indices[sid]=b.sessions.size();b.sessions.push_back(std::move(next));found=session_indices.find(sid);
         }
         auto& next=b.sessions[found->second];
+        if(!saved_session&&(b.source.kind=="cli_jsonl"||b.source.kind=="desktop_session"))saved_session=next;
         next.agent=b.source.agent==b.source.kind?context_string(meta,"agent",context_string(meta,"provider",next.agent.empty()?b.source.agent:next.agent)):b.source.agent;
         next.title=context_string(meta,"title",context_string(meta,"aiTitle",next.title));
         next.cwd=context_string(meta,"cwd",context_string(meta,"project_path",context_string(meta,"project",next.cwd)));
@@ -458,13 +470,67 @@ void init(ImportBatch& b,const fs::path& file,std::string kind,const ReadOptions
     b.source.imported=imported;b.existence_roots.push_back(fs::u8path(b.source.root));
     b.existence_roots.insert(b.existence_roots.end(),o.workspace_roots.begin(),o.workspace_roots.end());
 }
+// Both transports feed the same JSONL reader. Never allocate from a frame's
+// advertised content size. Limit the decoder's history window independently
+// of the cumulative output cap (including across concatenated frames).
+template<class Consume>
+void stream_zstd(const ReadOnlyFile& input,const ReadOptions& o,const Consume& consume) {
+    constexpr std::size_t chunk=64*1024;
+    constexpr int window_log=26;
+    static_assert((std::size_t{1}<<window_log)==max_zstd_decompressed_bytes);
+    std::unique_ptr<ZSTD_DStream,decltype(&ZSTD_freeDStream)> stream(ZSTD_createDStream(),ZSTD_freeDStream);
+    if(!stream)throw std::bad_alloc();
+    if(ZSTD_isError(ZSTD_initDStream(stream.get()))||
+       ZSTD_isError(ZSTD_DCtx_setParameter(stream.get(),ZSTD_d_windowLogMax,window_log)))
+        throw std::runtime_error("ZSTD_DECODE_FAILED");
+    std::array<char,chunk> buffer;
+    const auto item=input.path().u8string();
+    std::size_t total=0,remaining=1;
+    for(std::uint64_t offset=0;offset<input.size();) {
+        check_scan_stop(o.stop_flag);
+        const auto bytes=input.read(offset,std::min<std::uint64_t>(chunk,input.size()-offset));
+        offset+=bytes.size();
+        ZSTD_inBuffer in{bytes.data(),bytes.size(),0};
+        for(;;) {
+            check_scan_stop(o.stop_flag);
+            if(o.progress)o.progress(1,item);
+            check_scan_stop(o.stop_flag);
+            const auto available=max_zstd_decompressed_bytes-total;
+            ZSTD_outBuffer out{buffer.data(),std::min(chunk,available+1),0};
+            remaining=ZSTD_decompressStream(stream.get(),&out,&in);
+            if(ZSTD_isError(remaining)) {
+                const auto error=ZSTD_getErrorCode(remaining);
+                if(error==ZSTD_error_memory_allocation)throw std::bad_alloc();
+                if(error==ZSTD_error_frameParameter_windowTooLarge)throw SourceLimit("ZSTD_DECOMPRESSED_LIMIT_EXCEEDED");
+                throw std::runtime_error("ZSTD_DECODE_FAILED");
+            }
+            if(out.pos>available)throw SourceLimit("ZSTD_DECOMPRESSED_LIMIT_EXCEEDED");
+            total+=out.pos;
+            consume(std::string_view(buffer.data(),out.pos));
+            // A full output buffer may require another flush even with no input.
+            if(in.pos==in.size&&(!remaining||out.pos<out.size))break;
+        }
+    }
+    if(remaining)throw std::runtime_error("ZSTD_DECODE_FAILED"); // Empty or truncated frame.
+}
 ImportBatch jsonl(const fs::path& raw,const ReadOptions& o,std::string kind) {
     check_scan_stop(o.stop_flag);
     auto file=allowed(raw,o);ReadOnlyFile input(file,o.allow_unc);file=input.path();
     ImportBatch b;init(b,file,std::move(kind),o);b.expected_checkpoint=o.checkpoint;b.checkpoint_cas=true;
     const auto ident=input.identity();b.assets.push_back({stable_id("asset",ident),file.u8string(),input.size()});std::uint64_t start=0;ParseBudget prior_budget;
-    if(o.checkpoint&&o.checkpoint->source_id==b.source.id&&o.checkpoint->parser_version==source_parser_version&&
-       o.checkpoint->identity==ident&&input.size()>=o.checkpoint->committed_offset&&
+    const bool archive=is_zstd_jsonl(file);
+    const bool same_source=o.checkpoint&&o.checkpoint->source_id==b.source.id&&
+        o.checkpoint->parser_version==source_parser_version&&o.checkpoint->identity==ident;
+    if(archive) {
+        // Committed offsets for archives refer to compressed EOF only. Never
+        // use an uncompressed record offset to seek into a compressed stream.
+        b.checkpoint.boundary_fingerprint="zstd-v1:"+input.modification_stamp()+":"+fingerprint(input,input.size());
+        if(same_source&&o.checkpoint->observed_size==input.size()&&o.checkpoint->committed_offset==input.size()&&
+           o.checkpoint->boundary_fingerprint==b.checkpoint.boundary_fingerprint) {
+            b.checkpoint=*o.checkpoint;b.incremental=true;b.unchanged=true;
+            input.verify_unchanged();return b;
+        }
+    } else if(same_source&&input.size()>=o.checkpoint->committed_offset&&
        resume_budget(input,*o.checkpoint,prior_budget)) {
         start=o.checkpoint->committed_offset;b.incremental=true;
     }
@@ -473,46 +539,77 @@ ImportBatch jsonl(const fs::path& raw,const ReadOptions& o,std::string kind) {
     Parser parser(b,file,parser_options);
     parser.budget=prior_budget;
     const auto diagnose=[&](std::string message,std::uint64_t offset) {
-        if(b.diagnostics.size()>=10000)throw ParseLimit("SOURCE_DIAGNOSTIC_BUDGET_EXCEEDED");
+        if(b.diagnostics.size()>=10000)throw SourceLimit("SOURCE_DIAGNOSTIC_BUDGET_EXCEEDED");
         if(message!="RECORD_INCOMPLETE_DEFERRED")parser.planner_calls.clear();
         parser.budget.account(file.u8string().size()+message.size());
         b.diagnostics.push_back({file.u8string(),std::move(message),offset});
     };
-    std::string line;line.reserve(std::min<std::size_t>(o.max_record_bytes,64*1024));
+    const auto line_limit=std::min(o.max_record_bytes,max_jsonl_record_bytes);
+    std::string line;line.reserve(std::min<std::size_t>(line_limit,64*1024));
     bool oversized=false;std::uint64_t pos=start,line_start=start,committed=start;
-    const auto block_size=std::max<std::size_t>(1,std::min<std::size_t>(o.block_bytes,1024*1024));
-    const auto current_item=file.u8string();
-    while(pos<input.size()) {
+    const auto parse_line=[&] {
         check_scan_stop(o.stop_flag);
-        if(o.progress)o.progress(1,current_item);
-        check_scan_stop(o.stop_flag);
-        const auto block=input.read(pos,static_cast<std::size_t>(std::min<std::uint64_t>(block_size,input.size()-pos)));
+        if(oversized){diagnose("RECORD_OVERSIZED: oversized JSONL record",line_start);return;}
+        if(line.empty()||line=="\r")return;
+        const auto events=b.events.size(),sessions=b.sessions.size(),projects=b.projects.size();
+        const auto context=parser.current;
+        const auto agent=b.source.agent;
+        const auto budget=parser.budget;
+        parser.saved_session.reset();
+        std::string issue;
+        try {
+            // Validate against a fresh row budget. A rejected line consumes only
+            // its diagnostic, not its discarded strings or tentative emissions.
+            ParseBudget row;
+            parser.parse(bounded_json(line,row,o.stop_flag,line_limit),line_start);
+            parser.budget.account(row.decoded);
+            return;
+        } catch(const ScanCancelled&){throw;}
+          catch(const SourceLimit&){throw;}
+          catch(const std::bad_alloc&){throw;}
+          catch(const ParseLimit& e){issue=e.what();}
+          catch(const std::exception&){issue="RECORD_INVALID_JSON_OR_SCHEMA";}
+        b.events.resize(events);
+        if(parser.saved_session)b.sessions.at(parser.session_indices.at(parser.saved_session->id))=std::move(*parser.saved_session);
+        while(b.sessions.size()>sessions){parser.session_indices.erase(b.sessions.back().id);b.sessions.pop_back();}
+        while(b.projects.size()>projects){parser.project_ids.erase(b.projects.back().id);b.projects.pop_back();}
+        parser.current=context;parser.budget=budget;b.source.agent=agent;
+        diagnose(std::move(issue),line_start);
+    };
+    const auto consume=[&](std::string_view block) {
         for(const auto c:block) {
             ++pos;
             if(c=='\n') {
-                if(oversized)diagnose("RECORD_OVERSIZED: oversized JSONL record",line_start);
-                else if(!line.empty()&&line!="\r") {
-                    check_scan_stop(o.stop_flag);
-                    const auto events=b.events.size(),sessions=b.sessions.size(),projects=b.projects.size();const auto context=parser.current;
-                    try{parser.parse(bounded_json(line,parser.budget,o.stop_flag),line_start);}
-                    catch(const ScanCancelled&){throw;}
-                    catch(const ParseLimit&){throw;}
-                    catch(const std::bad_alloc&){throw;}
-                    catch(const std::exception&){b.events.resize(events);b.sessions.resize(sessions);b.projects.resize(projects);parser.current=context;parser.reindex();diagnose("RECORD_INVALID_JSON_OR_SCHEMA",line_start);}
-                }
+                parse_line();
                 line.clear();oversized=false;committed=pos;line_start=pos;
             } else if(!oversized) {
-                if(line.size()>=std::min<std::size_t>(o.max_record_bytes,4*1024*1024)){oversized=true;line.clear();}else line+=c;
+                if(line.size()>=line_limit){oversized=true;line.clear();}else line+=c;
             }
         }
+    };
+    if(archive) {
+        stream_zstd(input,o,consume);
+        // A complete archive is immutable for this scan, unlike a live log.
+        if(pos!=committed)parse_line();
+        committed=input.size();
+    } else {
+        const auto block_size=std::clamp<std::size_t>(o.block_bytes,1,1024*1024);
+        const auto current_item=file.u8string();
+        while(pos<input.size()) {
+            check_scan_stop(o.stop_flag);
+            if(o.progress)o.progress(1,current_item);
+            check_scan_stop(o.stop_flag);
+            consume(input.read(pos,std::min<std::uint64_t>(block_size,input.size()-pos)));
+        }
+        if(pos!=committed)diagnose("RECORD_INCOMPLETE_DEFERRED",committed);
+        b.checkpoint.boundary_fingerprint=budget_fingerprint(input,committed,parser.budget);
     }
-    if(pos!=committed)diagnose("RECORD_INCOMPLETE_DEFERRED",committed);
     if(!b.incremental&&b.sessions.empty()&&b.events.empty()&&b.diagnostics.empty())
         diagnose("NO_READABLE_CONVERSATION: empty, metadata only, unsupported or encrypted JSONL",0);
-    b.checkpoint.source_path=file.u8string();b.checkpoint.identity=ident;b.checkpoint.boundary_fingerprint=budget_fingerprint(input,committed,parser.budget);b.checkpoint.committed_offset=committed;
+    b.checkpoint.source_path=file.u8string();b.checkpoint.identity=ident;b.checkpoint.committed_offset=committed;
     // A checkpoint cannot encode a half-consumed FIFO. Rebuild on the next
     // append instead of losing or guessing the association across rescans.
-    if(!parser.planner_calls.empty()||(b.incremental&&committed==start&&o.checkpoint->boundary_fingerprint.rfind("pending:",0)==0))
+    if(!archive&&(!parser.planner_calls.empty()||(b.incremental&&committed==start&&o.checkpoint->boundary_fingerprint.rfind("pending:",0)==0)))
         b.checkpoint.boundary_fingerprint="pending:"+b.checkpoint.boundary_fingerprint;
     b.checkpoint.source_id=b.source.id;b.checkpoint.parser_version=source_parser_version;
     b.checkpoint.active_native_id=parser.current.native_id;b.checkpoint.active_branch=parser.current.branch;b.checkpoint.active_cwd=parser.current.cwd;
@@ -546,7 +643,7 @@ fs::path desktop_transcript(const fs::path& dir) {
 class CliAdapter final:public ISourceAdapter {
 public:
     std::string kind()const override {return "cli_jsonl";}
-    bool accepts(const fs::path& p,const ReadOptions&)const override {return safe_regular(p)&&p.extension()==".jsonl";}
+    bool accepts(const fs::path& p,const ReadOptions&)const override {return safe_regular(p)&&(p.extension()==".jsonl"||is_zstd_jsonl(p));}
     ImportBatch read(const fs::path& p,const ReadOptions& o)const override {return jsonl(p,o,kind());}
 };
 class DesktopAdapter final:public ISourceAdapter {
@@ -640,7 +737,7 @@ public:
 };
 // Summaries retain their real JSON pointers and are labelled as summaries;
 // they never manufacture tool receipts or successful writes.
-std::string summary_text(const J& value,unsigned depth=0,std::size_t limit=max_string_bytes) {
+std::string summary_text(const J& value,unsigned depth=0,std::size_t limit=max_document_string_bytes) {
     if(depth>max_json_depth)throw ParseLimit("JSON_DEPTH_LIMIT_EXCEEDED");
     if(value.is_string()) {
         if(value.get_ref<const std::string&>().size()>limit)throw ParseLimit("JSON_METADATA_LIMIT_EXCEEDED");
@@ -791,15 +888,15 @@ fs::path validate_source_path(const fs::path& path,const ReadOptions& options){r
 std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptions& o,std::vector<Diagnostic>* diagnostics) try {
     check_scan_stop(o.stop_flag);
     const auto root=allowed(raw,o);std::vector<SourceLocation> out;
-    const auto compressed = [&](const fs::path& path) {
+    const auto unsupported_compression = [&](const fs::path& path) {
         auto ext=path.extension().u8string();
         for(auto& c:ext)if(c>='A'&&c<='Z')c+='a'-'A';
-        if(ext!=".zstd"&&ext!=".zst")return false;
+        if((ext!=".zstd"&&ext!=".zst")||is_zstd_jsonl(path))return false;
         if(diagnostics)diagnostics->push_back({path.u8string(),"COMPRESSED_ZSTD_UNSUPPORTED",0});
         return true;
     };
     if(safe_regular(root)){
-        if(compressed(root))return out;
+        if(unsupported_compression(root))return out;
         ReadOnlyFile verify(root,o.allow_unc);
         try{out.push_back({root,AdapterRegistry::instance().detect(root,o).kind()});}
         catch(const std::invalid_argument&){if(diagnostics)diagnostics->push_back({root.u8string(),"NO_READABLE_CONVERSATION: unsupported or encrypted file",0});}
@@ -827,8 +924,8 @@ std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptio
                 if(!desktop(path))return true;
                 out.push_back({path,"desktop_session"});
             } else if(fs::is_regular_file(status)&&!orca_root_entry&&
-                      path.filename()!="transcript.jsonl"&&!compressed(path)&&
-                      (path.extension()==".jsonl"||path.extension()==".json")) {
+                      path.filename()!="transcript.jsonl"&&!unsupported_compression(path)&&
+                      (path.extension()==".jsonl"||path.extension()==".json"||is_zstd_jsonl(path))) {
                 ReadOnlyFile verify(path,o.allow_unc);
                 try {out.push_back({path,AdapterRegistry::instance().detect(path,o).kind()});}
                 catch(const std::invalid_argument&) {} // Non-conversation JSON is normal.
@@ -865,7 +962,7 @@ ImportReport import_source(Store& store,const fs::path& raw,std::string kind,Rea
     if(adapter.kind()=="cli_jsonl"||adapter.kind()=="desktop_session") {
         const auto sid=source_record_id(adapter.kind(),file);
         o.checkpoint=store.checkpoint(file.u8string(),sid,source_parser_version);
-        if(o.checkpoint)o.prior_sessions=store.sessions_for_source(sid);
+        if(o.checkpoint&&!is_zstd_jsonl(file))o.prior_sessions=store.sessions_for_source(sid);
     }
     try{
         check_scan_stop(o.stop_flag);

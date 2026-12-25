@@ -135,6 +135,11 @@ fs::path resolve_workspace_directory(const fs::path& directory) {
     return path;
 }
 
+bool is_zstd_jsonl(const fs::path& path) {
+    const auto name=leaf(path);
+    constexpr std::string_view suffix=".jsonl.zst";
+    return name.size()>=suffix.size() && name.compare(name.size()-suffix.size(),suffix.size(),suffix)==0;
+}
 bool is_orca_sessions(const fs::path& path) { return leaf(path) == "agy-sessions"; }
 
 const char* agent_only_child(const fs::path& directory) {

@@ -8,7 +8,7 @@
 #include <vector>
 
 namespace agenttrace {
-inline constexpr const char* source_parser_version = "agenttrace-parser-v5";
+inline constexpr const char* source_parser_version = "agenttrace-parser-v6";
 
 using RecordId = std::string;
 std::string canonical_agent(std::string_view name);
@@ -57,6 +57,7 @@ public:
     ReadOnlyFile(const ReadOnlyFile&) = delete;
     std::uint64_t size() const noexcept;
     std::string identity() const;
+    std::string modification_stamp() const; // From the same open handle as identity().
     const std::filesystem::path& path() const noexcept;
     std::string read(std::uint64_t offset, std::size_t count) const;
     void verify_unchanged() const;

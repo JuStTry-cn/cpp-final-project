@@ -188,6 +188,15 @@ std::string ReadOnlyFile::identity()const {
     return std::to_string(impl_->original.st_dev)+":"+std::to_string(impl_->original.st_ino);
 #endif
 }
+std::string ReadOnlyFile::modification_stamp()const {
+#ifdef _WIN32
+    const auto& t=impl_->original.ftLastWriteTime;
+    return std::to_string((std::uint64_t(t.dwHighDateTime)<<32)|t.dwLowDateTime);
+#else
+    const auto& t=impl_->original.st_mtim;
+    return std::to_string(t.tv_sec)+":"+std::to_string(t.tv_nsec);
+#endif
+}
 std::string ReadOnlyFile::read(std::uint64_t offset,std::size_t count)const {
     if(offset>size()||count>size()-offset)io_error("SOURCE_SHORT_READ");
     std::string out(count,'\0');std::size_t done=0;
