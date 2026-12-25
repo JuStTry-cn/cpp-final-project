@@ -154,8 +154,9 @@ struct NoticeLine {
 };
 struct GuiScanControl {
     const std::atomic<bool>* stop_flag = nullptr;
-    // Current source (one-based), total sources, entries inspected in this source, label.
+    // Current directory (one-based), directory count, processed sessions, label.
     std::function<void(std::size_t,std::size_t,std::size_t,std::string_view)> progress;
+    std::function<void(std::size_t)> session_count{};
 };
 struct ActionResult {
     bool ok = false;
@@ -318,6 +319,7 @@ struct TurnDetail {
     std::vector<TurnLink> turns;
     std::vector<FileProvenanceSummary> files;
     std::string conversation_log_path;
+    std::string artifact_directory; // Authorized folder shortcut, not evidence of a successful write.
     std::vector<std::string> intermediate_paths;
     std::vector<CandidateArtifact> candidate_artifacts;
 };

@@ -80,6 +80,45 @@ std::string scalar(sqlite3* db,const char* sql) {
 }
 }
 namespace {
+void regression_shallow_inventory() {
+    Temp temp;
+    const auto root=temp.path/"agy-sessions",dir=root/"hash/brain/uuid";
+    const auto transcript=dir/".system_generated/logs/transcript.jsonl";
+    const std::string row=R"({"role":"user","content":"synthetic pruning"})" "\n";
+    write(transcript,row);
+    for(int i=0;i<3000;++i)write(dir/"scratch/deep/tree"/(std::to_string(i)+".jsonl"),row);
+    for(int i=0;i<500;++i)write(dir/".system_generated/steps"/(std::to_string(i)+".jsonl"),row);
+    for(int i=0;i<128;++i)write(dir/"artifacts"/std::to_string(i),"sample");
+    for(const auto* name:{".user_uploaded",".tempmediaStorage"})write(dir/name/"ignore.jsonl",row);
+    write(temp.path/"external/forbidden.jsonl",row);
+    TestJunction evil(dir/"evil_link",temp.path/"external"),nested(dir/"scratch/evil_link",temp.path/"external");
+    REQUIRE(evil.created&&nested.created);
+    ReadOptions options;options.authorized_root=root;
+    std::size_t visits=0;
+    options.progress=[&](std::size_t,std::string_view path){
+        ++visits;
+        const auto text=fs::u8path(path).generic_u8string();
+        REQUIRE(text.find("/steps/")==text.npos&&text.find("/deep/")==text.npos&&text.find("ignore.jsonl")==text.npos);
+    };
+    using Clock=std::chrono::steady_clock;
+    Store store(temp.path/"db.sqlite3");const auto start=Clock::now();
+    const auto found=discover_sources(root,options);REQUIRE(found.size()==1&&found.front().path==dir);
+    auto report=import_source(store,dir,"desktop",options);
+    const auto cold=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-start).count();
+    REQUIRE(visits<150&&cold<5000&&report.sessions==1&&report.diagnostics.size()==2);
+    for(const auto& d:report.diagnostics)REQUIRE(d.error&&d.message=="SCAN_LINK_OR_ACCESS_REFUSED");
+    const auto files=store.files(store.sessions().front().id);
+    for(const auto* name:{"scratch","artifacts"})REQUIRE(std::any_of(files.begin(),files.end(),[&](const auto& f){
+        return f.is_directory&&f.key==describe_file((dir/name).u8string()).key;
+    }));
+    const auto cold_visits=visits;visits=0;
+    const auto before=store.checkpoint(transcript.u8string())->revision;
+    const auto then=Clock::now();report=import_source(store,dir,"desktop",options);
+    const auto warm=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-then).count();
+    REQUIRE(report.unchanged&&visits==1&&warm<2000&&store.checkpoint(transcript.u8string())->revision==before);
+    REQUIRE(store.stats().logical_bytes==row.size()+32*6);
+    std::cout<<"PASS 3500 deep files: visits="<<cold_visits<<" cold_ms="<<cold<<" unchanged_ms="<<warm<<" inventory_visits=0\n";
+}
 void regression_brain_only() {
     Temp temp;
     const auto root=temp.path/"agy-sessions", hash=root/"synthetic-hash";
@@ -309,7 +348,7 @@ void regression_agent_families() {
     REQUIRE(turns.front().user_text.find("provider continuation")!=std::string::npos);
     const auto orca=native(store,"conversation-synthetic");REQUIRE(orca.agent=="Antigravity / Orca");
     REQUIRE(orca.logical_bytes==transcript.size()+5+std::string("top-level artifact\n").size());
-    const auto inventory=store.files(orca.id);REQUIRE(inventory.size()==2);
+    const auto inventory=store.files(orca.id);REQUIRE(inventory.size()==3);
     REQUIRE(store.trace((conv/"result.md").u8string()).empty()); // Asset is never proof of a write.
     if(hardlink)REQUIRE(std::count_if(inventory.begin(),inventory.end(),[](const auto& f){return f.logical_bytes==5;})==1);
     const auto summary=native(store,"session-synthetic");REQUIRE(summary.agent=="DeepSeek Harness (summary)");
@@ -374,6 +413,7 @@ void test_core_adapters() {
     regression_agent_families();
     regression_antigravity();
     regression_brain_only();
+    regression_shallow_inventory();
     regression_workspace_alias();
     regression_migrated_container();
     regression_partial_scan();
@@ -419,12 +459,16 @@ void test_core_adapters() {
         inventory_session=item.id;REQUIRE(item.logical_bytes==transcript.size()+5);
     }
     REQUIRE(!inventory_session.empty());REQUIRE(discover_sources(desktop).size()==1);
-    if(hardlink)REQUIRE(store.files(inventory_session).size()==1);
-    write(desktop/"artifacts"/"new.txt","123");import_source(store,desktop,"desktop");
-    REQUIRE(store.session(inventory_session)->logical_bytes==transcript.size()+8);
-    REQUIRE(store.files(inventory_session).size()==2);
-    fs::remove(desktop/"artifacts"/"new.txt");import_source(store,desktop,"desktop");
-    REQUIRE(store.session(inventory_session)->logical_bytes==transcript.size()+5);REQUIRE(store.files(inventory_session).size()==1);
+    if(hardlink)REQUIRE(store.files(inventory_session).size()==3); // two folder shortcuts + one physical file
+    write(desktop/"artifacts"/"new.txt","123");
+    REQUIRE(import_source(store,desktop,"desktop").unchanged);
+    REQUIRE(store.session(inventory_session)->logical_bytes==transcript.size()+5);
+    write(desktop/"transcript.jsonl", "\n",true);import_source(store,desktop,"desktop");
+    REQUIRE(store.session(inventory_session)->logical_bytes==transcript.size()+1+8);
+    REQUIRE(store.files(inventory_session).size()==4);
+    fs::remove(desktop/"artifacts"/"new.txt");
+    write(desktop/"transcript.jsonl","\n",true);import_source(store,desktop,"desktop");
+    REQUIRE(store.session(inventory_session)->logical_bytes==transcript.size()+2+5);REQUIRE(store.files(inventory_session).size()==3);
 }
 void test_core_search() {
     regression_search();
@@ -599,6 +643,62 @@ std::string raw_frame(const std::string& payload) {
     append_le(payload.size(),4);append_le((payload.size()<<3)|1,3);
     return frame+payload;
 }
+void regression_parallel_scan() {
+    Temp temp;const auto root=temp.path/"mixed";
+    const std::string row=R"({"role":"user","content":"parallelneedle 矩阵 矩阵 parallelneedle"}
+{"role":"assistant","content":"/synthetic/result.md"}
+)";
+    for(int i=0;i<40;++i) {
+        const auto name=std::to_string(i);
+        if(i%3==0)write(root/(name+".jsonl"),row);
+        if(i%3==1)write(root/(name+".jsonl.zst"),raw_frame(row));
+        if(i%3==2)write(root/name/"transcript.jsonl",row);
+    }
+    const auto snapshot=source_snapshot(root);
+    ReadOptions opts;opts.authorized_root=root;
+    const auto locations=discover_sources(root,opts);REQUIRE(locations.size()==40);
+    Store serial(temp.path/"serial.db"),parallel(temp.path/"parallel.db"),cancelled(temp.path/"cancelled.db");
+    for(const auto& l:locations)import_source(serial,l.path,l.kind,opts);
+    std::size_t completed=0,unchanged=0;
+    const auto caller=std::this_thread::get_id();
+    const auto observe=[&](const SourceLocation& l,const IngestResult& result) {
+        REQUIRE(std::this_thread::get_id()==caller&&!result.error&&locations.at(completed).path==l.path);
+        ++completed;if(result.report.unchanged)++unchanged;
+    };
+    REQUIRE(import_sources(parallel,locations,opts,observe)&&completed==40&&unchanged==0);
+    REQUIRE(parallel.stats().postings==serial.stats().postings&&parallel.stats().events==80);
+    REQUIRE(parallel.stats().logical_bytes==serial.stats().logical_bytes&&parallel.stats().sessions==40);
+    REQUIRE(parallel.all_file_evidence().size()==serial.all_file_evidence().size());
+    for(const auto& session:serial.sessions()) {
+        REQUIRE(parallel.turns(session.id).front().id==serial.turns(session.id).front().id);
+        REQUIRE(parallel.events(session.id).back().text==serial.events(session.id).back().text);
+    }
+    for(const auto* term:{"parallelneedle",u8"矩阵"}) {
+        const auto left=query(serial,term),right=query(parallel,term);REQUIRE(left.size()==40&&right.size()==40);
+        for(std::size_t i=0;i<left.size();++i)REQUIRE(left[i].turn_id==right[i].turn_id);
+    }
+    // Hold another connection's writer lock: unchanged scans must take none.
+    sqlite3* writer=nullptr;
+    REQUIRE(sqlite3_open_v2(parallel.path().u8string().c_str(),&writer,SQLITE_OPEN_READWRITE,nullptr)==SQLITE_OK);
+    REQUIRE(sqlite3_exec(writer,"BEGIN IMMEDIATE",nullptr,nullptr,nullptr)==SQLITE_OK);
+    completed=0;REQUIRE(import_sources(parallel,locations,opts,observe)&&completed==40&&unchanged==40);
+    REQUIRE(sqlite3_exec(writer,"ROLLBACK",nullptr,nullptr,nullptr)==SQLITE_OK);sqlite3_close(writer);
+    std::atomic<bool> stop{false};opts.stop_flag=&stop;completed=0;
+    opts.progress=[&](std::size_t n,std::string_view){REQUIRE(std::this_thread::get_id()==caller);if(n==28)stop=true;};
+    REQUIRE(!import_sources(cancelled,locations,opts,observe)&&completed==24&&cancelled.stats().sources==24);
+    stop=false;opts.progress=[](std::size_t,std::string_view){throw std::runtime_error("callback failed");};
+    rejects([&]{import_sources(cancelled,locations,opts,observe);});
+    REQUIRE(cancelled.stats().sources==24&&source_snapshot(root)==snapshot);
+    // The second batch has stale CAS state. The two good sources on either
+    // side must commit exactly once after rolling back the shared transaction.
+    Store isolated(temp.path/"isolated.db");std::vector<ImportBatch> batches;
+    const auto& adapter=AdapterRegistry::instance().get("cli_jsonl");
+    for(const auto* name:{"0.jsonl","0.jsonl","3.jsonl"})batches.push_back(adapter.read(root/name));
+    const auto results=isolated.ingest_many(batches);
+    REQUIRE(!results[0].error&&results[1].error&&!results[2].error&&isolated.stats().sources==2);
+    REQUIRE(isolated.checkpoint((root/"0.jsonl").u8string())->revision==1&&isolated.stats().turns==2);
+    std::cout<<"PASS 40 mixed sources, serial equivalence, ordered rescan, cancellation, exception join, isolated CAS failure\n";
+}
 void regression_zstd() {
     Temp temp;Store s(temp.path/"archive.sqlite3");
     const auto root=temp.path/"codex-home"/"sessions";
@@ -693,6 +793,7 @@ void regression_jsonl_large_rows() {
 }
 void test_core_stream() {
     regression_zstd();
+    regression_parallel_scan();
     regression_jsonl_large_rows();
     regression_stream();
     Temp temp;const auto file=temp.path/"sources"/"stream.jsonl";const auto db=temp.path/"stream.sqlite3";
@@ -1015,7 +1116,7 @@ void regression_adapter_boundaries() {
     const auto check_confined=[&] {
         ReadOptions options;options.authorized_root=desktop;
         const auto batch=AdapterRegistry::instance().get("desktop_session").read(desktop,options);
-        REQUIRE(batch.assets.size()==2&&batch.files.size()==1&&batch.diagnostics.size()==1);
+        REQUIRE(batch.assets.size()==2&&batch.files.size()==2&&batch.diagnostics.size()==1);
         REQUIRE(fs::u8path(batch.diagnostics.front().source_path).filename()=="denied");
         for(const auto& asset:batch.assets)REQUIRE(asset.path.find("private-leaf")==std::string::npos);
         import_source(store,desktop,"desktop",options);
@@ -1209,7 +1310,7 @@ void regression_adapters() {
     const auto id=source_record_id("desktop_session",desktop/"transcript.jsonl");
     ReadOptions options;options.authorized_root=desktop;options.checkpoint=store.checkpoint((desktop/"transcript.jsonl").u8string(),id);options.prior_sessions=store.sessions_for_source(id);
     const auto unchanged=AdapterRegistry::instance().get("desktop_session").read(desktop,options);
-    REQUIRE(unchanged.unchanged&&unchanged.inventory_refresh&&unchanged.events.empty());
+    REQUIRE(unchanged.unchanged&&!unchanged.inventory_refresh&&unchanged.assets.empty()&&unchanged.events.empty());
     import_source(store,desktop/"transcript.jsonl","cli");
     REQUIRE(store.stats().logical_bytes==stats.logical_bytes); // Same physical transcript, two adapters, no double count.
     const auto cli_id=source_record_id("cli_jsonl",desktop/"transcript.jsonl");
@@ -1229,6 +1330,10 @@ void regression_search() {
     query.limit=1;
     for(std::size_t i=0;i<all.size();++i){query.offset=i;const auto page=store.search(query);REQUIRE(page.size()==1&&page[0].turn_id==all[i].turn_id);}
     bool scoped=false;try{query.text=u8"显";query.offset=0;store.search(query);}catch(const NeedsScopeError&){scoped=true;}REQUIRE(scoped);
+    std::string repeated;
+    for(int i=0;i<8000;++i)repeated+=u8"矩阵 𠀀𠀁 ＷＯＲＤ ";
+    const auto dedup=tokenize(repeated+"last_token");
+    REQUIRE(dedup==tokenize(u8"last_token WORD 矩阵 𠀀𠀁")&&dedup.size()==4);
     REQUIRE(centered_snippet(std::string(700,'a')+u8"ＡＢＣ"+std::string(700,'b'),"abc").find(u8"ＡＢＣ")!=std::string::npos);
     const auto detail=store.get_turn_detail(all.front().turn_id);REQUIRE(detail&&detail->turn.user_text.size()>4000&&detail->events.size()==1&&!detail->source_paths.empty());
 }

@@ -264,12 +264,8 @@ struct RealGuiBackend::Impl {
         if(label.empty())label=raw.root_path().u8string();
         ReadOptions options;
         options.stop_flag=control.stop_flag;
-        std::size_t visited=0;
-        options.progress=[&](std::size_t count,std::string_view){
-            visited=std::max(visited,count);
-            if(control.progress)control.progress(ordinal,total,visited,label);
-        };
-        options.progress(0,{});
+        if(control.session_count)control.session_count(0);
+        if(control.progress)control.progress(ordinal,total,0,label);
         if(scan_stopped(control.stop_flag))return cancelled();
         const auto path = validate_source_path(raw, options);
         const bool directory = fs::is_directory(fs::symlink_status(path));
@@ -291,21 +287,20 @@ struct RealGuiBackend::Impl {
         else locations.push_back({path, "auto"});
         for(const auto& d:discovery_diagnostics)if(d.message!="SCAN_CANCELLED")summary.add(d);
         if(scan_stopped(control.stop_flag))return cancelled();
-        const auto inspected=visited;
+        if(control.session_count)control.session_count(locations.size());
         options.progress=[&](std::size_t count,std::string_view){
-            if(control.progress)control.progress(ordinal,total,std::max(inspected,count),label);
+            if(control.progress)control.progress(ordinal,total,count,label);
         };
-        for (const auto& location : locations) {
-            if(scan_stopped(control.stop_flag))return cancelled();
+        const auto done=import_sources(*store,locations,options,[&](const SourceLocation& location,const IngestResult& result){
             try {
-                const auto report = import_source(*store, location.path, location.kind, options);
-                if(report.cancelled)return cancelled();
+                if(result.error)std::rethrow_exception(result.error);
                 ++summary.result.imported;
-                for (const auto& d : report.diagnostics) summary.add(d);
-            } catch (const std::exception& e) {
+                for(const auto& d:result.report.diagnostics)summary.add(d);
+            } catch(const std::exception& e) {
                 summary.add({location.path.u8string(),error_text(e),0,true});
             }
-        }
+        });
+        if(!done)return cancelled();
         return summary.finish();
     }
 };
@@ -668,7 +663,9 @@ TurnDetail RealGuiBackend::load_turn(std::string_view id) {
             row.candidate=item.candidate_deliverable;row.directory=f.is_directory;row.authorized=f.authorized;
             if(f.existence==agenttrace::DiskExistence::Exists)row.size_label=f.is_directory?
                 std::to_string(f.directory_files)+(f.count_truncated?u8"+ 个文件":u8" 个文件"):std::to_string(f.logical_bytes)+" B";
-            if(row.tag==ManualTag::intermediate||row.path.find("/scratch/")!=std::string::npos)
+            if(f.is_directory&&f.authorized&&row.existence==DiskExistence::exists&&row.display_name=="artifacts")
+                view.artifact_directory=row.path;
+            if(row.tag==ManualTag::intermediate||row.path.find("/scratch/")!=std::string::npos||(f.is_directory&&row.display_name=="scratch"))
                 view.intermediate_paths.push_back(f.is_directory?row.path:fs::u8path(row.path).parent_path().u8string());
             view.files.push_back(std::move(row));
         }

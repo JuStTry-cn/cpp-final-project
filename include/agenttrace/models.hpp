@@ -104,6 +104,9 @@ struct ImportBatch {
     std::optional<StreamCheckpoint> expected_checkpoint;
     bool incremental = false, unchanged = false;
     bool checkpoint_cas = false, inventory_refresh = false;
+    // Present when a reader has already built evidence for a full snapshot.
+    // Only inventory keys, never evidence-only files, go into session_files.
+    std::optional<std::vector<RecordId>> prepared_inventory;
     std::vector<DirectoryAsset> assets;
     std::vector<std::filesystem::path> existence_roots;
 };

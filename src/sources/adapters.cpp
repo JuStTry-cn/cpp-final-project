@@ -8,6 +8,9 @@
 #include <zstd/zstd.h>
 #include <zstd/zstd_errors.h>
 #include <algorithm>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <deque>
 #include <array>
 #include <charconv>
@@ -211,7 +214,7 @@ struct Parser {
     ParseBudget budget;
     SessionRecord current;
     std::map<std::string,std::size_t> session_indices;
-    std::set<std::string> project_ids;
+    std::set<std::string> project_ids, prior_project_ids;
     struct PendingXml { std::string tool, path, call_id; };
     std::vector<PendingXml> xml_calls;
     std::deque<std::string> planner_calls;
@@ -226,7 +229,10 @@ struct Parser {
         }
         if(o.checkpoint) {
             current.native_id=o.checkpoint->active_native_id;current.branch=o.checkpoint->active_branch;current.cwd=o.checkpoint->active_cwd;
-            for(const auto& prior:o.prior_sessions)if(prior.source_id==b.source.id&&prior.native_id==current.native_id&&prior.branch==current.branch){current=prior;break;}
+            for(const auto& prior:o.prior_sessions)if(prior.source_id==b.source.id) {
+                prior_project_ids.insert(prior.project_id);
+                if(prior.native_id==current.native_id&&prior.branch==current.branch)current=prior;
+            }
         }
         if(current.native_id.empty())current.native_id=file.filename().u8string();
         if(o.checkpoint&&b.source.agent==b.source.kind&&!current.agent.empty())b.source.agent=current.agent;
@@ -251,7 +257,10 @@ struct Parser {
             next.title=context_string(meta,"title",context_string(meta,"aiTitle",next.title.empty()?native:next.title));
             next.source_path=file.u8string();next.imported=b.source.imported;
             if(next.cwd.empty())next.cwd=current.cwd.empty()?file.parent_path().u8string():current.cwd;
-            budget.account(next.native_id.size()+next.branch.size()+next.agent.size()+next.title.size()+next.cwd.size());
+            // Resuming restores a cumulative source budget. Count a session and
+            // its project once, not once per append to the same stream.
+            if(std::none_of(o.prior_sessions.begin(),o.prior_sessions.end(),[&](const auto& prior){return prior.id==sid;}))
+                budget.account(next.native_id.size()+next.branch.size()+next.agent.size()+next.title.size()+next.cwd.size());
             session_indices[sid]=b.sessions.size();b.sessions.push_back(std::move(next));found=session_indices.find(sid);
         }
         auto& next=b.sessions[found->second];
@@ -261,7 +270,9 @@ struct Parser {
         next.cwd=context_string(meta,"cwd",context_string(meta,"project_path",context_string(meta,"project",next.cwd)));
         if(next.cwd.empty())next.cwd=file.parent_path().u8string();
         next.project_id=stable_id("project",next.cwd);
-        if(project_ids.insert(next.project_id).second){budget.account(next.cwd.size());b.projects.push_back({next.project_id,fs::u8path(next.cwd).filename().u8string(),next.cwd});}
+        if(project_ids.insert(next.project_id).second){
+            if(!prior_project_ids.count(next.project_id))budget.account(next.cwd.size());
+            b.projects.push_back({next.project_id,fs::u8path(next.cwd).filename().u8string(),next.cwd});}
         current=next;return next;
     }
     void emit(const J& meta,std::uint64_t offset,const std::string& pointer,std::string role,
@@ -533,6 +544,10 @@ ImportBatch jsonl(const fs::path& raw,const ReadOptions& o,std::string kind) {
     } else if(same_source&&input.size()>=o.checkpoint->committed_offset&&
        resume_budget(input,*o.checkpoint,prior_budget)) {
         start=o.checkpoint->committed_offset;b.incremental=true;
+        if(start==input.size()&&o.checkpoint->observed_size==start) {
+            b.checkpoint=*o.checkpoint;b.unchanged=true;
+            input.verify_unchanged();return b;
+        }
     }
     auto parser_options=o;
     if(!b.incremental){parser_options.prior_sessions.clear();parser_options.checkpoint.reset();}
@@ -657,32 +672,62 @@ public:
         b.source.agent=dir.parent_path().parent_path().filename()=="antigravity"?
             u8"Antigravity (本地 .gemini)":"Antigravity / Orca";
         for(auto& s:b.sessions)s.agent=b.source.agent;
-        b.inventory_refresh=true;b.assets.clear();
-        std::set<std::string> seen;
-        std::uint64_t total=0;
+        // Inventory is a snapshot at transcript commit time, not a live disk
+        // usage counter. Do not replace it with the transcript alone on rescan.
+        if(b.unchanged){b.assets.clear();return b;}
+        b.inventory_refresh=true;
+        std::set<std::string> seen{b.checkpoint.identity};
+        std::uint64_t total=b.checkpoint.observed_size;
         auto issue=[&](const fs::path& p,const char* code){b.diagnostics.push_back({p.u8string(),code,0,true});};
-        const bool complete=walk_directory(dir,[&](const fs::path& raw_path,fs::file_status status,unsigned){
-            // Inside a session even a cache-named reparse point is unexpected.
-            if(fs::is_symlink(status)){issue(raw_path,"SCAN_LINK_OR_ACCESS_REFUSED");return false;}
-            fs::path path;
-            try { path=allowed(raw_path,options); }
-            catch(const std::exception&){issue(raw_path,"SCAN_LINK_OR_ACCESS_REFUSED");return false;}
+        constexpr std::size_t sample=32;
+        std::size_t visited=0;
+        const auto progress=[&](std::size_t,std::string_view name) {
+            if(++visited>std::min(o.max_entries,scan_entry_limit))throw ParseLimit("SCAN_ENTRY_BUDGET_REACHED");
+            if(o.progress)o.progress(visited,name);
+        };
+        const auto shallow=[&](const fs::path& folder) {
+            walk_directory(folder,[&](const fs::path& raw_path,fs::file_status status,unsigned){
+                // Inside a session even a cache-named reparse point is unexpected.
+                if(fs::is_symlink(status)){issue(raw_path,"SCAN_LINK_OR_ACCESS_REFUSED");return false;}
+                fs::path path;
+                try {path=allowed(raw_path,options);}
+                catch(const std::exception&){issue(raw_path,"SCAN_LINK_OR_ACCESS_REFUSED");return false;}
+                // Never descend via a visitor. Generated metadata gets only a
+                // shallow link check; logs are already accounted for.
+                if(!fs::is_regular_file(status)||path.u8string()==b.checkpoint.source_path||
+                   folder.filename()==".system_generated")return false;
+                try {
+                    ReadOnlyFile entry(path,options.allow_unc);const auto id=entry.identity();
+                    if(seen.count(id))return false;
+                    entry.verify_unchanged();seen.insert(id);
+                    total+=entry.size();b.assets.push_back({stable_id("asset",id),path.u8string(),entry.size()});
+                    if(path.filename()!="transcript.jsonl") {
+                        auto file=describe_file(path.u8string());file.logical_bytes=entry.size();
+                        b.files.push_back(std::move(file));
+                    }
+                } catch(const std::exception&) {issue(raw_path,"INVENTORY_ENTRY_REFUSED");}
+                return false;
+            },issue,o.stop_flag,progress,scan_entry_limit,nullptr,sample);
+        };
+        shallow(dir);
+        // Look these up even when a busy session root exceeded its sample.
+        for(const auto* name:{"scratch","artifacts",".system_generated"}) {
+            check_scan_stop(o.stop_flag);
+            const auto folder=dir/name;
             try {
-                if(fs::is_directory(status))return !skip_agent_directory(path,true);
-                if(!fs::is_regular_file(status))return false;
-                ReadOnlyFile entry(path,options.allow_unc);const auto id=entry.identity();
-                if(seen.count(id))return false;
-                entry.verify_unchanged();
-                seen.insert(id);
-                total+=entry.size();b.assets.push_back({stable_id("asset",id),path.u8string(),entry.size()});
-                if(path.filename()!="transcript.jsonl") {
-                    auto file=describe_file(path.u8string());file.logical_bytes=entry.size();
-                    refresh_existence(file,{},{dir});b.files.push_back(std::move(file));
-                }
-            } catch(const std::exception&) {issue(raw_path,"INVENTORY_ENTRY_REFUSED");}
-            return false;
-        },issue,o.stop_flag,o.progress,o.max_entries);
-        if(!complete)throw ParseLimit("SCAN_ENTRY_BUDGET_REACHED"); // Never replace inventory with a partial traversal.
+                if(!safe_directory(folder))continue;
+                allowed(folder,options);
+            } catch(const std::exception&) {
+                const auto reported=std::any_of(b.diagnostics.begin(),b.diagnostics.end(),[&](const auto& d){return d.source_path==folder.u8string();});
+                if(!reported)issue(folder,"SCAN_LINK_OR_ACCESS_REFUSED");
+                continue;
+            }
+            if(folder.filename()!=".system_generated") {
+                auto shortcut=describe_file(folder.u8string());shortcut.is_directory=true;
+                b.files.push_back(std::move(shortcut));
+            }
+            shallow(folder);
+        }
         if(b.incremental&&b.sessions.empty())b.sessions=o.prior_sessions;
         for(auto& session:b.sessions)session.logical_bytes=total;
         return b;
@@ -923,6 +968,7 @@ std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptio
                 if(!orca_root_entry&&skip_agent_directory(path))return false;
                 if(!desktop(path))return true;
                 out.push_back({path,"desktop_session"});
+                return false; // A session owns its entire subtree, including nested JSONL noise.
             } else if(fs::is_regular_file(status)&&!orca_root_entry&&
                       path.filename()!="transcript.jsonl"&&!unsupported_compression(path)&&
                       (path.extension()==".jsonl"||path.extension()==".json"||is_zstd_jsonl(path))) {
@@ -944,14 +990,13 @@ std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptio
     if(diagnostics)diagnostics->push_back({raw.u8string(),"SCAN_CANCELLED",0});
     return {};
 }
-ImportReport import_source(Store& store,const fs::path& raw,std::string kind,ReadOptions o) try {
-    check_scan_stop(o.stop_flag);
-    if(o.progress)o.progress(1,raw.u8string());
-    check_scan_stop(o.stop_flag);
-    const auto p=allowed(raw,o);
-    if(o.authorized_root.empty())o.authorized_root=safe_directory(p)?p:p.parent_path();
-    o.authorized_root=allowed(o.authorized_root,o);
-    store.register_authorized_source_root(o.authorized_root);
+namespace {
+struct ReadJob {
+    fs::path path;
+    const ISourceAdapter* adapter=nullptr;
+    ReadOptions options;
+};
+ReadJob prepare_read(Store& store,const fs::path& p,std::string kind,ReadOptions o) {
     if(kind=="cline")kind="cline_task";
     if(kind=="desktop")kind="desktop_session";
     if(kind=="cli")kind="cli_jsonl";
@@ -964,16 +1009,146 @@ ImportReport import_source(Store& store,const fs::path& raw,std::string kind,Rea
         o.checkpoint=store.checkpoint(file.u8string(),sid,source_parser_version);
         if(o.checkpoint&&!is_zstd_jsonl(file))o.prior_sessions=store.sessions_for_source(sid);
     }
-    try{
-        check_scan_stop(o.stop_flag);
-        auto batch=adapter.read(p,o);
-        check_scan_stop(o.stop_flag);
-        return store.ingest(std::move(batch),o.stop_flag);
-    }
-    catch(const J::exception&){throw std::runtime_error("SOURCE_SCHEMA_INVALID");}
+    return {p,&adapter,std::move(o)};
+}
+ImportBatch read_job(const ReadJob& job) try {
+    check_scan_stop(job.options.stop_flag);
+    return job.adapter->read(job.path,job.options);
+} catch(const J::exception&) {throw std::runtime_error("SOURCE_SCHEMA_INVALID");}
+}
+ImportReport import_source(Store& store,const fs::path& raw,std::string kind,ReadOptions o) try {
+    check_scan_stop(o.stop_flag);
+    if(o.progress)o.progress(1,raw.u8string());
+    check_scan_stop(o.stop_flag);
+    const auto p=allowed(raw,o);
+    if(o.authorized_root.empty())o.authorized_root=safe_directory(p)?p:p.parent_path();
+    o.authorized_root=allowed(o.authorized_root,o);
+    store.register_authorized_source_root(o.authorized_root);
+    auto job=prepare_read(store,p,std::move(kind),o);
+    auto batch=read_job(job);
+    return store.ingest(std::move(batch),job.options.stop_flag);
 } catch(const ScanCancelled&) {
     ImportReport report;report.cancelled=true;
     report.diagnostics.push_back({raw.u8string(),"SCAN_CANCELLED",0});
     return report;
 }
+
+namespace {
+// Slots form a bounded reorder buffer. A slow first job always owns its slot;
+// faster jobs cannot fill a FIFO and block that job from publishing its result.
+class ReadPipeline {
+    struct Slot {
+        ReadJob job;
+        ImportBatch batch;
+        std::exception_ptr error;
+        bool ready=false;
+    };
+    std::array<Slot,8> slots_{};
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::size_t next_=0, submitted_=0;
+    bool closing_=false;
+    std::vector<std::thread> threads_;
+    void work() {
+        for(;;) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            changed_.wait(lock,[&]{return closing_||next_<submitted_;});
+            if(closing_)return;
+            auto& slot=slots_[next_++%slots_.size()];
+            lock.unlock();
+            if(!slot.error)try {
+                auto& batch=slot.batch;
+                batch=read_job(slot.job);
+                // Appends require a CAS-protected merge with existing events in
+                // Store. Full snapshots need no SQLite access to build evidence.
+                // Explicit workspace grants first need Store's alias resolution
+                // and validation. Do not probe any of them on a worker.
+                if(!batch.incremental&&!batch.events.empty()&&slot.job.options.workspace_roots.empty()) {
+                    batch.prepared_inventory.emplace();
+                    if(batch.inventory_refresh)for(const auto& f:batch.files)batch.prepared_inventory->push_back(f.key);
+                    build_turns_and_evidence(batch,64*1024,slot.job.options.stop_flag);
+                }
+            } catch(...) {slot.error=std::current_exception();}
+            lock.lock();slot.ready=true;lock.unlock();changed_.notify_all();
+        }
+    }
+public:
+    void start(unsigned count) {
+        threads_.reserve(count);
+        for(unsigned i=0;i<count;++i)threads_.emplace_back([this]{work();});
+    }
+    ~ReadPipeline() {
+        {std::lock_guard<std::mutex> lock(mutex_);closing_=true;}
+        changed_.notify_all();
+        for(auto& thread:threads_)thread.join();
+    }
+    std::size_t capacity()const{return slots_.size();}
+    void submit(Store& store,const SourceLocation& location,const ReadOptions& options) {
+        // Only the caller accesses SQLite. Prefetch at most one window of prior
+        // session context, even for directories containing thousands of logs.
+        auto& slot=slots_[submitted_%slots_.size()];
+        try {
+            slot.job=prepare_read(store,allowed(location.path,options),location.kind,options);
+        } catch(...) {slot.error=std::current_exception();}
+        {std::lock_guard<std::mutex> lock(mutex_);++submitted_;}
+        changed_.notify_all();
+    }
+    void take(std::size_t index,ImportBatch& batch,std::exception_ptr& error) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        auto& slot=slots_[index%slots_.size()];
+        changed_.wait(lock,[&]{return slot.ready;});
+        batch=std::move(slot.batch);error=slot.error;slot=Slot{};
+    }
+};
+}
+
+bool import_sources(Store& store,const std::vector<SourceLocation>& locations,ReadOptions options,
+                    const SourceCompletion& completed,unsigned worker_limit) try {
+    check_scan_stop(options.stop_flag);
+    if(locations.empty())return true;
+    if(options.authorized_root.empty())throw std::invalid_argument("AUTHORIZED_ROOT_REQUIRED");
+    options.authorized_root=allowed(options.authorized_root,options);
+    store.register_authorized_source_root(options.authorized_root);
+    const auto progress=std::move(options.progress);
+    options.progress={}; // no application callback runs on a reader
+    const auto count=std::clamp<unsigned>(std::thread::hardware_concurrency()/2,1u,4u);
+    ReadPipeline pool;
+    pool.start(static_cast<unsigned>(std::min<std::size_t>(locations.size(),std::clamp(worker_limit,1u,count))));
+    std::size_t submitted=0;
+    const auto prefetch=[&](std::size_t consumed) {
+        while(submitted<locations.size()&&submitted-consumed<pool.capacity()) {
+            check_scan_stop(options.stop_flag);
+            pool.submit(store,locations[submitted++],options);
+        }
+    };
+    prefetch(0);
+    for(std::size_t begin=0;begin<locations.size();) {
+        constexpr std::size_t group_size=24;
+        std::vector<ImportBatch> pending;
+        std::array<IngestResult,group_size> outcomes{};
+        std::size_t n=0,bytes=0;
+        while(n<group_size&&begin+n<locations.size()&&bytes<12*1024*1024) {
+            check_scan_stop(options.stop_flag);
+            const auto i=begin+n;
+            ImportBatch batch;
+            pool.take(i,batch,outcomes[n].error);
+            check_scan_stop(options.stop_flag);
+            prefetch(i+1);
+            if(!outcomes[n].error) {
+                // Also cap retained data for large or highly compressed logs.
+                bytes+=batch.events.size()*sizeof(EventRecord)+batch.files.size()*sizeof(FileRecord);
+                for(const auto& e:batch.events)bytes+=e.text.size()+e.arguments.size()+e.cwd.size();
+                pending.push_back(std::move(batch));
+            }
+            ++n;
+            if(progress)progress(i+1,locations[i].path.u8string());
+        }
+        const auto committed=store.ingest_many(pending,options.stop_flag);
+        std::size_t next=0;
+        if(completed)for(std::size_t i=0;i<n;++i)
+            completed(locations[begin+i],outcomes[i].error?outcomes[i]:committed[next++]);
+        begin+=n;
+    }
+    return true;
+} catch(const ScanCancelled&) {return false;}
 }

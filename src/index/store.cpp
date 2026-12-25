@@ -220,7 +220,7 @@ Store::Store(const fs::path& requested,const ProtectedRoots& roots):impl_(std::m
     sql(impl_->db,"PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;");
     sql(impl_->db,"BEGIN IMMEDIATE;");
     try {sql(impl_->db,schema_sql);sql(impl_->db,"COMMIT;");}catch(...){sql(impl_->db,"ROLLBACK;");throw;}
-    sql(impl_->db,"PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
+    sql(impl_->db,"PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-32768; PRAGMA temp_store=MEMORY;");
     if(!memory)sql(impl_->db,"PRAGMA wal_checkpoint(TRUNCATE);");
     Stmt root(impl_->db,"INSERT OR IGNORE INTO safety_roots VALUES (?,?)");
     for(const auto& entry:std::vector<std::pair<std::string,const std::vector<fs::path>*>>{{"workspace",&roots.workspace_roots},{"rule",&roots.rule_roots},{"state",&impl_->roots.state_roots}})
@@ -245,6 +245,8 @@ void Store::register_authorized_source_root(const fs::path& raw) {
     if(ec&&ec!=std::errc::no_such_file_or_directory)throw std::system_error(ec);
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
     auto roots=protected_roots();roots.source_roots.push_back(path);validate_state_path(impl_->path,roots);
+    Stmt existing(impl_->db,"SELECT 1 FROM safety_roots WHERE kind='source' AND root=?");
+    existing.values(path.u8string());if(existing.next())return;
     Stmt insert(impl_->db,"INSERT OR IGNORE INTO safety_roots VALUES ('source',?)");insert.values(path.u8string());insert.run();
 }
 namespace {
@@ -570,19 +572,23 @@ StoreStats Store::stats()const {
     auto count=[&](const char* table){Stmt q(impl_->db,std::string("SELECT count(*) FROM ")+table);q.next();return q.number(0);};
     s.sources=count("sources");s.sessions=count("sessions");s.turns=count("turns");s.events=count("events");s.files=count("files");s.postings=count("postings");Stmt bytes(impl_->db,"SELECT COALESCE(SUM(bytes),0) FROM (SELECT asset_key,MAX(bytes) AS bytes FROM source_assets GROUP BY asset_key)");bytes.next();s.logical_bytes=bytes.number(0);return s;
 }
-ImportReport Store::ingest(ImportBatch b,const std::atomic<bool>* stop_flag) {
+ImportReport Store::ingest(ImportBatch batch,const std::atomic<bool>* stop_flag) {
+    std::vector<ImportBatch> batches;
+    batches.push_back(std::move(batch));
+    auto results=ingest_many(batches,stop_flag);
+    if(results.front().error)std::rethrow_exception(results.front().error);
+    return std::move(results.front().report);
+}
+std::vector<IngestResult> Store::ingest_many(std::vector<ImportBatch>& batches,const std::atomic<bool>* stop_flag) {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    auto db=impl_->db;
+    std::vector<IngestResult> results(batches.size());
     check_scan_stop(stop_flag);
-    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);auto db=impl_->db;
-    if(b.source.id.empty()||b.source.root.empty())throw std::invalid_argument("SOURCE_ID_OR_ROOT_MISSING");
-    auto protected_paths=protected_roots();protected_paths.source_roots.push_back(fs::u8path(b.source.root));
-    for(auto& root:b.existence_roots)if(root.u8string()!=b.source.root) {
-        root=existing_workspace(root);
-        protected_paths.workspace_roots.push_back(root);
-    }
-    validate_state_path(impl_->path,protected_paths);
-    ImportReport report;report.diagnostics=b.diagnostics;report.committed_offset=b.checkpoint.committed_offset;report.unchanged=b.unchanged;
-    check_scan_stop(stop_flag);
-    sql(db,"BEGIN IMMEDIATE;");
+    if(batches.empty())return results;
+    bool writing=false;
+    // A savepoint for every source journals dirty B-tree pages repeatedly.
+    // Retry a failed group as independent transactions instead. Keep original
+    // incremental inputs immutable so retry cannot append merged events twice.
     try {
         // A single cascading DELETE may take longer than a C++ loop iteration.
         // Interrupt only this connection while its recursive mutex is held.
@@ -596,95 +602,142 @@ ImportReport Store::ingest(ImportBatch b,const std::atomic<bool>* stop_flag) {
             void reset() {if(flag)sqlite3_progress_handler(db,0,nullptr,nullptr);flag=nullptr;}
             ~ProgressGuard(){reset();}
         } guard(db,stop_flag);
-        const auto current=checkpoint(b.checkpoint.source_path,b.source.id,b.source.parser_version);
-        if(b.checkpoint_cas) {
-            if(bool(current)!=bool(b.expected_checkpoint))throw std::runtime_error("CHECKPOINT_CAS_CONFLICT");
-            if(current) {
-                const auto& expected=*b.expected_checkpoint;
-                if(current->source_path!=expected.source_path||current->revision!=expected.revision||current->identity!=expected.identity||current->committed_offset!=expected.committed_offset||
-                   current->boundary_fingerprint!=expected.boundary_fingerprint||current->source_id!=expected.source_id||current->parser_version!=expected.parser_version||
-                   current->active_native_id!=expected.active_native_id||current->active_branch!=expected.active_branch||current->active_cwd!=expected.active_cwd||current->observed_size!=expected.observed_size)
-                    throw std::runtime_error("CHECKPOINT_CAS_CONFLICT");
-            }
-        }
-        if(b.unchanged&&!b.inventory_refresh&&current&&current->observed_size==b.checkpoint.observed_size){sql(db,"COMMIT;");report.diagnostics.clear();return report;}
-        std::set<std::string> affected;
-        for(const auto& event:b.events)affected.insert(event.session_id);
-        std::map<std::string,TurnRecord> old_turns;
-        const bool append_events=b.incremental&&!b.events.empty();
-        if(append_events) {
-            auto incoming=std::move(b.events);b.events.clear();std::set<std::string> ids;
-            std::set<std::string> session_ids;for(const auto& s:b.sessions)session_ids.insert(s.id);
-            for(const auto& id:affected) {
-                check_scan_stop(stop_flag);
-                if(session_ids.insert(id).second){const auto prior=session(id);if(prior)b.sessions.push_back(*prior);}
-                for(auto& event:events(id)){ids.insert(event.id);b.events.push_back(std::move(event));}
-                for(auto& turn:turns(id))old_turns.emplace(turn.id,std::move(turn));
-            }
-            for(auto& event:incoming)if(ids.insert(event.id).second)b.events.push_back(std::move(event));
-        } else if(!b.incremental) {
-            Stmt prior(db,"SELECT 1 FROM sources WHERE id=?");prior.values(b.source.id);report.rebuilt=prior.next();
-            Stmt remove(db,"DELETE FROM sources WHERE id=?");remove.values(b.source.id);remove.run();
-        }
-        const auto inventory_files=b.files;
-        if(!b.events.empty())build_turns_and_evidence(b,64 * 1024,stop_flag);
-        Stmt source(db,"INSERT INTO sources VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET root=excluded.root,agent=excluded.agent,imported=excluded.imported,path=excluded.path,parser_version=excluded.parser_version");
-        source.values(b.source.id,b.source.kind,b.source.root,b.source.agent,std::uint64_t(b.source.imported),b.source.path,b.source.parser_version);source.run();
-        Stmt root(db,"INSERT OR IGNORE INTO safety_roots VALUES ('workspace',?)");
-        for(const auto& path:b.existence_roots)if(path.u8string()!=b.source.root){root.values(fs::absolute(path).lexically_normal().u8string());root.run();root.reset();}
-        Stmt project(db,"INSERT INTO projects VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,root=excluded.root");
-        for(const auto& p:b.projects){check_scan_stop(stop_flag);project.values(p.id,p.name,p.root);project.run();project.reset();}
-        Stmt ses(db,"INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,agent=excluded.agent,logical_bytes=excluded.logical_bytes,project_id=excluded.project_id,cwd=excluded.cwd");
-        for(const auto& s:b.sessions){check_scan_stop(stop_flag);ses.values(s.id,s.source_id,s.project_id,s.native_id,s.branch,s.title,s.agent,s.source_path,std::uint64_t(s.imported),s.logical_bytes,s.cwd);ses.run();ses.reset();}
-        Stmt turn(db,"INSERT INTO turns VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET user_text=excluded.user_text,assistant_text=excluded.assistant_text,tool_text=excluded.tool_text,user_norm=excluded.user_norm,assistant_norm=excluded.assistant_norm,tool_norm=excluded.tool_norm");
-        Stmt erase_post(db,"DELETE FROM postings WHERE turn_id=?"),post(db,"INSERT OR IGNORE INTO postings VALUES (?,?)");
-        for(const auto& t:b.turns) {
+        // Validate every distinct grant before a transaction can create a WAL
+        // sidecar. The directory's protected paths are shared across the group.
+        auto protected_paths=protected_roots();
+        std::set<std::string> roots;
+        for(auto& batch:batches) {
             check_scan_stop(stop_flag);
-            const auto old=old_turns.find(t.id);
-            if(old!=old_turns.end()&&old->second.user_text==t.user_text&&old->second.assistant_text==t.assistant_text&&old->second.tool_text==t.tool_text)continue;
-            turn.values(t.id,t.session_id,t.branch,t.ordinal,t.user_text,t.assistant_text,t.tool_text,t.timestamp,normalize_search_text(t.user_text),normalize_search_text(t.assistant_text),normalize_search_text(t.tool_text));turn.run();turn.reset();
-            erase_post.values(t.id);erase_post.run();erase_post.reset();
-            for(const auto& term:tokenize(t.user_text+"\n"+t.assistant_text+"\n"+t.tool_text)){check_scan_stop(stop_flag);post.values(term,t.id);post.run();post.reset();}
+            if(batch.source.id.empty()||batch.source.root.empty())throw std::invalid_argument("SOURCE_ID_OR_ROOT_MISSING");
+            if(roots.insert(batch.source.root).second)protected_paths.source_roots.push_back(fs::u8path(batch.source.root));
+            for(auto& root:batch.existence_roots)if(root.u8string()!=batch.source.root) {
+                root=existing_workspace(root);
+                protected_paths.workspace_roots.push_back(root);
+            }
         }
-        Stmt event(db,"INSERT INTO events VALUES (?,?,NULLIF(?,''),?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET turn_id=excluded.turn_id WHERE events.turn_id IS NOT excluded.turn_id");
-        for(const auto& e:b.events){check_scan_stop(stop_flag);event.values(e.id,e.session_id,e.turn_id,e.branch,e.role,e.timestamp,e.call_id,e.tool_name,e.status,e.text,e.arguments,e.source_path,e.json_pointer,e.source_offset,std::uint64_t(e.indexable),e.cwd);event.run();event.reset();}
-        Stmt file(db,"INSERT INTO files VALUES (?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET logical_bytes=excluded.logical_bytes");
-        for(const auto& f:b.files){check_scan_stop(stop_flag);file.values(f.key,std::uint64_t(f.domain),f.original_path,f.normalized_path,f.logical_bytes);file.run();file.reset();}
-        if(b.inventory_refresh) {
-            Stmt clear(db,"DELETE FROM session_files WHERE session_id IN (SELECT id FROM sessions WHERE source_id=?)");clear.values(b.source.id);clear.run();
-            Stmt inventory(db,"INSERT OR IGNORE INTO session_files SELECT id,? FROM sessions WHERE source_id=?");
-            for(const auto& f:inventory_files){check_scan_stop(stop_flag);inventory.values(f.key,b.source.id);inventory.run();inventory.reset();}
+        validate_state_path(impl_->path,protected_paths);
+        for(std::size_t i=0;i<batches.size();++i) {
+            check_scan_stop(stop_flag);
+            auto& batch=batches[i];
+            // Recheck CAS even for a no-op, but never take a SQLite writer
+            // lock for it. A deferred partial line can change observed_size.
+            const bool read_only=batch.unchanged&&!batch.inventory_refresh&&batch.checkpoint_cas&&
+                batch.expected_checkpoint&&batch.expected_checkpoint->observed_size==batch.checkpoint.observed_size;
+            if(!read_only&&!writing){sql(db,"BEGIN IMMEDIATE;");writing=true;}
+            if(batches.size()>1&&((batch.incremental&&!batch.unchanged)||(!batch.prepared_inventory&&!batch.events.empty()))) {
+                auto copy=batch;
+                results[i].report=write_source(copy,stop_flag);
+            } else results[i].report=write_source(batch,stop_flag);
         }
-        if(!b.assets.empty()||b.inventory_refresh) {
-            Stmt clear(db,"DELETE FROM source_assets WHERE source_id=?");clear.values(b.source.id);clear.run();
-            Stmt asset(db,"INSERT INTO source_assets VALUES (?,?,?,?)"),refresh_asset(db,"UPDATE source_assets SET bytes=?,path=? WHERE asset_key=?");
-            std::set<std::string> seen;
-            for(const auto& a:b.assets)if(seen.insert(a.key).second){check_scan_stop(stop_flag);asset.values(b.source.id,a.key,a.path,a.bytes);asset.run();asset.reset();refresh_asset.values(a.bytes,a.path,a.key);refresh_asset.run();refresh_asset.reset();}
-            Stmt size(db,"UPDATE sessions SET logical_bytes=(SELECT COALESCE(SUM(bytes),0) FROM source_assets WHERE source_id=?) WHERE source_id=?");size.values(b.source.id,b.source.id);size.run();
+        if(writing) {
+            // Orphan pruning is global. Do it once per commit, not per source.
+            sql(db,"DELETE FROM files WHERE NOT EXISTS(SELECT 1 FROM evidence WHERE evidence.file_key=files.key) AND NOT EXISTS(SELECT 1 FROM session_files WHERE session_files.file_key=files.key) AND NOT EXISTS(SELECT 1 FROM tags WHERE tags.file_key=files.key); DELETE FROM projects WHERE NOT EXISTS(SELECT 1 FROM sessions WHERE sessions.project_id=projects.id);");
         }
-        Stmt erase_evidence(db,"DELETE FROM evidence WHERE session_id=?");
-        for(const auto& id:affected){erase_evidence.values(id);erase_evidence.run();erase_evidence.reset();}
-        Stmt evidence(db,"INSERT INTO evidence VALUES (?,?,?,NULLIF(?,''),NULLIF(?,''),?,?,?,?,?,?,?,?)");
-        for(const auto& e:b.evidence){check_scan_stop(stop_flag);evidence.values(e.id,e.file_key,e.session_id,e.turn_id,e.event_id,e.branch,e.call_id,std::string(to_string(e.state)),std::uint64_t(e.candidate_deliverable),e.reason,e.source_path,e.json_pointer,e.source_offset);evidence.run();evidence.reset();}
-        if(!b.checkpoint.source_path.empty()) {
-            const auto& c=b.checkpoint;
-            Stmt cp(db,"INSERT INTO checkpoints VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_id,parser_version) DO UPDATE SET source_path=excluded.source_path,identity=excluded.identity,committed_offset=excluded.committed_offset,fingerprint=excluded.fingerprint,active_native_id=excluded.active_native_id,active_branch=excluded.active_branch,active_cwd=excluded.active_cwd,observed_size=excluded.observed_size,revision=excluded.revision");
-            cp.values(c.source_path,b.source.id,b.source.parser_version,c.identity,c.committed_offset,c.boundary_fingerprint,c.active_native_id,c.active_branch,c.active_cwd,c.observed_size,current?current->revision+1:1);cp.run();
-        }
-        Stmt diag(db,"INSERT OR IGNORE INTO diagnostics VALUES (?,?,?,?)");
-        for(const auto& d:b.diagnostics){check_scan_stop(stop_flag);diag.values(b.source.id,d.source_path,d.offset,d.message);diag.run();diag.reset();}
-        check_scan_stop(stop_flag);
-        sql(db,"DELETE FROM files WHERE NOT EXISTS(SELECT 1 FROM evidence WHERE evidence.file_key=files.key) AND NOT EXISTS(SELECT 1 FROM session_files WHERE session_files.file_key=files.key) AND NOT EXISTS(SELECT 1 FROM tags WHERE tags.file_key=files.key); DELETE FROM projects WHERE NOT EXISTS(SELECT 1 FROM sessions WHERE sessions.project_id=projects.id);");
         guard.reset();
         check_scan_stop(stop_flag);
-        sql(db,"COMMIT;");
-        report.sessions=b.sessions.size();report.turns=b.turns.size();report.events=b.events.size();report.files=b.files.size();report.evidence=b.evidence.size();return report;
+        if(writing)sql(db,"COMMIT;");
+        return results;
     }catch(...){
         // SQLITE_INTERRUPT can already have rolled back the entire transaction.
         if(!sqlite3_get_autocommit(db))sql(db,"ROLLBACK;");
         check_scan_stop(stop_flag);
-        throw;
+        if(batches.size()==1)results[0].error=std::current_exception();
+        else for(std::size_t i=0;i<batches.size();++i) {
+            check_scan_stop(stop_flag);
+            std::vector<ImportBatch> one;
+            one.push_back(std::move(batches[i]));
+            results[i]=std::move(ingest_many(one,stop_flag).front());
+        }
+        return results;
     }
+}
+ImportReport Store::write_source(ImportBatch& b,const std::atomic<bool>* stop_flag) {
+    auto db=impl_->db;
+    ImportReport report;report.diagnostics=b.diagnostics;report.committed_offset=b.checkpoint.committed_offset;report.unchanged=b.unchanged;
+    check_scan_stop(stop_flag);
+    const auto current=checkpoint(b.checkpoint.source_path,b.source.id,b.source.parser_version);
+    if(b.checkpoint_cas) {
+        if(bool(current)!=bool(b.expected_checkpoint))throw std::runtime_error("CHECKPOINT_CAS_CONFLICT");
+        if(current) {
+            const auto& expected=*b.expected_checkpoint;
+            if(current->source_path!=expected.source_path||current->revision!=expected.revision||current->identity!=expected.identity||current->committed_offset!=expected.committed_offset||
+               current->boundary_fingerprint!=expected.boundary_fingerprint||current->source_id!=expected.source_id||current->parser_version!=expected.parser_version||
+               current->active_native_id!=expected.active_native_id||current->active_branch!=expected.active_branch||current->active_cwd!=expected.active_cwd||current->observed_size!=expected.observed_size)
+                throw std::runtime_error("CHECKPOINT_CAS_CONFLICT");
+        }
+    }
+    if(b.unchanged&&!b.inventory_refresh&&current&&current->observed_size==b.checkpoint.observed_size){report.diagnostics.clear();return report;}
+    std::set<std::string> affected;
+    for(const auto& event:b.events)affected.insert(event.session_id);
+    std::map<std::string,TurnRecord> old_turns;
+    const bool append_events=b.incremental&&!b.events.empty();
+    if(append_events) {
+        auto incoming=std::move(b.events);b.events.clear();std::set<std::string> ids;
+        std::set<std::string> session_ids;for(const auto& s:b.sessions)session_ids.insert(s.id);
+        for(const auto& id:affected) {
+            check_scan_stop(stop_flag);
+            if(session_ids.insert(id).second){const auto prior=session(id);if(prior)b.sessions.push_back(*prior);}
+            for(auto& event:events(id)){ids.insert(event.id);b.events.push_back(std::move(event));}
+            for(auto& turn:turns(id))old_turns.emplace(turn.id,std::move(turn));
+        }
+        for(auto& event:incoming)if(ids.insert(event.id).second)b.events.push_back(std::move(event));
+    } else if(!b.incremental) {
+        Stmt prior(db,"SELECT 1 FROM sources WHERE id=?");prior.values(b.source.id);report.rebuilt=prior.next();
+        Stmt remove(db,"DELETE FROM sources WHERE id=?");remove.values(b.source.id);remove.run();
+    }
+    std::vector<RecordId> inventory_keys;
+    if(b.prepared_inventory&&!b.incremental)inventory_keys=*b.prepared_inventory;
+    else {
+        if(b.inventory_refresh)for(const auto& file:b.files)inventory_keys.push_back(file.key);
+        if(!b.events.empty())build_turns_and_evidence(b,64 * 1024,stop_flag);
+    }
+    Stmt source(db,"INSERT INTO sources VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET root=excluded.root,agent=excluded.agent,imported=excluded.imported,path=excluded.path,parser_version=excluded.parser_version");
+    source.values(b.source.id,b.source.kind,b.source.root,b.source.agent,std::uint64_t(b.source.imported),b.source.path,b.source.parser_version);source.run();
+    Stmt root(db,"INSERT OR IGNORE INTO safety_roots VALUES ('workspace',?)");
+    for(const auto& path:b.existence_roots)if(path.u8string()!=b.source.root){root.values(fs::absolute(path).lexically_normal().u8string());root.run();root.reset();}
+    Stmt project(db,"INSERT INTO projects VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,root=excluded.root");
+    for(const auto& p:b.projects){check_scan_stop(stop_flag);project.values(p.id,p.name,p.root);project.run();project.reset();}
+    Stmt ses(db,"INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,agent=excluded.agent,logical_bytes=excluded.logical_bytes,project_id=excluded.project_id,cwd=excluded.cwd");
+    for(const auto& s:b.sessions){check_scan_stop(stop_flag);ses.values(s.id,s.source_id,s.project_id,s.native_id,s.branch,s.title,s.agent,s.source_path,std::uint64_t(s.imported),s.logical_bytes,s.cwd);ses.run();ses.reset();}
+    Stmt turn(db,"INSERT INTO turns VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET user_text=excluded.user_text,assistant_text=excluded.assistant_text,tool_text=excluded.tool_text,user_norm=excluded.user_norm,assistant_norm=excluded.assistant_norm,tool_norm=excluded.tool_norm");
+    Stmt erase_post(db,"DELETE FROM postings WHERE turn_id=?"),post(db,"INSERT INTO postings VALUES (?,?)");
+    for(const auto& t:b.turns) {
+        check_scan_stop(stop_flag);
+        const auto old=old_turns.find(t.id);
+        if(old!=old_turns.end()&&old->second.user_text==t.user_text&&old->second.assistant_text==t.assistant_text&&old->second.tool_text==t.tool_text)continue;
+        turn.values(t.id,t.session_id,t.branch,t.ordinal,t.user_text,t.assistant_text,t.tool_text,t.timestamp,normalize_search_text(t.user_text),normalize_search_text(t.assistant_text),normalize_search_text(t.tool_text));turn.run();turn.reset();
+        erase_post.values(t.id);erase_post.run();erase_post.reset();
+        for(const auto& term:tokenize(t.user_text+"\n"+t.assistant_text+"\n"+t.tool_text)){check_scan_stop(stop_flag);post.values(term,t.id);post.run();post.reset();}
+    }
+    Stmt event(db,"INSERT INTO events VALUES (?,?,NULLIF(?,''),?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET turn_id=excluded.turn_id WHERE events.turn_id IS NOT excluded.turn_id");
+    for(const auto& e:b.events){check_scan_stop(stop_flag);event.values(e.id,e.session_id,e.turn_id,e.branch,e.role,e.timestamp,e.call_id,e.tool_name,e.status,e.text,e.arguments,e.source_path,e.json_pointer,e.source_offset,std::uint64_t(e.indexable),e.cwd);event.run();event.reset();}
+    Stmt file(db,"INSERT INTO files VALUES (?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET logical_bytes=excluded.logical_bytes");
+    for(const auto& f:b.files){check_scan_stop(stop_flag);file.values(f.key,std::uint64_t(f.domain),f.original_path,f.normalized_path,f.logical_bytes);file.run();file.reset();}
+    if(b.inventory_refresh) {
+        Stmt clear(db,"DELETE FROM session_files WHERE session_id IN (SELECT id FROM sessions WHERE source_id=?)");clear.values(b.source.id);clear.run();
+        Stmt inventory(db,"INSERT OR IGNORE INTO session_files SELECT id,? FROM sessions WHERE source_id=?");
+        for(const auto& key:inventory_keys){check_scan_stop(stop_flag);inventory.values(key,b.source.id);inventory.run();inventory.reset();}
+    }
+    if(!b.assets.empty()||b.inventory_refresh) {
+        Stmt clear(db,"DELETE FROM source_assets WHERE source_id=?");clear.values(b.source.id);clear.run();
+        Stmt asset(db,"INSERT INTO source_assets VALUES (?,?,?,?)"),refresh_asset(db,"UPDATE source_assets SET bytes=?,path=? WHERE asset_key=?");
+        std::set<std::string> seen;
+        for(const auto& a:b.assets)if(seen.insert(a.key).second){check_scan_stop(stop_flag);asset.values(b.source.id,a.key,a.path,a.bytes);asset.run();asset.reset();refresh_asset.values(a.bytes,a.path,a.key);refresh_asset.run();refresh_asset.reset();}
+        Stmt size(db,"UPDATE sessions SET logical_bytes=(SELECT COALESCE(SUM(bytes),0) FROM source_assets WHERE source_id=?) WHERE source_id=?");size.values(b.source.id,b.source.id);size.run();
+    }
+    Stmt erase_evidence(db,"DELETE FROM evidence WHERE session_id=?");
+    for(const auto& id:affected){erase_evidence.values(id);erase_evidence.run();erase_evidence.reset();}
+    Stmt evidence(db,"INSERT INTO evidence VALUES (?,?,?,NULLIF(?,''),NULLIF(?,''),?,?,?,?,?,?,?,?)");
+    for(const auto& e:b.evidence){check_scan_stop(stop_flag);evidence.values(e.id,e.file_key,e.session_id,e.turn_id,e.event_id,e.branch,e.call_id,std::string(to_string(e.state)),std::uint64_t(e.candidate_deliverable),e.reason,e.source_path,e.json_pointer,e.source_offset);evidence.run();evidence.reset();}
+    if(!b.checkpoint.source_path.empty()) {
+        const auto& c=b.checkpoint;
+        Stmt cp(db,"INSERT INTO checkpoints VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_id,parser_version) DO UPDATE SET source_path=excluded.source_path,identity=excluded.identity,committed_offset=excluded.committed_offset,fingerprint=excluded.fingerprint,active_native_id=excluded.active_native_id,active_branch=excluded.active_branch,active_cwd=excluded.active_cwd,observed_size=excluded.observed_size,revision=excluded.revision");
+        cp.values(c.source_path,b.source.id,b.source.parser_version,c.identity,c.committed_offset,c.boundary_fingerprint,c.active_native_id,c.active_branch,c.active_cwd,c.observed_size,current?current->revision+1:1);cp.run();
+    }
+    Stmt diag(db,"INSERT OR IGNORE INTO diagnostics VALUES (?,?,?,?)");
+    for(const auto& d:b.diagnostics){check_scan_stop(stop_flag);diag.values(b.source.id,d.source_path,d.offset,d.message);diag.run();diag.reset();}
+    check_scan_stop(stop_flag);
+    report.sessions=b.sessions.size();report.turns=b.turns.size();report.events=b.events.size();report.files=b.files.size();report.evidence=b.evidence.size();return report;
 }
 std::vector<SearchHit> Store::search(const SearchQuery& input)const {
     if(input.text.empty()||input.limit==0)return {};

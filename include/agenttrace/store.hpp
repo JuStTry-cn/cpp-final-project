@@ -3,6 +3,7 @@
 #include "agenttrace/models.hpp"
 #include <filesystem>
 #include <memory>
+#include <exception>
 #include <optional>
 #include <map>
 
@@ -25,6 +26,7 @@ struct SessionFile {
     std::string tag;
 };
 struct WorkspaceSuggestion { std::string path; std::uint64_t frequency; };
+struct IngestResult { ImportReport report; std::exception_ptr error; };
 class Store final {
 public:
     explicit Store(const std::filesystem::path& database_path = {}, const ProtectedRoots& roots = {});
@@ -34,6 +36,10 @@ public:
     Store& operator=(const Store&) = delete;
     const std::filesystem::path& path() const noexcept;
     ImportReport ingest(ImportBatch batch, const std::atomic<bool>* stop_flag = nullptr);
+    // Consumes batches in order. A failed group rolls back then retries each
+    // source independently. Cancellation never retries a rolled-back group.
+    std::vector<IngestResult> ingest_many(std::vector<ImportBatch>& batches,
+                                          const std::atomic<bool>* stop_flag = nullptr);
     std::vector<AgentSummary> list_agents() const;
     std::vector<SessionRecord> timeline(std::string_view project_id = {}, std::string_view agent_name = {}) const;
     std::vector<FileRecord> list_files(std::string_view project_id = {}, std::string_view agent_name = {}) const;
@@ -68,6 +74,7 @@ public:
     std::vector<SearchHit> search(const SearchQuery& query) const;
     StoreStats stats() const;
 private:
+    ImportReport write_source(ImportBatch& batch,const std::atomic<bool>* stop_flag);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -2,53 +2,59 @@
 #include "agenttrace/store.hpp"
 #include "agenttrace/paths.hpp"
 #include <algorithm>
-#include <set>
+
 namespace agenttrace {
 namespace {
 bool cjk(char32_t c) {
     return (c >= 0x3400 && c <= 0x9fff) || (c >= 0x20000 && c <= 0x323af) ||
            (c >= 0xf900 && c <= 0xfaff);
 }
-std::vector<char32_t> points(std::string_view input) {
-    auto u = to_utf16(input);
-    std::vector<char32_t> out;
-    for (std::size_t i=0; i<u.size(); ++i) {
-        char32_t c=u[i];
-        if (c>=0xd800 && c<=0xdbff) c=0x10000+((c-0xd800)<<10)+(u[++i]-0xdc00);
-        if(c>=0xff01 && c<=0xff5e) c-=0xfee0;
-        if(c==0x3000) c=' ';
-        if(c>='A' && c<='Z') c+=32;
-        out.push_back(c);
+std::u16string normalized_units(std::string_view input) {
+    auto units=to_utf16(input);
+    for(auto& c:units) {
+        if(c>=0xff01 && c<=0xff5e)c-=0xfee0;
+        if(c==0x3000)c=' ';
+        if(c>='A' && c<='Z')c+=32;
     }
-    return out;
-}
-std::string encode(char32_t c) {
-    std::u16string u;
-    if(c>0xffff) { c-=0x10000; u.push_back(char16_t(0xd800+(c>>10))); u.push_back(char16_t(0xdc00+(c&1023))); }
-    else u.push_back(char16_t(c));
-    return to_utf8(u);
+    return units;
 }
 }
 std::string normalize_search_text(std::string_view text) {
-    std::string out;
-    for(auto c:points(text)) out+=encode(c);
-    return out;
+    return to_utf8(normalized_units(text));
 }
 std::vector<std::string> tokenize(std::string_view text) {
-    const auto cps=points(text);
-    std::set<std::string> terms;
+    const auto units=normalized_units(text);
+    std::vector<std::string> terms;
+    auto compact=[&] {
+        std::sort(terms.begin(),terms.end());
+        terms.erase(std::unique(terms.begin(),terms.end()),terms.end());
+    };
+    // Bound repeated noise without dropping any distinct English word or CJK
+    // bigram. Geometric growth avoids quadratic re-sorting on diverse text.
+    std::size_t threshold=4096;
+    auto add=[&](std::string term) {
+        if(!terms.empty()&&terms.back()==term)return;
+        terms.push_back(std::move(term));
+        if(terms.size()>=threshold){compact();threshold=std::max<std::size_t>(4096,terms.size()*2);}
+    };
     std::string word;
-    auto flush=[&] { if(!word.empty()) { terms.insert(word); word.clear(); } };
-    for(std::size_t i=0;i<cps.size();++i) {
-        auto c=cps[i];
+    auto flush=[&] {if(!word.empty()){add(std::move(word));word.clear();}};
+    std::size_t previous=std::string::npos;
+    for(std::size_t i=0;i<units.size();) {
+        const auto start=i;
+        char32_t c=units[i++];
+        if(c>=0xd800&&c<=0xdbff)c=0x10000+((c-0xd800)<<10)+(units[i++]-0xdc00);
         if(cjk(c)) {
             flush();
-            if(i+1<cps.size() && cjk(cps[i+1])) terms.insert(encode(c)+encode(cps[i+1]));
-        } else if ((c>='a'&&c<='z') || (c>='0'&&c<='9') || c=='_') word+=encode(c);
-        else flush();
+            if(previous!=std::string::npos)add(to_utf8(std::u16string_view(units).substr(previous,i-previous)));
+            previous=start;
+        } else {
+            previous=std::string::npos;
+            if((c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_')word+=static_cast<char>(c);
+            else flush();
+        }
     }
-    flush();
-    return {terms.begin(),terms.end()};
+    flush();compact();return terms;
 }
 std::string centered_snippet(std::string_view text,std::string_view query,std::size_t max_bytes) {
     if(text.size()<=max_bytes)return std::string(text);

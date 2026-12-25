@@ -9,6 +9,7 @@
 
 namespace agenttrace {
 class Store;
+struct IngestResult;
 struct ReadOptions {
     const std::atomic<bool>* stop_flag = nullptr;
     ScanProgress progress;
@@ -44,6 +45,12 @@ private:
 struct SourceLocation { std::filesystem::path path; std::string kind; };
 std::vector<SourceLocation> discover_sources(const std::filesystem::path& root, const ReadOptions& options = {},
                                            std::vector<Diagnostic>* diagnostics = nullptr);
+// Synchronous, ordered callbacks on the caller thread. ReadOptions::progress
+// counts processed sources, not internal entries. Returns false on cancellation;
+// completion is published only for groups that have already committed.
+using SourceCompletion = std::function<void(const SourceLocation&,const IngestResult&)>;
+bool import_sources(Store& store,const std::vector<SourceLocation>& locations,ReadOptions options,
+                    const SourceCompletion& completed,unsigned worker_limit = 4);
 ImportReport import_source(Store& store, const std::filesystem::path& path,
                            std::string kind = "auto", ReadOptions options = {});
 }

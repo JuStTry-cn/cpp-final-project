@@ -202,15 +202,16 @@ int run(const std::vector<std::string>& all) {
     if(command=="import"){a.count(1);print_report(import_source(store,fs::u8path(a.positional[0]),a.option("--kind","auto"),source_options));}
     if(command=="scan") {
         const auto& locations=scanned_sources;auto errors=scan_errors;
-        for(const auto& location:locations) {
+        import_sources(store,locations,source_options,[&](const SourceLocation& location,const IngestResult& result) {
             std::cout<<"source="<<location.kind<<" path="<<location.path.u8string()<<'\n';
             try{
-                const auto report=import_source(store,location.path,location.kind,source_options);
+                if(result.error)std::rethrow_exception(result.error);
+                const auto& report=result.report;
                 print_report(report);
                 for(const auto& d:report.diagnostics)if(d.error)++errors;
             }
             catch(const std::exception& e){std::cerr<<location.path.u8string()<<": "<<redact(e.what())<<'\n';++errors;}
-        }
+        });
         std::cout<<"discovered="<<locations.size()<<" errors="<<errors<<'\n';if(errors)return 1;
     }
     if(command=="search") {

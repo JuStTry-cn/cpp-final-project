@@ -17,6 +17,13 @@ AgentTrace 是一个 C++17 课程项目，提供 Windows 中文桌面界面与 L
 
 RuleSync 支持 AGENTS.md、CLAUDE.md、GEMINI.md、.github/copilot-instructions.md 和明确选择的 .clinerules/*.md。非 Markdown 规则仅作只读展示。
 
+## 扫描与重扫
+
+- 找到桌面会话日志后，发现阶段不再进入该会话的子树。首次导入或日志有新记录时，分别抽样会话根目录、`scratch/`、`artifacts/` 的前 32 项，不递归子目录；`.system_generated/` 仅浅查链接，日志单独核验。目录快捷入口不代表成功写入的证据。
+- 重扫会核验日志检查点；未变时不刷新上述快照。只改动附件不会立即更新清单，原有 v6 索引也保留至日志更新。容量统计仅包含已收录的文件，不是整个目录占用。
+- 同时最多 4 个只读解析线程，8 个在途槽位，单写者按发现顺序每组最多 24 个来源提交，大批数据提前提交。坏源触发回滚并逐源重试；取消保留已提交组。GUI 计数按识别到的会话来源推进，一个来源可能含多个会话。
+- 索引使用 SQLite WAL、`synchronous=NORMAL`。进程崩溃不破坏事务原子性；突然断电或系统崩溃时，最近提交的更改（包括手动标签）可能丢失。此设置不等同于 `FULL` 的断电持久性。
+
 ## 构建环境
 
 工程位于 WSL LHM-Ubuntu2204 的 /root/C++course/final_project。构建依赖 CMake ≥ 3.22、Ninja、GCC/G++ 13、MinGW-w64 x86_64 POSIX GCC 10.3 包、windres 和 NSIS 3；压测还需 Python 3 与 GNU /usr/bin/time。

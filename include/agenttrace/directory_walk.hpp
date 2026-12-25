@@ -15,7 +15,8 @@ template<class Visit, class Issue>
 bool walk_directory(const std::filesystem::path& root, Visit visit, Issue issue,
                     const std::atomic<bool>* stop_flag = nullptr, const ScanProgress& progress = {},
                     std::size_t limit = scan_entry_limit,
-                    const char* (*only_child)(const std::filesystem::path&) = nullptr) {
+                    const char* (*only_child)(const std::filesystem::path&) = nullptr,
+                    std::size_t sample_per_directory = scan_entry_limit) {
     if (limit > scan_entry_limit) limit = scan_entry_limit;
     std::size_t visited = 0;
     namespace fs = std::filesystem;
@@ -49,9 +50,13 @@ bool walk_directory(const std::filesystem::path& root, Visit visit, Issue issue,
         }
         fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
         if (ec) { issue(dir, "DIRECTORY_OPEN_FAILED"); continue; }
+        // A bounded inventory samples a prefix, without advancing into the rest
+        // of a huge directory. The independent scan budget still fails closed.
+        std::size_t sampled = 0;
         while (it != end) {
             check_scan_stop(stop_flag);
             if (!inspect(it->path(), [&] { return it->symlink_status(ec); })) return false;
+            if (++sampled >= sample_per_directory && sample_per_directory < scan_entry_limit) break;
             ec.clear();
             check_scan_stop(stop_flag);
             it.increment(ec);

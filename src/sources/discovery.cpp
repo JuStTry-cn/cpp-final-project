@@ -147,7 +147,7 @@ const char* agent_only_child(const fs::path& directory) {
     return is_orca_sessions(directory.parent_path()) || leaf(directory) == "antigravity" ? "brain" : nullptr;
 }
 
-bool skip_agent_directory(const fs::path& path, bool desktop_inventory) {
+bool skip_agent_directory(const fs::path& path) {
     // Do not suppress legitimate directories named e.g. conversations or log in
     // unrelated CLI histories. Profile siblings are excluded by agent_only_child.
     static const std::set<std::string> runtime = {
@@ -161,7 +161,12 @@ bool skip_agent_directory(const fs::path& path, bool desktop_inventory) {
         "grshadercache", "shadercache", "partitions", "videodecodestats", "dictionaries", "extensions",
         "telemetry", "crashreports", "sentry", "backups", "temp", "tmp"};
     const auto name = leaf(path);
-    if (runtime.count(name) && (desktop_inventory || is_orca_sessions(path.parent_path()) ||
+    // A missing or inaccessible transcript must not turn an incomplete brain
+    // session into a recursive search of scratch files and internal step logs.
+    if ((name == "scratch" || name == "artifacts" || name == ".system_generated" ||
+        name == ".user_uploaded" || name == ".tempmediastorage") &&
+        leaf(path.parent_path().parent_path()) == "brain") return true;
+    if (runtime.count(name) && (is_orca_sessions(path.parent_path()) ||
                                 agent_only_child(path.parent_path()))) return true;
     return noise.count(name) || (name == "history" && leaf(path.parent_path()) == "user") ||
            (name == "qoder cn" && leaf(path.parent_path()) == "qoder") ||

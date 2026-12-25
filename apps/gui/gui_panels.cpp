@@ -1320,15 +1320,18 @@ struct GuiPanels::Impl {
         auto* draw=ImGui::GetWindowDrawList();
         draw->AddRectFilled(origin,{origin.x+width,origin.y+height},palette().blue_bg,6*s);
         const auto name=state.name.empty()?std::string(u8"准备中"):state.name;
+        const auto detail=state.sessions?u8" · 已处理 "+std::to_string(state.processed)+"/"+
+            std::to_string(state.sessions)+u8" 个会话":std::string(u8" · 识别会话中");
         const std::string label=(cancelling?u8"正在取消":state.refreshing?u8"正在刷新列表":u8"正在扫描")+
-            std::string(" (")+std::to_string(state.current)+"/"+std::to_string(state.total)+u8")："+
-            fit_text(name,width*.38f)+u8" · 已检查 "+std::to_string(state.visited)+u8" 项";
+            std::string(u8" (第 ")+std::to_string(state.current)+"/"+std::to_string(state.total)+u8" 个目录"+
+            (state.refreshing?std::string():detail)+u8")："+fit_text(name,width*.38f);
         draw_text_elided(draw,{origin.x+10*s,origin.y+(height-ImGui::GetFontSize())*.5f},palette().blue,label,width-126*s);
         const auto length=std::max(1.f,width-10*s)/static_cast<float>(std::max<std::size_t>(1,state.total));
         const auto pulse=static_cast<float>(std::fmod(ImGui::GetTime()*.65,1.0));
         const float left=origin.x+5*s+length*(state.current-1);
-        draw->AddRectFilled({origin.x+5*s,origin.y+height-3*s},{left,origin.y+height},palette().accent);
-        draw->AddRectFilled({left+length*.75f*pulse,origin.y+height-3*s},
+        const auto fraction=state.sessions?static_cast<float>(state.processed)/state.sessions:0.f;
+        draw->AddRectFilled({origin.x+5*s,origin.y+height-3*s},{left+length*fraction,origin.y+height},palette().accent);
+        if(!state.sessions)draw->AddRectFilled({left+length*.75f*pulse,origin.y+height-3*s},
                             {left+length*(.75f*pulse+.25f),origin.y+height},palette().blue);
         ImGui::SetCursorScreenPos({origin.x+width-106*s,origin.y+5*s});
         ImGui::BeginDisabled(cancelling || state.refreshing);
@@ -1698,13 +1701,14 @@ struct GuiPanels::Impl {
             draw_text_elided(draw,{x+10*s,y+30*s},index==2&&!path.empty()?palette().accent_ink:palette().ink,
                 path.empty()?u8"未记录":name,w-20*s);
             ImGui::SetCursorScreenPos({x+10*s,y+55*s});
-            if(small_secondary_button(u8"打开目录",!path.empty()&&(index!=2||turn.candidate_artifacts.front().existence==DiskExistence::exists))){const auto result=win::reveal_in_explorer(owner_hwnd,path);notify_trace(result.ok,result.message);}
+            if(small_secondary_button(u8"打开目录",!path.empty()&&(index!=2||!turn.artifact_directory.empty()||turn.candidate_artifacts.front().existence==DiskExistence::exists))){const auto result=win::reveal_in_explorer(owner_hwnd,path);notify_trace(result.ok,result.message);}
             if(ImGui::IsMouseHoveringRect({x,y},{x+w,y+h})&&!path.empty())ImGui::SetTooltip("%s",path.c_str());
             ImGui::PopID();
         };
         location(0,u8"对话日志",turn.conversation_log_path);
         location(1,u8"中间过程目录",turn.intermediate_paths.empty()?std::string():turn.intermediate_paths.front());
-        location(2,u8"主要产物 / 目录",turn.candidate_artifacts.empty()?std::string():turn.candidate_artifacts.front().path);
+        if(!turn.artifact_directory.empty())location(2,u8"产物目录",turn.artifact_directory);
+        else location(2,u8"主要产物 / 目录",turn.candidate_artifacts.empty()?std::string():turn.candidate_artifacts.front().path);
         ImGui::SetCursorScreenPos({origin.x,origin.y+h+10*s});
     }
     void draw_turn_detail() {

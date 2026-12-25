@@ -399,6 +399,7 @@ void test_gui_backend(){
         const auto hash=roaming/"orca/agy-sessions/hash", outside=base/"synthetic-plugins";
         write(hash/"brain/b/.system_generated/logs/transcript.jsonl",
             R"({"type":"USER_INPUT","content":"<USER_REQUEST>我的真实提问</USER_REQUEST><ADDITIONAL_METADATA>skip</ADDITIONAL_METADATA>"})" "\n");
+        fs::create_directories(hash/"brain/b/scratch");fs::create_directories(hash/"brain/b/artifacts");
         write(hash/"builtin/noise.jsonl",row);write(outside/"noise.jsonl",row);
         TestJunction bin(hash/"plugin_bin",outside),data(hash/"plugin_data",outside),mcp(hash/"mcp",outside);
         check(bin.created&&data.created&&mcp.created,"synthetic plugin links");
@@ -413,6 +414,11 @@ void test_gui_backend(){
         SearchFilters filter;filter.agent_name="Antigravity";
         const auto view=backend.search(filter);
         check(view.ok&&view.sessions.size()==2,"two native Antigravity cards");
+        for(const auto& card:view.sessions)if(card.title==u8"我的真实提问") {
+            const auto detail=backend.load_turn(card.preview_turn_id);
+            check(detail.ok&&!detail.intermediate_paths.empty()&& !detail.artifact_directory.empty()&&
+                  detail.candidate_artifacts.empty(),"empty folder shortcuts without fabricated write evidence");
+        }
         for(const auto* title:{u8"浏览器操作员",u8"我的真实提问"})
             check(std::any_of(view.sessions.begin(),view.sessions.end(),[&](const auto& card){return card.title==title;}),"clean native Antigravity cards");
     }

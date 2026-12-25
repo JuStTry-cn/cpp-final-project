@@ -11,7 +11,7 @@ struct ScanRequest {
     std::vector<std::string> ids{}, removed{};
 };
 struct ScanSnapshot {
-    std::size_t current = 1, total = 1, visited = 0;
+    std::size_t current = 1, total = 1, processed = 0, sessions = 0;
     std::string name;
     bool refreshing = false;
 };
@@ -65,10 +65,14 @@ public:
             try {
                 GuiScanControl control;
                 control.stop_flag=&stop_;
-                control.progress=[this](std::size_t current,std::size_t total,std::size_t visited,std::string_view label) {
+                control.progress=[this](std::size_t current,std::size_t total,std::size_t processed,std::string_view label) {
                     std::lock_guard<std::mutex> lock(mutex_);
                     if (progress_.current!=current || progress_.name!=label) progress_.name.assign(label);
-                    progress_.current=current;progress_.total=total;progress_.visited=visited;
+                    progress_.current=current;progress_.total=total;progress_.processed=processed;
+                };
+                control.session_count=[this](std::size_t sessions){
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    progress_.sessions=sessions;progress_.processed=0;
                 };
                 job(control,output_);
             } catch(const std::exception& e) {
