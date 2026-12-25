@@ -199,7 +199,20 @@ int run(const std::vector<std::string>& all) {
             }
         }
     }
-    if(command=="import"){a.count(1);print_report(import_source(store,fs::u8path(a.positional[0]),a.option("--kind","auto"),source_options));}
+    if(command=="import") {
+        a.count(1);const auto input=fs::u8path(a.positional[0]);
+        const auto report=import_source(store,input,a.option("--kind","auto"),source_options);print_report(report);
+        bool failed=false,skipped=false;
+        for(const auto& d:report.diagnostics){failed|=d.error;skipped|=d.message!="RECORD_INCOMPLETE_DEFERRED";}
+        bool nothing=skipped&&!report.events;
+        // Repeating the import reports no diagnostics, only an unchanged source without sessions.
+        if(report.unchanged) {
+            const auto path=validate_source_path(input,source_options).u8string();
+            for(const auto& s:store.sources())if(s.path==path)nothing|=store.sessions_for_source(s.id).empty();
+        }
+        if(nothing)std::cerr<<"NOTHING_IMPORTED: no readable conversation in this source\n";
+        if(failed||nothing)return 1;
+    }
     if(command=="scan") {
         const auto& locations=scanned_sources;auto errors=scan_errors;
         import_sources(store,locations,source_options,[&](const SourceLocation& location,const IngestResult& result) {

@@ -376,6 +376,23 @@ void refresh_existence(FileRecord& file,const std::vector<fs::path>& workspaces,
 }
 void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes,const std::atomic<bool>* stop_flag) {
     b.turns.clear();b.evidence.clear();
+    // Codex logs each reply as an event_msg and again as a response_item. Keep
+    // the first of an adjacent pair; the copy would repeat its text and evidence.
+    {
+        std::map<std::string,EventRecord> latest;std::vector<EventRecord> kept;kept.reserve(b.events.size());
+        for(auto& e:b.events) {
+            check_scan_stop(stop_flag);
+            const auto key=e.session_id+"\n"+e.branch;const auto prior=latest.find(key);
+            const auto native=[](const std::string& s){return s=="native:event_msg"||s=="native:response_item";};
+            const bool copy=e.role=="assistant"&&prior!=latest.end()&&prior->second.role=="assistant"&&prior->second.text==e.text&&
+                native(e.status)&&native(prior->second.status)&&e.status!=prior->second.status;
+            if(copy){latest.erase(prior);continue;} // A later identical reply starts a new pair.
+            EventRecord brief;brief.role=e.role;brief.status=e.status;if(e.role=="assistant"&&native(e.status))brief.text=e.text;
+            latest[key]=std::move(brief);
+            kept.push_back(std::move(e));
+        }
+        b.events=std::move(kept);
+    }
     std::map<std::string,std::size_t> current;
     std::map<std::string,std::uint64_t> ordinals;
     std::map<std::string,fs::path> bases;

@@ -344,7 +344,7 @@ struct Parser {
         }
         J j=row;
         if(b.source.agent==b.source.kind) {
-            if(row.contains("providerData")||row.contains("aiTitle"))b.source.agent="CodeBuddy";
+            if(row.contains("providerData"))b.source.agent="CodeBuddy"; // Claude Code writes aiTitle too.
             else if(outer_type=="session_meta"||outer_type=="response_item"||outer_type=="turn_context")b.source.agent="Codex CLI";
             else if((outer_type=="user"||outer_type=="assistant")&&row.contains("message"))b.source.agent="Claude Code";
         }
@@ -418,7 +418,7 @@ struct Parser {
         }
         // Anthropic user messages that only contain tool results are not real user turns.
         const bool event_text=type=="user_message"||type=="agent_message";
-        auto text_status=role=="user"?(outer_type=="event_msg"?"native:event_msg":(outer_type=="response_item"?"native:response_item":"")):"";
+        auto text_status=role=="user"||role=="assistant"?(outer_type=="event_msg"?"native:event_msg":(outer_type=="response_item"?"native:response_item":"")):"";
         if(role=="user"&&j.contains("providerData")&&j["providerData"].is_object()&&
            j["providerData"].value("startsNewUserRequest",true)==false)text_status="native:continuation";
         if(!text.empty()||(role=="user"&&!has_tool_result))
@@ -626,9 +626,13 @@ ImportBatch jsonl(const fs::path& raw,const ReadOptions& o,std::string kind) {
     if(!b.incremental&&b.sessions.empty()&&b.events.empty()&&b.diagnostics.empty())
         diagnose("NO_READABLE_CONVERSATION: empty, metadata only, unsupported or encrypted JSONL",0);
     b.checkpoint.source_path=file.u8string();b.checkpoint.identity=ident;b.checkpoint.committed_offset=committed;
+    const auto active=stable_id("session",b.source.id+"\n"+parser.current.native_id+"\n"+parser.current.branch);
+    const bool unstarted=!parser.session_indices.count(active)&&
+        std::none_of(parser.o.prior_sessions.begin(),parser.o.prior_sessions.end(),[&](const auto& s){return s.id==active;});
     // A checkpoint cannot encode a half-consumed FIFO. Rebuild on the next
-    // append instead of losing or guessing the association across rescans.
-    if(!archive&&(!parser.planner_calls.empty()||(b.incremental&&committed==start&&o.checkpoint->boundary_fingerprint.rfind("pending:",0)==0)))
+    // append instead of losing or guessing the association across rescans. The
+    // same goes for a title or agent seen before the session's first message.
+    if(!archive&&(unstarted||!parser.planner_calls.empty()||(b.incremental&&committed==start&&o.checkpoint->boundary_fingerprint.rfind("pending:",0)==0)))
         b.checkpoint.boundary_fingerprint="pending:"+b.checkpoint.boundary_fingerprint;
     b.checkpoint.source_id=b.source.id;b.checkpoint.parser_version=source_parser_version;
     b.checkpoint.active_native_id=parser.current.native_id;b.checkpoint.active_branch=parser.current.branch;b.checkpoint.active_cwd=parser.current.cwd;

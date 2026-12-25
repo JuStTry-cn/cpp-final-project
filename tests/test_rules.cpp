@@ -21,6 +21,8 @@
 #include <sddl.h>
 #include <winioctl.h>
 #else
+#include <sys/resource.h>
+#include <csignal>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -433,6 +435,35 @@ void test_recovery_keeps_later_sync() {
         RULE_CHECK(read(f.project / "CLAUDE.md") == f.second);
     }
 }
+void test_failed_preparation() {
+    Fixture f; RuleSync engine(f.state); const auto applied = engine.apply(f.plan(), confirmed()); RULE_CHECK(applied.success);
+    const auto journal = f.state / "rules_journal";
+    const auto count = [&] { std::size_t n = 0; for (const auto& e : fs::directory_iterator(journal)) n += fs::is_directory(e.status()); return n; };
+    // A process that died before writing its manifest changed no target.
+    const auto leftover = journal / "0-unfinished"; fs::create_directory(leftover);
+    write(leftover / "0.before", "backup");
+#ifndef _WIN32
+    fs::permissions(leftover, fs::perms::owner_all);
+    fs::permissions(leftover / "0.before", fs::perms::owner_read | fs::perms::owner_write);
+#endif
+    const auto recovery = engine.recover_interrupted_batches();
+    RULE_CHECK(recovery.size() == 1 && !recovery[0].conflict && !recovery[0].recovered && fs::exists(leftover / "0.before"));
+    fs::remove_all(leftover); RULE_CHECK(engine.recover_interrupted_batches().empty());
+#ifndef _WIN32
+    // Fail plan.json as a full disk would, after the backups were written.
+    const auto restore = engine.preview_restore_batch(applied.batch_id); RULE_CHECK(restore.valid);
+    const auto agents = read(f.project / "AGENTS.md"); const auto batches = count();
+    struct rlimit saved{}; RULE_CHECK(::getrlimit(RLIMIT_FSIZE, &saved) == 0);
+    const auto handler = std::signal(SIGXFSZ, SIG_IGN);
+    auto small = saved; small.rlim_cur = 1024; RULE_CHECK(::setrlimit(RLIMIT_FSIZE, &small) == 0);
+    const auto failed = engine.restore_batch(applied.batch_id, restore, confirmed());
+    ::setrlimit(RLIMIT_FSIZE, &saved); std::signal(SIGXFSZ, handler);
+    RULE_CHECK(!failed.success && failed.batch_id.empty() && count() == batches);
+    RULE_CHECK(read(f.project / "AGENTS.md") == agents && engine.recover_interrupted_batches().empty());
+#else
+    (void)count;
+#endif
+}
 void test_crash_conflict_and_corrupt_backup() {
     Fixture external; spawn_crash(external, TransactionStage::Replaced, 0);
     write(external.project / "AGENTS.md", "external edit after crash");
@@ -833,6 +864,7 @@ void run_rules_tests() {
         {"read-only source tree zero writes + path confinement", test_read_only_sources},
         {"state lock + last-moment external edit refusal", test_state_lock_and_checkpoint_conflict},
         {"real process crash at 4 stages + missing-file recovery", test_crash_recovery},
+        {"failed preparation leaves nothing to recover", test_failed_preparation},
         {"recovery never undoes a later committed sync", test_recovery_keeps_later_sync},
         {"recovery external-edit pause + corrupt-backup refusal", test_crash_conflict_and_corrupt_backup},
         {"partial temp crash recovery + non-standard callback failure", test_partial_temp_recovery},

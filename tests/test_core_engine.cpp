@@ -47,6 +47,7 @@ void regression_result_status();
 void regression_interrupted_checkpoint();
 void regression_path_forms();
 void regression_qoder_bad_rows();
+void regression_late_metadata();
 void regression_agent_families();
 void regression_migrated_container();
 void regression_partial_scan();
@@ -693,6 +694,7 @@ void regression_qoder() {
 void test_core_adapters() {
     regression_qoder();
     regression_qoder_bad_rows();
+    regression_late_metadata();
     regression_adapters();
     regression_agent_families();
     regression_antigravity();
@@ -1782,6 +1784,49 @@ void regression_qoder_bad_rows() {
     REQUIRE(store.turns(native(store,"good").id).front().user_text==u8"保留的问题"&&native(store,"good").title==u8"正常");
     const auto title=native(store,"long").title;REQUIRE(!title.empty()&&title.size()%3==0&&big.compare(0,title.size(),title)==0);
     std::cout<<"PASS Qoder bad rows: long title, broken workspace, oversized, empty and duplicate sessions do not block the rest\n";
+}
+void regression_late_metadata() {
+    Temp temp;
+    const std::string title="{\"type\":\"ai-title\",\"sessionId\":\"s\",\"aiTitle\":\"My title\"}\n",rest=
+        R"({"type":"user","sessionId":"s","cwd":"/w/p","message":{"role":"user","content":"go"}}
+{"type":"assistant","sessionId":"s","cwd":"/w/p","message":{"role":"assistant","content":[{"type":"tool_use","id":"w","name":"Write","input":{"file_path":"/w/p/out.txt"}}]}}
+{"type":"user","sessionId":"s","cwd":"/w/p","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"w","content":"done"}]}}
+)";
+    // A title that arrives before the first message must survive any split between scans.
+    for(const auto* home:{"plain",".claude"})for(const int split:{0,1,2}) {
+        const auto name=std::string(home)+std::to_string(split);Store store(temp.path/(name+"-state")/"index.sqlite3");
+        const auto file=temp.path/name/home/"chat.jsonl";const auto all=title+rest;
+        const auto cut=split==0?0:split==1?title.size():title.size()+rest.find('\n')+1;
+        if(cut){write(file,all.substr(0,cut));import_source(store,file,"cli");REQUIRE(import_source(store,file,"cli").unchanged);}
+        write(file,all.substr(cut),true);import_source(store,file,"cli");
+        const auto session=native(store,"s");const auto rows=store.trace("/w/p/out.txt");
+        if(session.title!="My title"||session.agent!="Claude Code"||rows.size()!=1||rows.front().state!=EvidenceState::WriteSucceeded)
+            throw std::runtime_error("Late metadata "+name+": "+session.title+" / "+session.agent);
+    }
+    // Codex writes a reply twice. One copy is kept, whichever comes first and however the scans split.
+    const std::string event="{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"See /w/p/report.md\"}}\n",
+        item="{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"See /w/p/report.md\"}]}}\n",
+        ask="{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"go\"}}\n";
+    int index=0;
+    for(const auto& [first,second]:std::vector<std::pair<std::string,std::string>>{{event,item},{item,event}})for(const bool split:{false,true}) {
+        const auto name="mirror"+std::to_string(index++);Store store(temp.path/(name+"-state")/"index.sqlite3");const auto file=temp.path/name/"rollout.jsonl";
+        write(file,ask+first);if(split)import_source(store,file,"cli");
+        write(file,second,true);import_source(store,file,"cli");
+        const auto turns=store.turns(store.sessions().front().id);const auto rows=store.trace("/w/p/report.md");
+        REQUIRE(turns.size()==1&&turns[0].assistant_text=="See /w/p/report.md"&&rows.size()==1&&rows[0].candidate_deliverable);
+        // A real repetition is still two replies.
+        write(file,event+item,true);import_source(store,file,"cli");
+        REQUIRE(store.turns(store.sessions().front().id)[0].assistant_text=="See /w/p/report.md\nSee /w/p/report.md");
+    }
+    std::cout<<"PASS late metadata and mirrored Codex replies: incremental scans equal full scans\n";
+    const auto junk=temp.path/"junk/bad.jsonl",good=temp.path/"good/ok.jsonl";
+    write(junk,"not json at all\n{\"broken\":\n");write(good,"{\"role\":\"user\",\"content\":\"fine\"}\nnot json\n");
+    const auto db=(temp.path/"cli/index.sqlite3").u8string();
+    for(int pass=0;pass<2;++pass) {
+        REQUIRE(run_cli({"import",junk.u8string(),"--db",db,"--kind","cli"})==1);
+        REQUIRE(run_cli({"import",good.u8string(),"--db",db,"--kind","cli"})==0);
+    }
+    std::cout<<"PASS CLI import exit code: unreadable sources fail on every attempt, partial ones succeed\n";
 }
 void regression_redaction() {
     // Every credential contains FAKE. Nothing else may be needed to recognise a leak.

@@ -944,6 +944,10 @@ ApplyResult RuleSync::apply(const SyncPlan& plan, const ApplyOptions& options) c
             result.success = true; result.diagnostic = "selected preview committed; whole-batch backups and actual states recorded";
         } catch (const std::exception& e) {
             result.conflict = conflict_error(e); result.diagnostic = e.what();
+            if (!has_manifest && !batch.empty()) {
+                // No target is touched before the manifest exists, so this batch is only scratch data.
+                std::error_code ec; fs::remove_all(batch, ec); result.batch_id.clear();
+            }
             if (has_manifest) {
                 for (auto& entry : manifest["entries"]) try {
                     const auto observed = snapshot(entry_path(entry));
@@ -981,7 +985,13 @@ std::vector<RecoveryResult> RuleSync::recover_interrupted_batches() const {
             RecoveryResult r; r.batch_id = path_text(batch.filename());
             try {
                 if (!valid_batch_id(r.batch_id)) throw Conflict("invalid batch directory name");
-                protect(batch, read_only_roots_); auto m = load_manifest(batch);
+                protect(batch, read_only_roots_);
+                // The process stopped while preparing. Keep the backups, but there is nothing to undo.
+                if (!fs::exists(fs::symlink_status(batch / "manifest.json"))) {
+                    r.diagnostic = "interrupted before any target was changed; nothing to recover";
+                    results.push_back(std::move(r)); continue;
+                }
+                auto m = load_manifest(batch);
                 const auto state = m.at("state").get<std::string>();
                 if (state == "committed" || state == "rolled_back") continue;
                 if (state == "recovery_conflict") throw Conflict("recovery paused; manual handling required");
