@@ -159,13 +159,28 @@ struct Fonts {
     ImFont* add(const wchar_t* name,float size,const ImWchar* glyphs,bool merge=false) {
         int length=0;void* data=bytes(name,length);if(!data)return nullptr;
         ImFontConfig config;config.FontDataOwnedByAtlas=false;config.FontNo=0;
-        config.OversampleH=2;config.OversampleV=2;config.MergeMode=merge;
+        config.OversampleH=1;config.OversampleV=1;config.MergeMode=merge;
         return ImGui::GetIO().Fonts->AddFontFromMemoryTTF(data,length,size,&config,glyphs);
     }
     bool load(float scale) {
         auto& atlas = *ImGui::GetIO().Fonts;
+        // Pack five faces tightly, including on 200% DPI displays. Don't round
+        // a large RGBA upload up to the next power-of-two height.
+        atlas.TexDesiredWidth=scale>1.5f?8192:4096;
+        atlas.Flags|=ImFontAtlasFlags_NoPowerOfTwoHeight;
         ImFontGlyphRangesBuilder builder;
         builder.AddRanges(atlas.GetGlyphRangesChineseSimplifiedCommon());
+        // GB2312 levels 1+2 are contiguous in Windows CP936 except for five
+        // unassigned cells at the end of row D7. Decode the 6,763 cells once.
+        std::string encoded;
+        for(int row=0xB0;row<=0xF7;++row)
+            for(int cell=0xA1;cell<=(row==0xD7?0xF9:0xFE);++cell) {
+                encoded+=static_cast<char>(row);encoded+=static_cast<char>(cell);
+            }
+        std::wstring hanzi(6763,0);
+        if(MultiByteToWideChar(936,MB_ERR_INVALID_CHARS,encoded.data(),static_cast<int>(encoded.size()),
+                               hanzi.data(),static_cast<int>(hanzi.size()))!=6763)return false;
+        for(auto c:hanzi)builder.AddChar(static_cast<ImWchar>(c));
         builder.AddText(u8"离线只读本地工作台项目与来源全部会话对文件证据检索关键词输入轮次载入已启用未选择目录等待接入桌面插件导出命令行存储路径原始位置过程候选产物操作类型写成功失败仅读取仅提及安全自检通过内数据库欢迎使用不扫描任何个人记录版本复制准备就绪条视图将显示在这里暂无当前阶段功能测试中文显卡硬件软件渲染");
         builder.AddText(agenttrace::gui::ui_extra_glyphs());
         builder.AddText(agenttrace::gui::real_backend_glyphs());
@@ -187,9 +202,12 @@ struct Fonts {
         theme::fonts.mono=add(L"consola.ttf",16.f*scale,ascii);
         if(!theme::fonts.mono||!add(body,16.f*scale,ranges.Data,true)||!add(L"seguisym.ttf",16.f*scale,arrows,true))return false;
         if(!theme::fonts.body||!theme::fonts.bold||!theme::fonts.heading||!theme::fonts.small||!atlas.Build())return false;
-        const auto text=agenttrace::to_utf16(std::string(agenttrace::gui::ui_extra_glyphs())+agenttrace::gui::real_backend_glyphs()+u8"● · →");
-        for(auto* font:{theme::fonts.body,theme::fonts.bold,theme::fonts.heading,theme::fonts.small,theme::fonts.mono})
+        if(atlas.TexWidth<=0||atlas.TexHeight<=0||atlas.TexWidth>8192||atlas.TexHeight>8192)return false;
+        const auto text=agenttrace::to_utf16(std::string(agenttrace::gui::ui_extra_glyphs())+agenttrace::gui::real_backend_glyphs()+u8"● · → 浏览器◀▶");
+        for(auto* font:{theme::fonts.body,theme::fonts.bold,theme::fonts.heading,theme::fonts.small,theme::fonts.mono}) {
             for(char16_t c:text)if(c>32&&!font->FindGlyphNoFallback(static_cast<ImWchar>(c)))return false;
+            for(auto c:hanzi)if(!font->FindGlyphNoFallback(static_cast<ImWchar>(c)))return false;
+        }
         ImGui::GetIO().FontDefault=theme::fonts.body;return true;
     }
 };
@@ -234,7 +252,9 @@ int run(HWND window, bool smoke, bool force_warp, bool demo, const std::filesyst
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     const float scale = std::clamp(ImGui_ImplWin32_GetDpiScaleForHwnd(window), 1.f, 2.f);
+    const auto font_start=std::chrono::steady_clock::now();
     if (!ui.fonts.load(scale)) return 11;
+    const auto font_ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-font_start).count();
     auto applied_theme=backend->theme_mode();theme::apply(applied_theme,scale);titlebar_theme(window,theme::light);
     ui.platform = ImGui_ImplWin32_Init(window);
     if (!ui.platform) return 12;
@@ -279,6 +299,7 @@ int run(HWND window, bool smoke, bool force_warp, bool demo, const std::filesyst
                 const nlohmann::json report = {{"backend", "real"}, {"warp", graphics.warp},
                     {"vertices", draw->TotalVtxCount}, {"all_ui_glyphs", true}, {"back_buffer_pixels", true},
                     {"width", graphics.width}, {"height", graphics.height},{"theme",applied_theme},
+                    {"gb2312_hanzi",6763},{"font_ms",font_ms},{"atlas_width",io.Fonts->TexWidth},{"atlas_height",io.Fonts->TexHeight},
                     {"font_stack",4},{"theme_colors",ImGuiCol_COUNT}};
                 agenttrace::rules::save_state_document(real->state_directory(), "smoke.json", report.dump(2));
             }

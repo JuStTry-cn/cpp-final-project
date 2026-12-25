@@ -55,10 +55,10 @@ CTest 共 11 套：sha256、unicode、paths、sqlite、core_adapters、core_sear
 
 界面使用方式：
 
-1. 点击“探测 Agent”后勾选日志来源，或通过“导入”选择具体文件或目录。已有 v2 索引不需要删除；升级后请点击一次“重扫”，让旧版检查点按 v4 解析器重新建立证据。
-2. 左栏默认按具体 Agent 汇总，同一 Agent 的归档和当前会话合并显示。可切换“按项目”，回车搜索，或切到“文件与产物”按路径检索。右栏可直接跳到任一轮。显示层省略的提示词可展开，复制整轮仍包含原文。
+1. 点击“探测 Agent”后勾选日志来源，或通过“导入”选择具体文件或目录。已有 v2 索引不需要删除；升级后请点击一次“重扫”，让旧版检查点按 v5 解析器重新建立证据。未授权过独立版 Antigravity 的用户需先在“探测 Agent”勾选对应来源。
+2. 左栏默认按具体 Agent 汇总，同一 Agent 的归档和当前会话合并显示。Antigravity 兼容本地 `.gemini/antigravity/brain` 和 Orca 的 `orca/agy-sessions`，两处来源可分别授权，在左栏合并为一组。可切换“按项目”，回车搜索，或切到“文件与产物”按路径检索。右栏可直接跳到任一轮。显示层省略的提示词可展开，复制整轮仍包含原文。
 3. “写入成功”需要结构化工具和对应的成功返回。命令、MCP 或回复中的显式路径仅表示提及；最终回复中的路径是候选产物，不代表文件存在或确已交付。点击文件可查看跨 Agent 历史或手动打标。
-4. “关联工作区”仅依据索引推荐外部目录，默认不勾选。手动选择或勾选后确认，才只读核验路径；目录统计仅计直接子文件，最多检查 1024 项。移除授权不删除文件，也不会撤销仍有效的其他来源授权。工作区不作为会话导入根，禁止在其中执行规则写入及 Markdown 导出。
+4. “关联工作区”从索引归纳候选，打开时只检查本机目录元数据、排除缺失目录并解析本地固定盘联接，默认不勾选。手动选择或勾选后确认，才只读核验授权范围内的文件；目录统计仅计直接子文件，最多检查 1024 项。移除授权不删除文件，也不会撤销仍有效的其他来源授权。工作区不作为会话导入根，禁止在其中执行规则写入及 Markdown 导出。
 5. 先检查脱敏预览，再导出到源树、工作区、规则树及状态目录之外的新文件。在 RuleSync 页单独授权规则目录，勾选目标并核对 Diff。恢复必须先生成反向预览，再确认同一批次与同一令牌。
 
 --demo 的所有操作均为内存模拟，不写真实规则或导出文件。--smoke 默认使用独立临时真实后端状态目录并在退出时清理；也可显式传入临时 --state-dir 保留 smoke.json 渲染证据，绝不使用正式数据目录。
@@ -69,7 +69,7 @@ CTest 共 11 套：sha256、unicode、paths、sqlite、core_adapters、core_sear
 .\AgentTrace.exe --smoke --state-dir "C:\Temp\AgentTrace-Smoke-New"
 ~~~
 
-字体从 Windows 系统中文字体加载，构建字形范围时加入全部 UI 字符。自动 smoke 检查完整字形、三栏真实后端首帧、非空绘制数据、自身 DX11 后缓冲像素及 Present；它不等同于完整的人工交互 / IME 验收。
+字体从 Windows 系统中文字体加载，包含 GB2312 一、二级全部 6,763 个汉字和 UI 字符。自动 smoke 检查无回退字形、图集尺寸、字体构建耗时、三栏真实后端首帧、非空绘制数据、自身 DX11 后缓冲像素及 Present；它不等同于完整的人工交互 / IME 验收。
 
 ## CLI 示例
 
@@ -80,7 +80,7 @@ build/linux-relwithdebinfo/agenttrace_cli --help
 build/linux-relwithdebinfo/agenttrace_cli self-check
 build/linux-relwithdebinfo/agenttrace_cli scan tests/fixtures --db build/demo-state/index.sqlite3
 build/linux-relwithdebinfo/agenttrace_cli search 显存 --db build/demo-state/index.sqlite3 --limit 20 --offset 0
-build/linux-relwithdebinfo/agenttrace_cli search 显存 --agent "Antigravity / Orca" --db build/demo-state/index.sqlite3
+build/linux-relwithdebinfo/agenttrace_cli search 显存 --agent "Antigravity" --db build/demo-state/index.sqlite3
 build/linux-relwithdebinfo/agenttrace_cli locate --db build/demo-state/index.sqlite3
 ~~~
 

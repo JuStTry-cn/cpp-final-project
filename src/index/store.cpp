@@ -1,4 +1,5 @@
 #include "agenttrace/store.hpp"
+#include "agenttrace/discovery.hpp"
 #include "agenttrace/search.hpp"
 #include "agenttrace/evidence.hpp"
 #include <sqlite3.h>
@@ -247,35 +248,52 @@ void Store::register_authorized_source_root(const fs::path& raw) {
     Stmt insert(impl_->db,"INSERT OR IGNORE INTO safety_roots VALUES ('source',?)");insert.values(path.u8string());insert.run();
 }
 namespace {
+#ifdef _WIN32
+constexpr auto local_domain=PathDomain::windows_drive;
+#else
+constexpr auto local_domain=PathDomain::posix;
+#endif
 fs::path local_workspace(const fs::path& raw) {
     const auto path=normalize_path(raw.u8string());
-#ifdef _WIN32
-    constexpr auto local=PathDomain::windows_drive;
-#else
-    constexpr auto local=PathDomain::posix;
-#endif
-    if(path.domain!=local||!raw.is_absolute()||path.key.size()<= (local==PathDomain::posix?1u:3u))
+    if(path.domain!=local_domain||!raw.is_absolute()||path.key.size()<= (local_domain==PathDomain::posix?1u:3u))
         throw std::invalid_argument("WORKSPACE_MUST_BE_LOCAL_DIRECTORY");
     for(const auto& part:raw)if(part=="..")throw std::invalid_argument("WORKSPACE_PARENT_TRAVERSAL");
     return fs::u8path(path.key).make_preferred();
 }
+fs::path existing_workspace(const fs::path& raw) {
+    const auto path=resolve_workspace_directory(local_workspace(raw));
+    validate_no_links(path,true);
+    std::error_code ec;
+    const auto status=fs::symlink_status(path,ec);
+    if(ec==std::errc::no_such_file_or_directory||(!ec&&!fs::exists(status)))
+        throw std::invalid_argument("WORKSPACE_DIRECTORY_NOT_FOUND");
+    if(ec)throw std::runtime_error("PATH_ACCESS_REFUSED");
+    if(!fs::is_directory(status))throw std::invalid_argument("WORKSPACE_NOT_DIRECTORY");
+    return path;
+}
 }
 void Store::register_workspace_root(const fs::path& raw) {
-    const auto path=local_workspace(raw);
-    validate_no_links(path);
-    if(!fs::is_directory(fs::symlink_status(path)))throw std::invalid_argument("WORKSPACE_NOT_DIRECTORY");
+    const auto path=existing_workspace(raw);
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
     auto roots=protected_roots();
+    for(const auto& root:roots.workspace_roots)if(path_within(path,root)&&path_within(root,path))return;
     roots.workspace_roots.push_back(path);validate_state_path(impl_->path,roots);
     Stmt q(impl_->db,"INSERT OR IGNORE INTO safety_roots VALUES ('workspace',?)");q.values(path.u8string());q.run();
 }
 void Store::remove_workspace_root(const fs::path& raw) {
     const auto path=local_workspace(raw);
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
-    Stmt q(impl_->db,"DELETE FROM safety_roots WHERE kind='workspace' AND root=?");
-    for(const auto& old:list_workspace_roots())if(path_within(old,path)&&path_within(path,old)) {
-        q.values(old.u8string());q.run();q.reset();
-    }
+    const auto saved=list_workspace_roots();
+    const auto revoke=[&](const fs::path& target){
+        bool removed=false;
+        Stmt q(impl_->db,"DELETE FROM safety_roots WHERE kind='workspace' AND root=?");
+        for(const auto& old:saved)if(path_within(old,target)&&path_within(target,old)) {
+            q.values(old.u8string());q.run();q.reset();removed=true;
+        }
+        return removed;
+    };
+    // Revocation of a stored root must work even after deletion or retargeting.
+    if(!revoke(path))revoke(resolve_workspace_directory(path));
 }
 std::vector<fs::path> Store::list_workspace_roots()const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
@@ -288,7 +306,9 @@ std::vector<fs::path> Store::list_workspace_roots()const {
 }
 std::vector<WorkspaceSuggestion> Store::suggest_external_workspace_roots(std::size_t limit)const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
-    // Do not call files(), fs::absolute, status, canonical or a directory iterator here.
+    // Explicit workspace dialog only: inspect local directory metadata, never
+    // enumerate entries, open evidence files, or grant access from a suggestion.
+    if(!limit)return {};
     auto roots=protected_roots();std::set<std::string> authorized;
     const auto comparable=[](std::string p) {
         if(p.size()>1&&p[1]==':')for(auto& c:p)if(c>='A'&&c<='Z')c=char(c+32);
@@ -296,23 +316,40 @@ std::vector<WorkspaceSuggestion> Store::suggest_external_workspace_roots(std::si
     };
     for(auto* group:{&roots.source_roots,&roots.workspace_roots})for(const auto& root:*group)
         authorized.insert(comparable(normalize_path(root.u8string()).key));
+    const auto covered=[&](const std::string& key){
+        constexpr std::size_t root_size=local_domain==PathDomain::posix?1:3;
+        if(authorized.count(key.substr(0,root_size)))return true;
+        for(std::size_t n=root_size;n<=key.size();++n)
+            if((n==key.size()||key[n]=='/')&&authorized.count(key.substr(0,n)))return true;
+        return false;
+    };
     std::map<std::string,WorkspaceSuggestion> counts;
     Stmt q(impl_->db,R"(SELECT f.normalized_path,count(*) FROM evidence e JOIN files f ON f.key=e.file_key GROUP BY f.key)");
     while(q.next()) {
-        const auto path=normalize_path(q.text(0));if(path.domain==PathDomain::wsl_share)continue;
+        const auto path=normalize_path(q.text(0));if(path.domain!=local_domain)continue;
         auto dir=path.key;const auto slash=dir.rfind('/');
         if(dir.find('.',slash+1)!=dir.npos)dir.resize(slash);
         const std::size_t root_size=path.domain==PathDomain::posix?1:3;
         if(dir.size()<=root_size)continue;
         auto key=comparable(dir);
-        bool covered=authorized.count(key.substr(0,root_size))!=0;
-        for(std::size_t n=root_size;!covered&&n<=key.size();++n)
-            if(n==key.size()||key[n]=='/')covered=authorized.count(key.substr(0,n))!=0;
-        if(!covered){auto& v=counts[key];v.path=dir;v.frequency+=q.number(1);}
+        if(!covered(key)){auto& v=counts[key];v.path=dir;v.frequency+=q.number(1);}
     }
+    const auto ranked=[](const auto& a,const auto& b){return a.frequency!=b.frequency?a.frequency>b.frequency:a.path<b.path;};
+    std::vector<WorkspaceSuggestion> candidates;
+    for(auto& entry:counts)candidates.push_back(std::move(entry.second));
+    std::sort(candidates.begin(),candidates.end(),ranked);
+    // Bound metadata work even for hostile logs with thousands of unique paths.
+    if(candidates.size()>std::max<std::size_t>(256,limit))candidates.resize(std::max<std::size_t>(256,limit));
+    counts.clear();
+    for(const auto& item:candidates)try {
+        const auto real=existing_workspace(fs::u8path(item.path));
+        const auto dir=normalize_path(real.u8string()).key,key=comparable(dir);
+        if(covered(key)||path_within(impl_->path,real))continue;
+        auto& v=counts[key];v.path=dir;v.frequency+=item.frequency;
+    }catch(const std::exception&){} // Missing, denied or unsafe candidates are not actionable.
     std::vector<WorkspaceSuggestion> result;
     for(auto& entry:counts)result.push_back(std::move(entry.second));
-    std::sort(result.begin(),result.end(),[](const auto& a,const auto& b){return a.frequency!=b.frequency?a.frequency>b.frequency:a.path<b.path;});
+    std::sort(result.begin(),result.end(),ranked);
     if(result.size()>limit)result.resize(limit);
     return result;
 }
@@ -338,7 +375,10 @@ std::vector<AgentSummary> Store::list_agents()const {
 std::vector<SessionRecord> Store::timeline(std::string_view pid,std::string_view agent)const {
     auto out=sessions(pid);
     for(auto& s:out)s.agent=canonical_agent(s.agent);
-    if(!agent.empty())out.erase(std::remove_if(out.begin(),out.end(),[&](const auto& s){return s.agent!=agent;}),out.end());
+    if(!agent.empty()) {
+        const auto group=canonical_agent(agent);
+        out.erase(std::remove_if(out.begin(),out.end(),[&](const auto& s){return s.agent!=group;}),out.end());
+    }
     return out;
 }
 std::vector<FileRecord> Store::list_files(std::string_view pid,std::string_view agent)const {
@@ -431,11 +471,10 @@ std::vector<FileRecord> Store::files(std::string_view sid,std::string_view key)c
     if(!sid.empty())q.values(sid,sid);
     if(!key.empty())q.bind(sid.empty()?1:3,key);
     auto roots=protected_roots();auto& allowed=roots.source_roots;
-    allowed.insert(allowed.end(),roots.workspace_roots.begin(),roots.workspace_roots.end());
     std::sort(allowed.begin(),allowed.end());allowed.erase(std::unique(allowed.begin(),allowed.end()),allowed.end());
     while(q.next()) {
         FileRecord f;f.key=q.text(0);f.domain=PathDomain(q.number(1));f.original_path=q.text(2);f.normalized_path=q.text(3);f.logical_bytes=q.number(4);
-        refresh_existence(f,allowed);out.push_back(std::move(f));
+        refresh_existence(f,roots.workspace_roots,allowed);out.push_back(std::move(f));
     }return out;
 }
 std::vector<FileEvidence> Store::trace(std::string_view path_or_key)const {
@@ -536,10 +575,9 @@ ImportReport Store::ingest(ImportBatch b,const std::atomic<bool>* stop_flag) {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);auto db=impl_->db;
     if(b.source.id.empty()||b.source.root.empty())throw std::invalid_argument("SOURCE_ID_OR_ROOT_MISSING");
     auto protected_paths=protected_roots();protected_paths.source_roots.push_back(fs::u8path(b.source.root));
-    for(const auto& root:b.existence_roots)if(root.u8string()!=b.source.root) {
-        const auto path=local_workspace(root);validate_no_links(path);
-        if(!fs::is_directory(fs::symlink_status(path)))throw std::invalid_argument("WORKSPACE_NOT_DIRECTORY");
-        protected_paths.workspace_roots.push_back(path);
+    for(auto& root:b.existence_roots)if(root.u8string()!=b.source.root) {
+        root=existing_workspace(root);
+        protected_paths.workspace_roots.push_back(root);
     }
     validate_state_path(impl_->path,protected_paths);
     ImportReport report;report.diagnostics=b.diagnostics;report.committed_offset=b.checkpoint.committed_offset;report.unchanged=b.unchanged;
@@ -651,6 +689,7 @@ ImportReport Store::ingest(ImportBatch b,const std::atomic<bool>* stop_flag) {
 std::vector<SearchHit> Store::search(const SearchQuery& input)const {
     if(input.text.empty()||input.limit==0)return {};
     const auto normalized=normalize_search_text(input.text);auto terms=tokenize(input.text);
+    const auto agent_group=canonical_agent(input.agent_name);
     if(terms.empty()&&input.project_id.empty()&&input.source.empty()&&input.session_id.empty()&&input.agent_name.empty())
         throw NeedsScopeError();
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);auto db=impl_->db;
@@ -681,7 +720,7 @@ WHERE (?='' OR s.project_id=? OR s.project_id IN(SELECT id FROM projects WHERE n
     Stmt row(db,R"(SELECT t.id,t.session_id,s.project_id,src.kind,t.branch,t.ordinal,t.user_text,t.assistant_text,t.tool_text,t.user_norm,t.assistant_norm,t.tool_norm,s.agent
 FROM turns t JOIN sessions s ON s.id=t.session_id JOIN sources src ON src.id=s.source_id WHERE t.id=?)");
     for(const auto& id:candidates) {
-        row.values(id);if(row.next()&&(input.agent_name.empty()||canonical_agent(row.text(12))==input.agent_name)) {
+        row.values(id);if(row.next()&&(input.agent_name.empty()||canonical_agent(row.text(12))==agent_group)) {
             for(int field=0;field<(input.include_tools?3:2);++field)if(row.text(9+field).find(normalized)!=std::string::npos) {
                 auto snippet=centered_snippet(row.text(6+field),input.text);
                 hits.push_back({row.text(0),row.text(1),row.text(2),row.text(3),row.text(4),snippet,

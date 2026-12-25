@@ -14,6 +14,9 @@ struct AgentDirectory {
 // Only a known profile directory itself may be a local junction. Its parents,
 // resolved target and every suffix component must independently pass no-links.
 std::filesystem::path resolve_profile_directory(const std::filesystem::path& profile);
+// Workspace-only: map a local fixed-drive junction in a directory path.
+// Callers must validate the suffix and enforce authorization on the result.
+std::filesystem::path resolve_workspace_directory(const std::filesystem::path& directory);
 std::vector<AgentDirectory> discover_local_agents(const std::filesystem::path& container,
                                                   std::vector<Diagnostic>* diagnostics = nullptr,
                                                   const std::atomic<bool>* stop_flag = nullptr,

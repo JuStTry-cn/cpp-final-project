@@ -228,7 +228,7 @@ ImU32 agent_color(std::string_view name) {
     if(name=="VS Code Cline"||name=="Cline")return theme::rgb(theme::light?0x076882:0x67D6EF);
     if(name=="DeepSeek Harness")return theme::rgb(theme::light?0x5448B9:0xACB4FF);
     if(name=="Qoder")return theme::rgb(theme::light?0xAF326D:0xF9A8D4);
-    if(name=="Cursor"||name=="Antigravity / Orca")return theme::rgb(theme::light?0x7744BA:0xC8A6FF);
+    if(name=="Cursor"||name=="Antigravity")return theme::rgb(theme::light?0x7744BA:0xC8A6FF);
     if(name=="GitHub Copilot")return palette().blue;
     if(name=="Gemini CLI")return theme::rgb(theme::light?0x076882:0x67D6EF);
     if(name=="Continue")return palette().amber;
@@ -2521,7 +2521,7 @@ struct GuiPanels::Impl {
         }
         ImGui::SetNextWindowSize({std::min(840*s,ImGui::GetIO().DisplaySize.x-32*s),0});
         if(!ImGui::BeginPopupModal(id,nullptr,ImGuiWindowFlags_AlwaysAutoResize))return;
-        wrapped_text(palette().sub,u8"仅从对话日志路径归纳，勾选授权后将只读核验磁盘存在性。不扫描工程内容，不向这些目录写入。 ");
+        wrapped_text(palette().sub,u8"建议仅检查本地目录信息，勾选授权后才只读核验文件是否存在。不扫描工程内容，不向这些目录写入。 ");
         ImGui::BeginChild("##roots",{0,std::min(408*s,ImGui::GetIO().DisplaySize.y*.55f)},true);
         section_title(u8"已授权工作区");
         if(workspaces.empty())text_color(palette().muted,u8"暂未关联外部目录");

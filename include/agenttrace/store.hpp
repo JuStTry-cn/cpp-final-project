@@ -45,7 +45,7 @@ public:
     std::vector<WorkspaceSuggestion> suggest_external_workspace_roots(std::size_t limit = 50) const;
     void register_authorized_source_root(const std::filesystem::path& path);
     std::optional<StreamCheckpoint> checkpoint(std::string_view source_path, std::string_view source_id = {},
-                                                std::string_view parser_version = "agenttrace-parser-v4") const;
+                                                std::string_view parser_version = source_parser_version) const;
     std::vector<SourceRecord> sources() const;
     std::vector<ProjectRecord> projects() const;
     std::vector<SessionRecord> sessions(std::string_view project_id = {}) const;

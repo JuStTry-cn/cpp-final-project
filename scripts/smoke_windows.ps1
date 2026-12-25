@@ -37,6 +37,11 @@ function Check-RealGui([string]$Dir, [string]$Name, [string]$Extra = '', [string
     if ($receipt.backend -ne 'real' -or $receipt.vertices -le 0 -or !$receipt.all_ui_glyphs -or !$receipt.back_buffer_pixels) {
         throw "Real GUI rendering receipt failed: $Name"
     }
+    if ($receipt.gb2312_hanzi -ne 6763 -or $receipt.font_ms -le 0 -or $receipt.font_ms -gt 5000 -or
+        $receipt.atlas_width -le 0 -or $receipt.atlas_height -le 0 -or $receipt.atlas_width -gt 8192 -or $receipt.atlas_height -gt 8192) {
+        throw "Font coverage, atlas dimensions or startup time failed: $Name"
+    }
+    Write-Output "PASS $Name GB2312 + navigation glyphs: $($receipt.atlas_width)x$($receipt.atlas_height), font build $($receipt.font_ms) ms"
     if ($Extra -eq '--warp' -and !$receipt.warp) { throw 'Forced WARP was not used' }
     if ($receipt.theme -ne $Theme -or $receipt.font_stack -ne 4 -or $receipt.theme_colors -lt 55) { throw 'Theme/font stack receipt failed' }
     $bitmap = [IO.File]::ReadAllBytes($bmp)

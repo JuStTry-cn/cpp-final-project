@@ -6,6 +6,7 @@
 #include "agenttrace/evidence.hpp"
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <deque>
 #include <array>
 #include <charconv>
 #include <ctime>
@@ -134,7 +135,11 @@ std::string budget_fingerprint(const ReadOnlyFile& file,std::uint64_t offset,con
     return "limits-v1:"+counts+":"+sha256(fingerprint(file,offset)+"\n"+counts);
 }
 bool resume_budget(const ReadOnlyFile& file,const StreamCheckpoint& cp,ParseBudget& budget) {
-    const auto& value=cp.boundary_fingerprint;const std::string prefix="limits-v1:";
+    auto value=cp.boundary_fingerprint;const std::string prefix="limits-v1:";
+    if(value.rfind("pending:",0)==0) {
+        if(file.size()!=cp.committed_offset)return false;
+        value.erase(0,8);
+    }
     if(value.rfind(prefix,0)!=0)return false; // Old unbounded checkpoints are rebuilt once.
     const auto first=value.find(':',prefix.size()),second=first==value.npos?value.npos:value.find(':',first+1);
     if(first==value.npos||second==value.npos||value.size()-second-1!=64)return false;
@@ -201,6 +206,7 @@ struct Parser {
     std::set<std::string> project_ids;
     struct PendingXml { std::string tool, path, call_id; };
     std::vector<PendingXml> xml_calls;
+    std::deque<std::string> planner_calls;
     Parser(ImportBatch& batch,fs::path p,const ReadOptions& opts):b(batch),file(std::move(p)),o(opts) {
         current.native_id=file.parent_path().filename().u8string();current.cwd=file.parent_path().u8string();
         if(file.parent_path().filename()=="logs"&&file.parent_path().parent_path().filename()==".system_generated") {
@@ -262,12 +268,55 @@ struct Parser {
         e.indexable= !((e.role=="tool" || e.role=="tool_call") && e.text.size()+e.arguments.size()>o.max_tool_index_bytes);
         b.events.push_back(std::move(e));
     }
+    // Antigravity has no native call IDs: only contiguous GENERIC rows are
+    // results, in planner order. A running/unsupported call still consumes a slot.
+    void antigravity(const J& row,std::uint64_t offset,const std::string& type) {
+        if(b.source.kind=="cli_jsonl")b.source.agent="Antigravity";
+        const auto content=text_content(row.value("content",J()));
+        if(type=="GENERIC") {
+            const auto status=str(row,"status");
+            const auto error=row.find("error");
+            const bool failed=status=="ERROR"||(error!=row.end()&&!error->is_null()&&*error!=false&&
+                *error!=""&&!(error->is_structured()&&error->empty()));
+            const auto result=failed?"agy:error":status=="DONE"?"agy:done":"agy:unknown";
+            std::string call;
+            if(!planner_calls.empty()){call=std::move(planner_calls.front());planner_calls.pop_front();}
+            emit(row,offset,"/content","tool",content,call,{},{},result);
+        } else if(type=="PLANNER_RESPONSE") {
+            emit(row,offset,"/content","assistant",content);
+            const auto calls=row.find("tool_calls");
+            if(calls==row.end()||!calls->is_array())return;
+            const auto prefix="agy:"+std::to_string(offset)+":";
+            std::size_t i=0;
+            for(const auto& tool:*calls) {
+                check_scan_stop(o.stop_flag);
+                const auto ordinal=std::to_string(i++);
+                planner_calls.push_back(prefix+ordinal);
+                emit(row,offset,"/tool_calls/"+ordinal,"tool_call",{},planner_calls.back(),
+                     str(tool,"name"),str(tool,"args"));
+            }
+        } else if(type=="USER_INPUT") {
+            emit(row,offset,"/content","user",content,{},{},{},"agy:user");
+            const auto media=row.find("media");
+            if(media==row.end()||!media->is_array())return;
+            for(std::size_t i=0;i<media->size();++i) {
+                const auto& item=(*media)[i];
+                if(item.contains("uri")&&item["uri"].is_string())
+                    emit(row,offset,"/media/"+std::to_string(i)+"/uri","attachment",str(item,"uri"));
+            }
+        } else emit(row,offset,"/content","system",content);
+    }
     void parse(const J& row,std::uint64_t offset,std::string pointer={}) {
         check_scan_stop(o.stop_flag);
         if(!row.is_object()) throw std::invalid_argument("Record must be a JSON object");
-        if(row.contains("operation")||nonconversation(str(row,"type")))return;
-        J j=row;
         const auto outer_type=str(row,"type");
+        if(outer_type!="GENERIC"||row.contains("operation"))planner_calls.clear();
+        if(row.contains("operation")||nonconversation(outer_type))return;
+        if((b.source.kind=="desktop_session"||b.source.kind=="cli_jsonl")&&
+           (outer_type=="USER_INPUT"||outer_type=="PLANNER_RESPONSE"||outer_type=="GENERIC"||outer_type=="SYSTEM_MESSAGE")) {
+            antigravity(row,offset,outer_type);return;
+        }
+        J j=row;
         if(b.source.agent==b.source.kind) {
             if(row.contains("providerData")||row.contains("aiTitle"))b.source.agent="CodeBuddy";
             else if(outer_type=="session_meta"||outer_type=="response_item"||outer_type=="turn_context")b.source.agent="Codex CLI";
@@ -425,6 +474,7 @@ ImportBatch jsonl(const fs::path& raw,const ReadOptions& o,std::string kind) {
     parser.budget=prior_budget;
     const auto diagnose=[&](std::string message,std::uint64_t offset) {
         if(b.diagnostics.size()>=10000)throw ParseLimit("SOURCE_DIAGNOSTIC_BUDGET_EXCEEDED");
+        if(message!="RECORD_INCOMPLETE_DEFERRED")parser.planner_calls.clear();
         parser.budget.account(file.u8string().size()+message.size());
         b.diagnostics.push_back({file.u8string(),std::move(message),offset});
     };
@@ -460,6 +510,10 @@ ImportBatch jsonl(const fs::path& raw,const ReadOptions& o,std::string kind) {
     if(!b.incremental&&b.sessions.empty()&&b.events.empty()&&b.diagnostics.empty())
         diagnose("NO_READABLE_CONVERSATION: empty, metadata only, unsupported or encrypted JSONL",0);
     b.checkpoint.source_path=file.u8string();b.checkpoint.identity=ident;b.checkpoint.boundary_fingerprint=budget_fingerprint(input,committed,parser.budget);b.checkpoint.committed_offset=committed;
+    // A checkpoint cannot encode a half-consumed FIFO. Rebuild on the next
+    // append instead of losing or guessing the association across rescans.
+    if(!parser.planner_calls.empty()||(b.incremental&&committed==start&&o.checkpoint->boundary_fingerprint.rfind("pending:",0)==0))
+        b.checkpoint.boundary_fingerprint="pending:"+b.checkpoint.boundary_fingerprint;
     b.checkpoint.source_id=b.source.id;b.checkpoint.parser_version=source_parser_version;
     b.checkpoint.active_native_id=parser.current.native_id;b.checkpoint.active_branch=parser.current.branch;b.checkpoint.active_cwd=parser.current.cwd;
     b.checkpoint.observed_size=input.size();
@@ -502,7 +556,9 @@ public:
     ImportBatch read(const fs::path& p,const ReadOptions& o)const override {
         const auto dir=allowed(p,o); auto options=o;
         options.authorized_root=o.authorized_root.empty()?dir:o.authorized_root;
-        auto b=jsonl(desktop_transcript(dir),options,kind());b.source.agent="Antigravity / Orca";
+        auto b=jsonl(desktop_transcript(dir),options,kind());
+        b.source.agent=dir.parent_path().parent_path().filename()=="antigravity"?
+            u8"Antigravity (本地 .gemini)":"Antigravity / Orca";
         for(auto& s:b.sessions)s.agent=b.source.agent;
         b.inventory_refresh=true;b.assets.clear();
         std::set<std::string> seen;
@@ -522,7 +578,7 @@ public:
                 total+=entry.size();b.assets.push_back({stable_id("asset",id),path.u8string(),entry.size()});
                 if(path.filename()!="transcript.jsonl") {
                     auto file=describe_file(path.u8string());file.logical_bytes=entry.size();
-                    refresh_existence(file,{dir});b.files.push_back(std::move(file));
+                    refresh_existence(file,{},{dir});b.files.push_back(std::move(file));
                 }
             } catch(const std::exception&) {issue(raw_path,"INVENTORY_ENTRY_REFUSED");}
             return false;

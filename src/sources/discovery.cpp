@@ -110,6 +110,31 @@ fs::path resolve_profile_directory(const fs::path& profile) {
     return target;
 }
 
+fs::path resolve_workspace_directory(const fs::path& directory) {
+    local_only(directory);
+    for(const auto& part:directory)if(part=="..")throw std::invalid_argument("WORKSPACE_PARENT_TRAVERSAL");
+    const auto path=directory.lexically_normal();
+#ifdef _WIN32
+    fs::path prefix=path.root_path();
+    for(const auto& part:path.relative_path()) {
+        prefix/=part;
+        const auto attributes=GetFileAttributesW(prefix.c_str());
+        if(attributes==INVALID_FILE_ATTRIBUTES) {
+            const auto error=GetLastError();
+            if(error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND)return path;
+            throw std::runtime_error("PATH_ACCESS_REFUSED");
+        }
+        if(!(attributes&FILE_ATTRIBUTE_REPARSE_POINT))continue;
+        // Never probe through a reparse point. Inspect the substitute name
+        // with OPEN_REPARSE_POINT and use the verified target, not the alias.
+        const auto target=resolve_profile_directory(prefix);
+        if(prefix==path)return target;
+        return target/path.lexically_relative(prefix);
+    }
+#endif
+    return path;
+}
+
 bool skip_agent_directory(const fs::path& path) {
     static const std::set<std::string> noise = {
         "program", "runtime", "resources", "bin", "node_modules", "cache", "blobs", "package-local-cache",
@@ -142,7 +167,8 @@ std::vector<AgentDirectory> discover_local_agents(const fs::path& container, std
             (leaf(grand.parent_path()) == "dsh-home" || leaf(grand.parent_path()) == ".dsh"))
             return add("DeepSeek Harness", "dsh_session");
         if (name == "workbuddy-home" || name == ".workbuddy") return add("WorkBuddy", "workbuddy_history / generic_json / cli_jsonl");
-        if (name == "brain" && leaf(grand) == "agy-sessions") return add("Antigravity / Orca", "desktop_session");
+        if (name == "brain" && (parent == "antigravity" || leaf(grand) == "agy-sessions"))
+            return add(parent == "antigravity" ? u8"Antigravity (本地 .gemini)" : "Antigravity (Orca)", "desktop_session");
         if (name == "projects" && (parent == ".claude" || parent == "claude-home")) return add("Claude Code", "cli_jsonl");
         if (name == "projects" && (parent == ".codebuddy" || parent == "codebuddy-home")) return add("CodeBuddy", "cli_jsonl");
         if (name == "tasks" && (parent == "saoudrizwan.claude-dev" || parent == "cline" || parent == "cline-home"))

@@ -18,7 +18,11 @@ namespace {
 namespace fs = std::filesystem;
 namespace rr = agenttrace::rules;
 using J = nlohmann::json;
-std::string error_text(const std::exception& e) { return agenttrace::redact(e.what()); }
+std::string error_text(const std::exception& e) {
+    if(std::string_view(e.what())=="WORKSPACE_DIRECTORY_NOT_FOUND")
+        return u8"WORKSPACE_DIRECTORY_NOT_FOUND: 目录当前不存在（可能已删除或移动）";
+    return agenttrace::redact(e.what());
+}
 std::string diagnostic_label(const std::string& code) {
     if(code=="SCAN_ENTRY_BUDGET_REACHED")return u8"已达到扫描上限";
     if(code=="COMPRESSED_ZSTD_UNSUPPORTED")return u8"已跳过 Zstd 压缩日志";
@@ -414,6 +418,7 @@ std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_agent_directories() {
         impl_->probed.emplace(c.id,c);out.push_back(std::move(c));
     };
     if(!roots.home.empty()) {
+        add("antigravity",u8"Antigravity (本地 .gemini)",roots.home/".gemini","desktop_session","antigravity/brain");
         add("claude","Claude Code",roots.home/".claude","cli_jsonl","projects");
         add("codex","Codex CLI",roots.home/".codex","cli_jsonl","sessions");
         add("codex-archive","Codex CLI (archive)",roots.home/".codex","cli_jsonl","archived_sessions",true);
@@ -423,7 +428,7 @@ std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_agent_directories() {
         add("qoder","Qoder",roots.home/".qoder","generic_json / cli_jsonl");
     }
     if(!roots.roaming_appdata.empty()) {
-        add("orca","Antigravity / Orca",roots.roaming_appdata/"orca/agy-sessions","desktop_session");
+        add("orca","Antigravity (Orca)",roots.roaming_appdata/"orca/agy-sessions","desktop_session");
         add("cline","VS Code Cline",roots.roaming_appdata/"Code/User/globalStorage/saoudrizwan.claude-dev/tasks","cline_task");
         add("workbuddy-appdata","WorkBuddy (AppData)",roots.roaming_appdata/"WorkBuddy","workbuddy_history / generic_json / cli_jsonl");
         add("qoder-appdata","Qoder CN",roots.roaming_appdata/"com.qodercn.app.stable","generic_json / cli_jsonl");

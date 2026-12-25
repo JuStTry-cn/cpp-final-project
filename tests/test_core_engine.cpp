@@ -79,6 +79,109 @@ std::string scalar(sqlite3* db,const char* sql) {
 }
 }
 namespace {
+void regression_antigravity() {
+    Temp temp;const auto root=temp.path/"synthetic";
+    const auto local=root/".gemini/antigravity/brain/local-uuid",orca=root/"orca/agy-sessions/hash/brain/orca-uuid";
+    const auto log=fs::path(".system_generated/logs/transcript.jsonl");
+    write(local/log,R"AG({"type":"SYSTEM_MESSAGE","content":"no user turn"}
+{"type":"USER_INPUT","step_index":1,"created_at":"2026-01-01T00:00:00Z","content":"<current_time>clock</current_time><craft_mode>mode</craft_mode></system-reminder><user_query>### **浏览器**测试</user_query>","media":[{"uri":"file:///C:/synthetic/test%20image.png"},{"uri":"https://example.invalid/image.png"}]}
+{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-01-01T00:00:01Z","content":"Synthetic answer","thinking":"excluded","tool_calls":[{"name":"write_file","args":{"Path":"/example/ok.md"}},{"name":"edit_file","args":{"Path":"/example/bad.md"}},{"name":"read_file","args":{"Path":"/example/in.md"}},{"name":"run_command","args":{"CommandLine":"echo /example/cmd.txt"}},{"name":"replace_file_content","args":{"TargetFile":"/example/running.md"}},{"name":"multi_replace_file_content","args":{"TargetFile":"/example/failed.md"}},{"name":"view_file","args":{"AbsolutePath":"/example/view.txt"}},{"name":"write_to_file","args":{"TargetFile":"/example/missing.md"}}]}
+{"type":"GENERIC","status":"DONE","error":"","content":"done"}
+{"type":"GENERIC","status":"ERROR","content":"Process exited with code 0"}
+{"type":"GENERIC","status":"DONE","error":null}
+{"type":"GENERIC","status":"DONE"}
+{"type":"GENERIC","status":"RUNNING","content":"Process exited with code 0"}
+{"type":"GENERIC","status":"DONE","error":"disk full"}
+{"type":"GENERIC","status":"DONE"}
+{"type":"SYSTEM_MESSAGE","content":"break matching"}
+{"type":"GENERIC","status":"DONE"}
+{"type":"USER_INPUT","step_index":15,"content":"Second question"}
+{"type":"PLANNER_RESPONSE","step_index":16,"content":"pending","tool_calls":[{"name":"write_to_file","args":{"TargetFile":"/example/later.txt"}}]}
+)AG");
+    write(local/"scratch/partial.txt","scratch");write(local/"artifacts/out.png","synthetic");write(local/"overview.md","report");
+    write(orca/log,R"AG({"type":"USER_INPUT","status":"DONE","content":"nested"}
+{"type":"PLANNER_RESPONSE","content":"</system-reminder> </user_query> </current_time> </craft_mode> </INSTRUCTIONS> INSTRUCTIONS CONTEXT_SUMMARY USER_REQUEST /foo /foo.txt /foo/bar> </foo/bar.txt> https://example.invalid/a/b.md?x=/not/a.txt"}
+{"type":"GENERIC","content":"</system-reminder> </INSTRUCTIONS> /user_query /current_time /craft_mode INSTRUCTIONS http://example.invalid/path/out.md"}
+)AG");
+    const auto discovered=discover_local_agents(root);
+    REQUIRE(discovered.size()==2);
+    for(const auto& d:discovered)REQUIRE(d.adapter_kind=="desktop_session"&&canonical_agent(d.name)=="Antigravity");
+    const auto sources=discover_sources(root);REQUIRE(sources.size()==2);
+    Store store(temp.path/"state/index.sqlite3");
+    // A v4 checkpoint at EOF with no parsed messages must not suppress v5 replay.
+    auto legacy=AdapterRegistry::instance().get("desktop_session").read(local);
+    legacy.source.parser_version=legacy.checkpoint.parser_version="agenttrace-parser-v4";
+    legacy.events.clear();legacy.sessions.clear();legacy.projects.clear();store.ingest(std::move(legacy));
+    REQUIRE(store.stats().turns==0&&store.stats().sessions==0);
+    for(const auto& source:sources){
+        REQUIRE(source.kind=="desktop_session");
+        const auto report=import_source(store,source.path,source.kind);
+        if(source.path==local)REQUIRE(report.rebuilt);
+    }
+    const auto upgraded=store.checkpoint((local/log).u8string());
+    REQUIRE(upgraded&&upgraded->parser_version=="agenttrace-parser-v5");
+    const auto agents=store.list_agents();REQUIRE(agents.size()==1&&agents[0].agent_name=="Antigravity"&&agents[0].session_count==2);
+    REQUIRE(store.timeline({},"Antigravity").size()==2&&store.timeline({},"Antigravity / Orca").size()==2);
+    const auto session=native(store,"local-uuid");const auto turns=store.list_session_turns(session.id);
+    REQUIRE(turns.size()==2&&turns.front().summary==u8"浏览器测试"&&turns.front().timestamp=="2026-01-01T00:00:00Z");
+    const auto events=store.events(session.id);REQUIRE(events.front().role=="system"&&events.front().turn_id.empty());
+    REQUIRE(store.turns(session.id)[0].assistant_text=="Synthetic answer");
+    REQUIRE(store.files(native(store,"orca-uuid").id).empty());
+    const auto inventory=store.files(session.id);
+    for(auto name:{"scratch/partial.txt","artifacts/out.png","overview.md"})
+        REQUIRE(std::any_of(inventory.begin(),inventory.end(),[&](const auto& f){return f.key==describe_file((local/name).u8string()).key;}));
+    auto expect=[&](const std::string& path,EvidenceState state){
+        const auto trace=store.trace(path);
+        REQUIRE(trace.size()==1&&trace[0].state==state);
+        return trace[0].call_id;
+    };
+    expect("C:/synthetic/test image.png",EvidenceState::Mentioned);
+    expect("/example/ok.md",EvidenceState::WriteSucceeded);expect("/example/bad.md",EvidenceState::WriteFailed);
+    expect("/example/in.md",EvidenceState::Read);expect("/example/cmd.txt",EvidenceState::Mentioned);
+    expect("/example/running.md",EvidenceState::UnknownResult);expect("/example/failed.md",EvidenceState::WriteFailed);
+    expect("/example/view.txt",EvidenceState::Read);expect("/example/missing.md",EvidenceState::UnknownResult);
+    const auto pending=expect("/example/later.txt",EvidenceState::UnknownResult);REQUIRE(!pending.empty());
+    REQUIRE(import_source(store,local,"desktop").unchanged);
+    write(local/log,R"({"type":"GENERIC","status":"DONE"})" "\n",true);import_source(store,local,"desktop");
+    REQUIRE(expect("/example/later.txt",EvidenceState::WriteSucceeded)==pending);
+    REQUIRE(store.turns(session.id).size()==2);
+    std::cout<<"PASS native Antigravity discovery, ordered tools, incremental result, media, inventory, XML and Markdown\n";
+}
+void regression_workspace_alias() {
+    using J=nlohmann::json;
+    Temp temp;const auto real=temp.path/"real_workspace",alias=temp.path/"WorkBuddy",source=temp.path/"source";
+    const auto db=temp.path/"state/index.sqlite3",moved=temp.path/"moved";
+    write(real/"date/foo.md","1234");TestJunction link(alias,real);REQUIRE(link.created);
+    const auto file=alias/"date/foo.md";
+    const auto log=source/"synthetic.jsonl";
+    write(log,J({{"role","user"},{"content","`"+file.u8string()+"` `"+(moved/"foo.md").u8string()+"` `"+(source/"inside.txt").u8string()+"`"}}).dump()+"\n");
+    Store store(db);import_source(store,log,"cli");
+    bool missing=false;
+    try{store.register_workspace_root(moved);}catch(const std::exception& e){missing=std::string(e.what())=="WORKSPACE_DIRECTORY_NOT_FOUND";}
+    REQUIRE(missing);
+    const auto suggestions=store.suggest_external_workspace_roots();
+    REQUIRE(store.list_workspace_roots().empty());
+#ifdef _WIN32
+    const auto key=describe_file(file.u8string()).key;
+    auto lookup=[&]{return store.files({},key).at(0);};
+    REQUIRE(lookup().existence==DiskExistence::Unknown);
+    REQUIRE(suggestions.size()==1&&suggestions[0].path==(real/"date").generic_u8string());
+    store.register_workspace_root(alias/"date");store.register_workspace_root(real/"date");
+    REQUIRE(store.list_workspace_roots().size()==1&&store.list_workspace_roots()[0]==real/"date");
+    REQUIRE(store.suggest_external_workspace_roots().empty());
+    REQUIRE(lookup().existence==DiskExistence::Exists&&lookup().logical_bytes==4);
+    store.remove_workspace_root(alias/"date");REQUIRE(lookup().existence==DiskExistence::Unknown);
+    store.register_workspace_root(real);REQUIRE(lookup().existence==DiskExistence::Exists);
+    auto direct=describe_file(file.u8string());refresh_existence(direct,{real});REQUIRE(direct.existence==DiskExistence::Exists);
+    TestJunction unsafe(real/"nested",source);REQUIRE(unsafe.created);
+    rejects([&]{store.register_workspace_root(alias/"nested");});
+    TestJunction chained(temp.path/"chained",alias);REQUIRE(chained.created);
+    rejects([&]{store.register_workspace_root(chained.path);});
+    std::cout<<"PASS fixed-drive NTFS workspace junction, real authorization, revocation and nested reparse rejection\n";
+#else
+    REQUIRE(suggestions.empty());rejects([&]{store.register_workspace_root(alias/"date");});
+#endif
+}
 void regression_agent_families() {
     // Schema-faithful synthetic data only: no real home/session tree is read.
     using J=nlohmann::json;
@@ -203,6 +306,8 @@ void regression_agent_families() {
 void test_core_adapters() {
     regression_adapters();
     regression_agent_families();
+    regression_antigravity();
+    regression_workspace_alias();
     regression_migrated_container();
     regression_partial_scan();
     regression_cancel_and_noise();
@@ -281,14 +386,14 @@ void regression_native_artifacts() {
     Temp temp;
     const auto db=temp.path/"state/index.sqlite3",root=temp.path/"logs",captures=temp.path/"external/Captures";
     const auto stream=root/".codex/sessions/rollout-one.jsonl";
-    const std::string win="C:/projects/3DGS/lhm++/unity_projects/lhm++_3dgs/Captures";
+    const std::string win="C:/synthetic/external/Captures";
     write(captures/"frame_001.png","synthetic");
     write(stream,R"LOG({"type":"session_meta","payload":{"id":"one","cwd":"C:/synthetic"}}
 {"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for demo\n<INSTRUCTIONS>noise</INSTRUCTIONS>"}]}}
 {"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>nothing</environment_context>\n渲染预览"}]}}
 {"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"patch","input":"*** Begin Patch\n*** Add File: first.md\n+hello\n*** Update File: second.md\n*** Move to: moved.md\n*** Delete File: old.md\n*** End Patch"}}
 {"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"patch","output":"Success. Updated the following files:\nA first.md"}}
-{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"shell","input":"python render.py --out C:\\projects\\3DGS\\lhm++\\unity_projects\\lhm++_3dgs\\Captures\\frame_001.png"}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"shell","input":"python render.py --out C:\\synthetic\\external\\Captures\\frame_001.png"}}
 {"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"shell","output":"Process exited with code 0\nC:/results/cache/only-output.mp4"}}
 {"type":"response_item","payload":{"type":"function_call","call_id":"f1","name":"write_file","arguments":"{\"path\":\"good.txt\"}"}}
 {"type":"response_item","payload":{"type":"function_call_output","call_id":"f1","output":"Process exited with code 0"}}
@@ -300,7 +405,7 @@ void regression_native_artifacts() {
 {"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"p2","output":"Error: invalid patch"}}
 {"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"f4","arguments":"{\"cmd\":\"render --out Captures/render.png\"}"}}
 {"type":"response_item","payload":{"type":"function_call_output","call_id":"f4","output":{"exit_code":1,"output":"C:/results/failed.mp4"}}}
-{"role":"assistant","content":"目录：C:\\projects\\3DGS\\lhm++\\unity_projects\\lhm++_3dgs\\Captures，另见 [文件](file:///C:/results/My%20File.pdf)"}
+{"role":"assistant","content":"目录：C:\\synthetic\\external\\Captures，另见 [文件](file:///C:/results/My%20File.pdf)"}
 {"role":"user","content":"<system-reminder data-id='1'>noise</system-reminder>\n核对本地目录"}
 )LOG");
     write(stream,J({{"role","assistant"},{"content","`"+captures.u8string()+"` `"+(captures/"frame_001.png").u8string()+"` `"+(captures/"missing.png").u8string()+"`"}}).dump()+"\n",true);
@@ -341,7 +446,7 @@ void regression_native_artifacts() {
         SearchQuery q;q.text=u8"渲染";q.agent_name="Codex CLI";REQUIRE(store.search(q).size()==2);
         q.project_id=one.project_id;REQUIRE(store.search(q).size()==1);q.agent_name="Claude Code";REQUIRE(store.search(q).empty());
         const auto suggestions=store.suggest_external_workspace_roots();
-        REQUIRE(std::any_of(suggestions.begin(),suggestions.end(),[&](const auto& d){return d.path==win;}));
+        for(const auto& d:suggestions)REQUIRE(normalize_path(d.path).domain==normalize_path(captures.u8string()).domain);
         REQUIRE(std::any_of(suggestions.begin(),suggestions.end(),[&](const auto& d){return d.path==captures.generic_u8string()&&d.frequency>=3;}));
         REQUIRE(store.list_workspace_roots().empty());
         const auto key=describe_file(captures.u8string()).key;store.tag(key,"final");

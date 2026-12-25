@@ -22,7 +22,6 @@ struct ReadOptions {
     std::optional<StreamCheckpoint> checkpoint;
     std::vector<SessionRecord> prior_sessions; // Streaming context; never inferred from unrelated logs.
 };
-inline constexpr const char* source_parser_version = "agenttrace-parser-v4";
 // Validate the root and every component before any filesystem dereference.
 std::filesystem::path validate_source_path(const std::filesystem::path&, const ReadOptions& = {});
 class ISourceAdapter {

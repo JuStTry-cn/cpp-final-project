@@ -1,4 +1,5 @@
 #include "agenttrace/evidence.hpp"
+#include "agenttrace/discovery.hpp"
 #include "agenttrace/core.hpp"
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -21,7 +22,7 @@ std::string basename_tool(std::string s) {
 }
 bool write_tool(const std::string& s) {
     static const std::set<std::string> names={"write_file","write_to_file","create_file","edit_file",
-        "replace_in_file","str_replace_editor","apply_patch","multiedit","notebookedit","edit","write","create"};
+        "replace_file_content","multi_replace_file_content","replace_in_file","str_replace_editor","apply_patch","multiedit","notebookedit","edit","write","create"};
     return names.count(basename_tool(s))!=0;
 }
 bool read_tool(const std::string& s) {
@@ -79,6 +80,10 @@ void scan_paths(std::string_view text,std::set<std::string>& out,bool tool) {
         if(token.empty()||token=="/"||token.size()>4096)return;
         auto p=uri_path(token);
         if(p.empty()||p.substr(0,2)=="//"||p.substr(0,2)=="\\\\"||p.find_first_of("\r\n\t<>|*")!=p.npos)return;
+        if(p[0]=='/') {
+            const auto sep=p.find('/',1);
+            if(sep==p.npos||p.find_first_not_of('/',sep)==p.npos)return;
+        }
         const auto dot=p.rfind('.'),slash=p.find_last_of("/\\");
         static const std::set<std::string> extensions={"md","cpp","hpp","h","c","txt","json","jsonl","py","csv","pdf","png","jpg","jpeg","webp","gif","mov","mp4","avi","exr","obj","ply","fbx","zip","docx","pptx","xlsx","html","js","ts"};
         const bool relative=dot!=p.npos&&dot>0&&(slash==p.npos||dot>slash+1)&&
@@ -96,7 +101,16 @@ void scan_paths(std::string_view text,std::set<std::string>& out,bool tool) {
         if(delimiter(text[i])){++i;continue;}
         if(punctuation(text.substr(i))){i+=3;continue;}
         while(i<text.size()&&!delimiter(text[i])&&!punctuation(text.substr(i)))++i;
-        consider(text.substr(start,i-start),false);
+        const auto token=text.substr(start,i-start);
+        if((start&&text[start-1]=='<')||(i<text.size()&&text[i]=='>'))continue;
+        // Skip the entire URL, including query/fragment tails separated by
+        // token punctuation. Only local file:/// URIs may produce evidence.
+        if(token.find("://")!=token.npos&&token.substr(0,8)!="file:///") {
+            while(i<text.size()&&static_cast<unsigned char>(text[i])>32&&
+                  std::string_view("\"'`<>()[]").find(text[i])==text.npos)++i;
+            continue;
+        }
+        consider(token,false);
     }
 }
 std::set<std::string> mentions(const std::string& text,bool tool=false) {
@@ -117,7 +131,7 @@ std::vector<std::string> call_paths(const EventRecord& e) {
     try {
         const auto args=tool_json(e.arguments);
         if(args.is_object()) {
-            for(const auto* key:{"path","file_path","notebook_path","filepath","filename","target_file","file"})
+            for(const auto* key:{"path","file_path","notebook_path","filepath","filename","target_file","file","Path","AbsolutePath","TargetFile"})
                 if(args.contains(key)&&args[key].is_string())targets.insert(args[key].get<std::string>());
             if(basename_tool(e.tool_name)=="apply_patch")for(const auto* key:{"patch","input"})
                 if(args.contains(key)&&args[key].is_string())patch=args[key].get<std::string>();
@@ -145,6 +159,11 @@ std::vector<std::string> call_paths(const EventRecord& e) {
 }
 int result_status(const EventRecord& e) {
     auto status=lower(e.status);
+    // The native envelope is authoritative even if the output quotes a
+    // successful command or contains a JSON object claiming success.
+    if(status=="agy:done")return 1;
+    if(status=="agy:error")return -1;
+    if(status=="agy:unknown")return 0;
     if(status=="error"||status=="failed"||status=="failure"||status=="cancelled"||status=="canceled")return -1;
     if(status=="anthropic:ok")return 1;
     try {
@@ -205,7 +224,7 @@ FileRecord describe_file(std::string_view original,const fs::path& base) {
     file.key=stable_id("file",std::to_string(int(file.domain))+"\n"+normalized.key);
     return file; // Lexical only: log paths never grant filesystem permission.
 }
-void refresh_existence(FileRecord& file,const std::vector<fs::path>& roots) {
+void refresh_existence(FileRecord& file,const std::vector<fs::path>& workspaces,const std::vector<fs::path>& sources) {
     file.authorized=false;file.is_directory=false;file.directory_files=0;file.count_truncated=false;
     file.exists_now=false;file.existence_known=false;file.existence=DiskExistence::Unknown;
 #ifdef _WIN32
@@ -213,11 +232,23 @@ void refresh_existence(FileRecord& file,const std::vector<fs::path>& roots) {
 #else
     if(file.domain!=PathDomain::posix)return;
 #endif
-    const auto path=fs::u8path(file.normalized_path);
-    bool authorized=false;
-    for(const auto& root:roots)try{if(path_within(path,root)){authorized=true;break;}}catch(const std::exception&){}
+    auto path=fs::u8path(file.normalized_path);
+    const auto covered=[](const fs::path& candidate,const std::vector<fs::path>& roots) {
+        for(const auto& root:roots)try{if(path_within(candidate,root))return true;}catch(const std::exception&){}
+        return false;
+    };
+    bool authorized=covered(path,sources)||covered(path,workspaces);
+#ifdef _WIN32
+    // Source authorization never enables alias lookup. Inspect only directory
+    // prefixes, and never status/open the leaf until its real root is granted.
+    if(!authorized&&!workspaces.empty())try {
+        path.make_preferred();
+        const auto real=resolve_workspace_directory(path.parent_path())/path.filename();
+        if(covered(real,workspaces)){path=real;authorized=true;}
+    }catch(const std::exception&){return;}
+#endif
     file.authorized=authorized;
-    if(!authorized)return; // No status/open, including for a path that happens to exist.
+    if(!authorized)return;
     try {
         validate_no_links(path,true);
         std::error_code error;const auto status=fs::symlink_status(path,error);
@@ -266,8 +297,8 @@ void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes,co
         }
         if(e.role=="user")last_input[key]=i;
         prior_role[key]=e.role;
-        const bool context_only=e.role=="user"&&!e.text.empty()&&clean_display_text(e.text).empty();
-        if(e.role=="user"&&!mirrored_input&&!pending_context.count(key)&&!(e.status=="native:continuation"&&current.count(key))) {
+        const bool context_only=e.role=="user"&&e.status!="agy:user"&&!e.text.empty()&&clean_display_text(e.text).empty();
+        if(e.role=="user"&&!mirrored_input&&(e.status=="agy:user"||!pending_context.count(key))&&!(e.status=="native:continuation"&&current.count(key))) {
             TurnRecord t; t.session_id=e.session_id;t.branch=e.branch;t.ordinal=++ordinals[key];
             t.id=stable_id("turn",e.session_id+"\n"+e.branch+"\n"+e.id);t.timestamp=e.timestamp;
             current[key]=b.turns.size();b.turns.push_back(std::move(t));
@@ -299,11 +330,13 @@ void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes,co
     auto add=[&](const EventRecord& e,const std::string& path,EvidenceState state,bool candidate,const std::string& reason,bool infer_folder=true) {
         check_scan_stop(stop_flag);
         try {
-            if(path.empty()||path.size()>4096)return;
+            if(path.empty()||path.size()>4096||path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789")==path.npos)return;
             auto f=describe_file(uri_path(path),e.cwd.empty()?bases[e.session_id]:fs::u8path(e.cwd));
-            if(!files.count(f.key)){refresh_existence(f,b.existence_roots);files[f.key]=f;}
+            if(f.domain==PathDomain::posix&&f.normalized_path.find('/',1)==std::string::npos&&e.role!="tool_call")return;
+            if(!files.count(f.key)){refresh_existence(f,{},b.existence_roots);files[f.key]=f;}
             const auto slash=f.normalized_path.rfind('/');
-            if(infer_folder&&slash>3&&slash!=std::string::npos&&f.normalized_path.find('.',slash+1)!=std::string::npos&&e.role!="user"&&state!=EvidenceState::WriteFailed) {
+            if(infer_folder&&slash>3&&slash!=std::string::npos&&
+               (f.domain!=PathDomain::posix||f.normalized_path.find('/',1)<slash)&&f.normalized_path.find('.',slash+1)!=std::string::npos&&e.role!="user"&&state!=EvidenceState::WriteFailed) {
                 auto& folder=folders[{e.session_id,f.normalized_path.substr(0,slash)}];
                 if(!folder.event){folder.event=&e;folder.first=f.key;}
                 else if(folder.first!=f.key)folder.multiple=true;
@@ -342,6 +375,10 @@ void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes,co
                 // Shell success and arbitrary MCP results do not establish what was written.
                 for(const auto& p:mentions(e.arguments,true))add(e,p,EvidenceState::Mentioned,false,u8"工具参数提及，未确认写入");
             }
+        } else if(e.role=="attachment") {
+            const auto path=uri_path(e.text);
+            if(drive_path(path)||(path.size()>1&&path[0]=='/'&&path[1]!='/'))
+                add(e,path,EvidenceState::Mentioned,false,u8"用户附件",false);
         } else if(e.role=="user"||e.role=="assistant"||e.role=="tool") {
             const bool final=e.role=="assistant"&&!e.turn_id.empty()&&last_assistant[e.turn_id]==i;
             for(const auto& p:mentions(e.role=="user"?clean_display_text(e.text):e.text,e.role=="tool"))

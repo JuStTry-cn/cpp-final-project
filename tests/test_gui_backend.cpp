@@ -38,6 +38,9 @@ void test_gui_backend(){
         for(int i=0;i<11;++i)write(folder/("summary-"+std::to_string(i)+".json"),
             R"({"record":{"identity":{},"rows":{"title":{"val":"summary"}}}})");
         RealGuiBackend backend(base/"diagnostics-state");
+        const auto missing=backend.update_workspace_roots({(base/"moved-project").u8string()},{});
+        check(!missing.ok&&missing.details.size()==1&&missing.details[0].code=="WORKSPACE_DIRECTORY_NOT_FOUND"&&
+              missing.details[0].text.find(u8"目录当前不存在（可能已删除或移动）")!=std::string::npos,"friendly missing workspace diagnosis");
         const auto result=backend.add_authorized_directory(folder.u8string());
         check(result.ok&&result.errors==0&&result.imported==11,"skips and summaries are informational");
         check(result.message.find(u8"已跳过 Zstd 压缩日志 ×18")!=std::string::npos&&
@@ -368,14 +371,28 @@ void test_gui_backend(){
         R"({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"矩阵候选合成"}]}})" "\n");
     write(home/".workbuddy/expert-history.json","synthetic invalid: must not read until selected");
     write(home/".qoder/storage/opaque.json","synthetic unsupported opaque container");
+    fs::create_directories(home/".gemini/antigravity/brain");
     fs::create_directories(roaming/"orca/agy-sessions");
     fs::create_directories(roaming/"Code/User/globalStorage/saoudrizwan.claude-dev/tasks");
     AgentProbeRoots profiles{home,roaming,base/"synthetic-local"};
     {
+        const auto row=R"({"type":"USER_INPUT","content":"<user_query>### **浏览器**操作员</user_query>"})" "\n";
+        write(home/".gemini/antigravity/brain/a/.system_generated/logs/transcript.jsonl",row);
+        write(roaming/"orca/agy-sessions/hash/brain/b/.system_generated/logs/transcript.jsonl",row);
+        RealGuiBackend backend(base/"agy-state",{},profiles);
+        backend.probe_agent_directories();
+        check(backend.scan_agent_candidates({"antigravity","orca"}).ok,"scan both Antigravity profiles");
+        const auto agents=backend.list_agents();
+        check(agents.size()==1&&agents.front().name=="Antigravity"&&agents.front().session_count==2,"single Antigravity sidebar group");
+        SearchFilters filter;filter.agent_name="Antigravity";
+        const auto view=backend.search(filter);
+        check(view.ok&&view.sessions.size()==2&&view.sessions.front().title==u8"浏览器操作员","clean native Antigravity cards");
+    }
+    {
         RealGuiBackend backend(probe_state,{},profiles);
         check(backend.list_sources().empty(),"candidate backend startup never scans");
         check(!backend.scan_agent_candidates({"claude"}).ok,"probe must precede candidate authorization");
-        const auto candidates=backend.probe_agent_directories();check(candidates.size()==11,"all standard families and Qoder app-data paths represented");
+        const auto candidates=backend.probe_agent_directories();check(candidates.size()==12,"all standard families and Qoder app-data paths represented");
         check(std::none_of(candidates.begin(),candidates.end(),[](const auto& c){return c.selected;}),"all candidates default unchecked");
         const auto find=[&](const char* id)->const AgentDirectoryCandidate& {
             const auto it=std::find_if(candidates.begin(),candidates.end(),[&](const auto& c){return c.id==id;});
@@ -383,6 +400,8 @@ void test_gui_backend(){
         };
         check(find("claude").existence==DiskExistence::exists&&find("codebuddy").existence==DiskExistence::missing,"candidate existence metadata");
         check(find("dsh").adapter_kind=="dsh_session"&&find("orca").adapter_kind=="desktop_session","candidate adapter labels");
+        check(find("antigravity").name==u8"Antigravity (本地 .gemini)"&&find("antigravity").adapter_kind=="desktop_session"&&
+              find("antigravity").existence==DiskExistence::exists&&find("orca").name=="Antigravity (Orca)","both Antigravity candidates");
         const auto probed_claude=fs::u8path(find("claude").path),expected_claude=home/".claude/projects";
         check(agenttrace::path_within(probed_claude,expected_claude)&&agenttrace::path_within(expected_claude,probed_claude),"injected profile path");
         check(backend.list_sources().empty()&&backend.total_logical_bytes()==0,"probe must not read transcripts");

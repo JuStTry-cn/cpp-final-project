@@ -6,7 +6,8 @@ std::string canonical_agent(std::string_view name) {
     if(name=="Codex CLI (archive)" || name=="Codex")return "Codex CLI";
     if(name=="DeepSeek Harness (summary)")return "DeepSeek Harness";
     if(name=="Cline")return "VS Code Cline";
-    if(name=="Antigravity"||name=="Orca")return "Antigravity / Orca";
+    if(name=="Antigravity / Orca"||name=="Orca"||name=="Antigravity (Orca)"||name==u8"Antigravity (本地 .gemini)")
+        return "Antigravity";
     if(name=="cli_jsonl"||name.empty())return u8"其他 CLI";
     return std::string(name);
 }
@@ -16,11 +17,38 @@ std::string_view trim(std::string_view text) {
     if(first==text.npos)return {};
     return text.substr(first,text.find_last_not_of(" \t\r\n")-first+1);
 }
+// Discard known metadata blocks but keep the contents of the user_query wrapper.
+// A single forward pass also handles adjacent tags and inline closing markers.
+std::string strip_query_wrappers(std::string_view text) {
+    std::string out;
+    while(!text.empty()) {
+        const auto pos=text.find('<');
+        out.append(text.substr(0,pos));
+        if(pos==text.npos)break;
+        text.remove_prefix(pos);
+        bool skipped=false;
+        for(std::string_view marker:{"<user_query>","</user_query>","</system-reminder>","</current_time>","</craft_mode>"}) {
+            if(text.substr(0,marker.size())!=marker)continue;
+            text.remove_prefix(marker.size());skipped=true;break;
+        }
+        if(skipped)continue;
+        for(std::string_view tag:{"current_time","craft_mode","system-reminder"}) {
+            if(text.substr(1,tag.size())!=tag||text.size()<=tag.size()+1||std::string_view(" >\t").find(text[tag.size()+1])==text.npos)continue;
+            const auto close="</"+std::string(tag)+">";
+            const auto end=text.find(close);
+            if(end==text.npos)return out;
+            text.remove_prefix(end+close.size());skipped=true;break;
+        }
+        if(!skipped){out+='<';text.remove_prefix(1);}
+    }
+    return out;
 }
-// Strip only recognizable wrappers at line boundaries. Never mutate indexed text.
+}
+// Never mutate indexed text.
 std::string clean_display_text(std::string_view raw) {
     std::string out;
-    auto remaining=trim(raw);
+    const auto unwrapped=strip_query_wrappers(raw);
+    auto remaining=trim(unwrapped);
     while(!remaining.empty()) {
         const auto end=remaining.find('\n');
         auto line=trim(remaining.substr(0,end));
@@ -37,7 +65,7 @@ std::string clean_display_text(std::string_view raw) {
             remaining=trim(remaining.substr(request+14));continue;
         }
         bool removed=false;
-        if(!line.empty()&&line.front()=='<')for(const std::string tag:{"INSTRUCTIONS","environment_context","system-reminder","user_info","CONTEXT_SUMMARY"}) {
+        if(!line.empty()&&line.front()=='<')for(const std::string tag:{"INSTRUCTIONS","environment_context","user_info","CONTEXT_SUMMARY"}) {
             if(line.rfind("<"+tag,0)!=0||line.size()<=tag.size()+1||std::string_view(" >\t").find(line[tag.size()+1])==line.npos)continue;
             const auto close="</"+tag+">";
             const auto at=remaining.find(close);
@@ -52,6 +80,14 @@ std::string clean_display_text(std::string_view raw) {
 std::string extract_user_intent(std::string_view raw,std::size_t characters) {
     auto text=clean_display_text(raw);
     auto line=trim(std::string_view(text).substr(0,text.find_first_of("\r\n")));
+    std::string title;
+    for(std::size_t i=0;i<line.size();) {
+        if(line.substr(i,2)=="**")i+=2;
+        else title+=line[i++];
+    }
+    line=trim(title);
+    const auto marks=line.find_first_not_of('#');
+    if(marks>0&&marks<=6&&marks<line.size()&&(line[marks]==' '||line[marks]=='\t'))line=trim(line.substr(marks));
     std::size_t count=0;
     for(std::size_t i=0;i<line.size();++i)
         if((static_cast<unsigned char>(line[i])&0xc0)!=0x80 && ++count>characters)

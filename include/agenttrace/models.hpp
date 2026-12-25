@@ -8,6 +8,8 @@
 #include <vector>
 
 namespace agenttrace {
+inline constexpr const char* source_parser_version = "agenttrace-parser-v5";
+
 using RecordId = std::string;
 std::string canonical_agent(std::string_view name);
 std::string clean_display_text(std::string_view raw);
