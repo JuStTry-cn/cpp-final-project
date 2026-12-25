@@ -229,7 +229,7 @@ struct Ui {
         if (ImGui::GetCurrentContext()) ImGui::DestroyContext();
     }
 };
-int run(HWND window, bool smoke, bool force_warp, bool demo, bool diagnostics, const std::filesystem::path& state,
+int run(HWND window, bool smoke, bool force_warp, bool demo, bool diagnostics, bool compact, const std::filesystem::path& state,
         const std::string& initial_theme,const std::filesystem::path& dump) {
     std::unique_ptr<agenttrace::gui::IGuiBackend> backend;
     if (demo) backend = std::make_unique<agenttrace::gui::MockGuiBackend>();
@@ -285,7 +285,7 @@ int run(HWND window, bool smoke, bool force_warp, bool demo, bool diagnostics, c
         ImGui_ImplDX11_NewFrame(); ImGui_ImplWin32_NewFrame();
         if (diagnostics) {
             if (!panels.prepare_diagnostic_smoke(smoke_frame)) return 30+smoke_frame;
-            if (smoke_frame==21) return 0;
+            if (smoke_frame==30) return 0;
         }
         ImGui::NewFrame();
         workspace(panels, window);
@@ -297,7 +297,7 @@ int run(HWND window, bool smoke, bool force_warp, bool demo, bool diagnostics, c
         graphics.context->OMSetRenderTargets(1, graphics.view.GetAddressOf(), nullptr);
         graphics.context->ClearRenderTargetView(graphics.view.Get(), clear);
         ImGui_ImplDX11_RenderDrawData(draw);
-        if (smoke && (!diagnostics || smoke_frame==3) && !graphics.has_content(dump)) return 19;
+        if (smoke && (!diagnostics || smoke_frame==(compact?24:3)) && !graphics.has_content(dump)) return 19;
         const HRESULT hr = graphics.swap->Present(1, 0);
         if (FAILED(hr) || FAILED(graphics.device->GetDeviceRemovedReason())) return 17;
         if (diagnostics) { ++smoke_frame; continue; }
@@ -379,7 +379,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
     int result = 18;
     std::string detail;
-    try { result = run(window, smoke, warp, demo, diagnostics, state,initial_theme,dump); }
+    try { result = run(window, smoke, warp, demo, diagnostics, compact, state,initial_theme,dump); }
     catch (const std::exception& e) { result = 20; detail = e.what(); }
     catch (...) { result = 20; }
     DestroyWindow(window);

@@ -25,6 +25,8 @@ struct SessionFile {
     bool candidate_deliverable = false;
     std::string tag;
 };
+// Lexical check for UI affordances; never touches the filesystem or grants access.
+bool eligible_workspace_path(std::string_view path);
 struct WorkspaceSuggestion { std::string path; std::uint64_t frequency; };
 struct IngestResult { ImportReport report; std::exception_ptr error; };
 class Store final {
@@ -46,9 +48,12 @@ public:
     std::vector<SessionFile> list_session_files(std::string_view session_id) const;
     std::vector<TurnSummary> list_session_turns(std::string_view session_id) const;
     void register_workspace_root(const std::filesystem::path& path);
+    // For a user-selected evidence path only. Returns the verified directory.
+    std::filesystem::path register_workspace_for_path(const std::filesystem::path& path);
     void remove_workspace_root(const std::filesystem::path& path);
     std::vector<std::filesystem::path> list_workspace_roots() const;
-    std::vector<WorkspaceSuggestion> suggest_external_workspace_roots(std::size_t limit = 50) const;
+    std::vector<WorkspaceSuggestion> suggest_external_workspace_roots(std::size_t limit = 64,
+        const std::atomic<bool>* stop_flag = nullptr) const;
     void register_authorized_source_root(const std::filesystem::path& path);
     std::optional<StreamCheckpoint> checkpoint(std::string_view source_path, std::string_view source_id = {},
                                                 std::string_view parser_version = source_parser_version) const;

@@ -333,6 +333,7 @@ struct FileEvidence {
     std::string display_name;
     std::string project_id;
     std::string disk_state;
+    bool authorized=false;
     DiskExistence existence = DiskExistence::unknown;
     ManualTag tag = ManualTag::none;
     std::vector<EvidenceEvent> timeline;
@@ -455,7 +456,10 @@ public:
     virtual std::vector<ProjectSummary> list_projects() = 0;
     virtual std::vector<AgentGroup> list_agents() = 0;
     virtual std::vector<std::string> list_workspace_roots() {return {};}
-    virtual std::vector<WorkspaceChoice> suggest_external_workspace_roots() {return {};}
+    virtual std::vector<WorkspaceChoice> suggest_external_workspace_roots(const GuiScanControl& = {}) = 0;
+    virtual ActionResult authorize_workspace_for_path(std::string_view) = 0;
+    virtual bool auto_authorize_workspaces() const = 0;
+    virtual ActionResult set_auto_authorize_workspaces(bool, const GuiScanControl& = {}) = 0;
     virtual ActionResult update_workspace_roots(const std::vector<std::string>&,const std::vector<std::string>&,const GuiScanControl&) {
         return {false,u8"演示模式不访问磁盘"};
     }
@@ -539,6 +543,37 @@ public:
         theme_mode_=std::string(mode);
     }
     MockGuiBackend() { seed_demo_data(); }
+    bool auto_authorize_workspaces() const override {return auto_workspaces_;}
+    std::vector<std::string> list_workspace_roots() override {return workspaces_;}
+    std::vector<WorkspaceChoice> suggest_external_workspace_roots(const GuiScanControl& = {}) override {
+        std::vector<WorkspaceChoice> out;
+        for(const auto& f:files_)if(f.existence==DiskExistence::unknown)
+            out.push_back({demo_parent(f.path),f.events.size(),false});
+        return out;
+    }
+    ActionResult update_workspace_roots(const std::vector<std::string>& add,const std::vector<std::string>& remove,
+                                        const GuiScanControl& control = {}) override {
+        if(scan_stopped(control.stop_flag))return {true,u8"已取消授权",{},0,0,true};
+        for(const auto& root:add) {
+            if(std::none_of(files_.begin(),files_.end(),[&](const auto& f){return demo_parent(f.path)==root;}))
+                return {false,u8"演示模式仅支持示例目录"};
+        }
+        for(const auto& root:add)if(std::find(workspaces_.begin(),workspaces_.end(),root)==workspaces_.end())workspaces_.push_back(root);
+        for(const auto& root:remove)workspaces_.erase(std::remove(workspaces_.begin(),workspaces_.end(),root),workspaces_.end());
+        for(auto& f:files_)if(f.needs_workspace)
+            f.existence=std::find(workspaces_.begin(),workspaces_.end(),demo_parent(f.path))!=workspaces_.end()?
+                DiskExistence::exists:DiskExistence::unknown;
+        return {true,u8"工作区授权已更新（演示）",{},add.size()+remove.size()};
+    }
+    ActionResult authorize_workspace_for_path(std::string_view path) override {
+        return update_workspace_roots({demo_parent(path)},{});
+    }
+    ActionResult set_auto_authorize_workspaces(bool enabled,const GuiScanControl& control = {}) override {
+        auto_workspaces_=enabled;
+        std::vector<std::string> add;
+        if(enabled)for(const auto& choice:suggest_external_workspace_roots())add.push_back(choice.path);
+        return update_workspace_roots(add,{},control);
+    }
 
     std::string backend_label() const override { return u8"演示数据 / MockGuiBackend"; }
     bool read_only_guard() const override { return true; }
@@ -591,7 +626,8 @@ public:
         return result;
     }
 
-    ActionResult rebuild_index(const GuiScanControl& = {}) override {
+    ActionResult rebuild_index(const GuiScanControl& control = {}) override {
+        if(auto_workspaces_)set_auto_authorize_workspaces(true,control);
         std::size_t turns = 0;
         for (const auto& session : sessions_) turns += session.turns.size();
         ActionResult result;
@@ -746,7 +782,7 @@ public:
                 for(const auto& file:files_) {
                     if(std::none_of(file.events.begin(),file.events.end(),[&](const auto& e){return std::any_of(session.turns.begin(),session.turns.end(),[&](const auto& t){return t.turn_id==e.turn_id;});}))continue;
                     auto summary_file=make_file_summary(file);
-                    summary_file.directory=file.display_name=="Captures";summary_file.authorized=true;
+                    summary_file.directory=file.display_name=="Captures";
                     summary_file.size_label=file.size_text;
                     summary_file.candidate=std::any_of(session.artifacts.begin(),session.artifacts.end(),[&](const auto& a){return a.file_key==file.file_key;});
                     detail.files.push_back(std::move(summary_file));
@@ -790,6 +826,7 @@ public:
         evidence.display_name = file->display_name;
         evidence.project_id = file->project_id;
         evidence.existence = file->existence;
+        evidence.authorized = file->existence!=DiskExistence::unknown;
         evidence.disk_state = disk_state_text(*file);
         evidence.tag = file->tag;
         evidence.timeline = file->events;
@@ -1185,6 +1222,9 @@ public:
     }
 
 private:
+    bool auto_workspaces_=false;
+    std::vector<std::string> workspaces_;
+    static std::string demo_parent(std::string_view path) {return std::string(path.substr(0,path.find_last_of("/\\")));}
     std::string theme_mode_="dark";
     struct MockTurn {
         std::string turn_id;
@@ -1211,6 +1251,7 @@ private:
         std::string last_activity;
         std::string sample_turn_id;
         DiskExistence existence = DiskExistence::unknown;
+        bool needs_workspace=false;
         ManualTag tag = ManualTag::none;
         std::vector<EvidenceEvent> events;
     };
@@ -1578,6 +1619,7 @@ private:
         summary.sample_turn_id = file.sample_turn_id;
         summary.last_activity = file.last_activity;
         summary.existence = file.existence;
+        summary.authorized = file.existence!=DiskExistence::unknown;
         summary.tag = file.tag;
         summary.event_count = file.events.size();
         std::vector<std::string> agents;
@@ -1801,6 +1843,7 @@ inline void MockGuiBackend::seed_demo_data() {
         file.project_id = project_id;
         file.project_name = project_name;
         file.existence = existence;
+        file.needs_workspace = existence==DiskExistence::unknown;
         file.size_text = size_text;
         file.last_activity = last_activity;
         file.sample_turn_id = sample_turn_id;

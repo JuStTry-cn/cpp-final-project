@@ -289,7 +289,7 @@ FileRecord describe_file(std::string_view original,const fs::path& base) {
     file.key=stable_id("file",std::to_string(int(file.domain))+"\n"+normalized.key);
     return file; // Lexical only: log paths never grant filesystem permission.
 }
-void refresh_existence(FileRecord& file,const std::vector<fs::path>& workspaces,const std::vector<fs::path>& sources) {
+void refresh_existence(FileRecord& file,const std::vector<fs::path>& workspaces,const std::vector<fs::path>& sources,[[maybe_unused]] bool known_directory_alias) {
     file.authorized=false;file.is_directory=false;file.directory_files=0;file.count_truncated=false;
     file.exists_now=false;file.existence_known=false;file.existence=DiskExistence::Unknown;
 #ifdef _WIN32
@@ -308,7 +308,10 @@ void refresh_existence(FileRecord& file,const std::vector<fs::path>& workspaces,
     // prefixes, and never status/open the leaf until its real root is granted.
     if(!authorized&&!workspaces.empty())try {
         path.make_preferred();
-        const auto real=resolve_workspace_directory(path.parent_path())/path.filename();
+        // If the user authorized the junction itself, revalidate its actual
+        // target here too. A hint alone can never satisfy the coverage check.
+        const auto real=known_directory_alias?resolve_workspace_directory(path):
+            resolve_workspace_directory(path.parent_path())/path.filename();
         if(covered(real,workspaces)){path=real;authorized=true;}
     }catch(const std::exception&){return;}
 #endif

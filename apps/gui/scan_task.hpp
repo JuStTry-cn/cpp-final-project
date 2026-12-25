@@ -4,11 +4,17 @@
 #include <thread>
 
 namespace agenttrace::gui {
-enum class ScanKind { directory, import_path, candidates, rescan, probe, custom_probe, workspace };
+enum class ScanKind { directory, import_path, candidates, rescan, probe, custom_probe,
+                      workspace, workspace_choices, workspace_path, workspace_auto };
+inline bool workspace_refresh(ScanKind kind) {
+    return kind==ScanKind::workspace||kind==ScanKind::workspace_path||kind==ScanKind::workspace_auto;
+}
 struct ScanRequest {
     ScanKind kind;
     std::string path{};
     std::vector<std::string> ids{}, removed{};
+    bool enable_auto=false;
+    std::string turn_id{},file_key{},file_turn_id{};
 };
 struct ScanSnapshot {
     std::size_t current = 1, total = 1, processed = 0, sessions = 0;
@@ -22,12 +28,17 @@ struct ScanView {
     std::uintmax_t logical_bytes = 0;
     SearchResults results;
     std::string project_id;
+    std::optional<TurnDetail> turn;
+    std::optional<FileEvidence> evidence;
 };
 struct ScanOutput {
     ScanKind kind = ScanKind::rescan;
     ActionResult result;
     std::optional<ScanView> view;
     std::vector<AgentDirectoryCandidate> candidates;
+    std::vector<std::string> workspaces;
+    std::vector<WorkspaceChoice> suggestions;
+    bool auto_workspaces=false;
 };
 
 // The UI thread owns start/poll/shutdown. While joinable, only the worker may
@@ -94,6 +105,19 @@ public:
                     backend.probe_custom_directory(request.path,control);
                 output.result.ok=true;output.result.cancelled=stopping();
                 return;
+            case ScanKind::workspace_choices:
+                output.auto_workspaces=backend.auto_authorize_workspaces();
+                output.workspaces=backend.list_workspace_roots();
+                output.suggestions=backend.suggest_external_workspace_roots(control);
+                output.result.ok=true;output.result.cancelled=stopping();
+                return;
+            case ScanKind::workspace_auto:
+                output.result=backend.set_auto_authorize_workspaces(request.enable_auto,control);
+                output.auto_workspaces=backend.auto_authorize_workspaces();
+                if(!request.enable_auto)return; // preference only; keep the user's in-progress selections
+                break;
+            case ScanKind::workspace_path:
+                output.result=backend.authorize_workspace_for_path(request.path);break;
             case ScanKind::workspace: output.result=backend.update_workspace_roots(request.ids,request.removed,control);break;
             case ScanKind::directory: output.result=backend.add_authorized_directory(request.path,control);break;
             case ScanKind::import_path: output.result=backend.import_path(request.path,control);break;
@@ -119,6 +143,8 @@ public:
                 filters.project_id.clear();
             view.project_id=filters.project_id;
             view.results=backend.search(filters);
+            if(!closing_&&!request.turn_id.empty())view.turn=backend.load_turn(request.turn_id);
+            if(!closing_&&!request.file_key.empty())view.evidence=backend.load_file_evidence(request.file_key,request.file_turn_id);
             output.view=std::move(view);
         });
     }

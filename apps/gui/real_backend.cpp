@@ -149,6 +149,7 @@ struct RealGuiBackend::Impl {
     std::map<std::string, agenttrace::ExportPreview> exports;
     std::map<std::string, rr::SyncPlan> plans, restores;
     RuleSyncStatus status;
+    bool auto_workspaces=false;
     std::string theme="dark";
     std::optional<AgentProbeRoots> probe_roots;
     std::map<std::string,AgentDirectoryCandidate> probed;
@@ -160,7 +161,7 @@ struct RealGuiBackend::Impl {
     void invalidate() { plans.clear(); restores.clear(); status.stage = RuleSyncStage::idle; }
     void persist() {
         J j = {{"schema", 1}, {"authorized", J::array()}, {"inputs", J::array()}, {"rule_roots", J::array()}, {"snippets", J::array()},
-               {"last_batch_id", status.last_batch_id},{"theme",theme}};
+               {"last_batch_id", status.last_batch_id},{"theme",theme},{"auto_authorize_workspaces",auto_workspaces}};
         for (const auto& p : authorized) j["authorized"].push_back(p.u8string());
         for (const auto& p : rescan_paths) j["inputs"].push_back(p.u8string());
         for (const auto& item : rule_roots) j["rule_roots"].push_back({{"path", item.first.u8string()}, {"global", item.second == RuleScope::global}});
@@ -320,6 +321,7 @@ RealGuiBackend::RealGuiBackend(fs::path state, ProtectedRoots roots, std::option
     if (fs::exists(fs::symlink_status(config))) {
         const auto j = J::parse(rr::read_state_document(impl_->state, "ui-settings.json"));
         if (j.at("schema") != 1) throw std::runtime_error("UI_SETTINGS_SCHEMA_MISMATCH");
+        impl_->auto_workspaces=j.contains("auto_authorize_workspaces")&&j["auto_authorize_workspaces"]==true;
         if(j.contains("theme")&&j["theme"].is_string()&&(j["theme"]=="dark"||j["theme"]=="light"))impl_->theme=j["theme"];
         for (const auto& p : j.at("authorized")) {
             auto root = fs::u8path(p.get<std::string>());validate_no_links(root,true);
@@ -402,26 +404,73 @@ std::vector<std::string> RealGuiBackend::list_workspace_roots() {
     for(const auto& p:impl_->store->list_workspace_roots())paths.push_back(p.u8string());
     return paths;
 }
-std::vector<WorkspaceChoice> RealGuiBackend::suggest_external_workspace_roots() {
+std::vector<WorkspaceChoice> RealGuiBackend::suggest_external_workspace_roots(const GuiScanControl& control) {
     std::vector<WorkspaceChoice> out;
-    for(const auto& item:impl_->store->suggest_external_workspace_roots())out.push_back({item.path,item.frequency,false});
+    for(const auto& item:impl_->store->suggest_external_workspace_roots(64,control.stop_flag))out.push_back({item.path,item.frequency,false});
     return out;
+}
+ActionResult RealGuiBackend::authorize_workspace_for_path(std::string_view path) {
+    try {
+        const auto directory=impl_->store->register_workspace_for_path(fs::u8path(path));
+        impl_->invalidate();
+        return {true,u8"已只读授权目录："+directory.u8string(),{},1};
+    } catch(const std::exception& e) {
+        if(std::string_view(e.what())=="WORKSPACE_DIRECTORY_NOT_FOUND")return {true,u8"所在目录已删除或移动，已跳过"};
+        return {false,error_text(e)};
+    }
 }
 ActionResult RealGuiBackend::update_workspace_roots(const std::vector<std::string>& add,const std::vector<std::string>& remove,const GuiScanControl& control) {
     ScanSummary changes;
+    std::size_t missing=0,removed=0,current=0;
     impl_->invalidate();
+    if(control.session_count)control.session_count(0);
     const auto change=[&](const std::string& raw,bool grant){
+        if(control.progress)control.progress(++current,add.size()+remove.size(),0,u8"更新只读工作区");
         if(scan_stopped(control.stop_flag)){changes.result.cancelled=true;return;}
         try {
             if(grant)impl_->store->register_workspace_root(fs::u8path(raw));
-            else impl_->store->remove_workspace_root(fs::u8path(raw));
+            else {impl_->store->remove_workspace_root(fs::u8path(raw));++removed;}
             ++changes.result.imported;
-        }catch(const std::exception& e){changes.add({raw,error_text(e),0,true});}
+        }catch(const std::exception& e){
+            if(grant&&std::string_view(e.what())=="WORKSPACE_DIRECTORY_NOT_FOUND")++missing;
+            else changes.add({raw,error_text(e),0,true});
+        }
     };
-    for(const auto& raw:add)change(raw,true);
-    for(const auto& raw:remove)change(raw,false);
+    for(const auto& raw:add){if(changes.result.cancelled)break;change(raw,true);}
+    for(const auto& raw:remove){if(changes.result.cancelled)break;change(raw,false);}
     auto result=changes.finish();
-    result.message=u8"工作区授权已更新："+std::to_string(result.imported)+u8" 项，失败 "+std::to_string(result.errors)+u8" 项";
+    result.message=(result.cancelled?u8"已取消，已授权 ":u8"已授权 ")+std::to_string(result.imported-removed)+u8" 项";
+    if(removed)result.message+=u8"，已移除 "+std::to_string(removed)+u8" 项";
+    if(missing)result.message+=u8"，跳过 "+std::to_string(missing)+u8" 项磁盘上已不存在的历史目录";
+    if(result.errors)result.message+=u8"，失败 "+std::to_string(result.errors)+u8" 项";
+    return result;
+}
+bool RealGuiBackend::auto_authorize_workspaces() const {return impl_->auto_workspaces;}
+ActionResult RealGuiBackend::sync_workspaces(const GuiScanControl& control) {
+    if(control.progress)control.progress(1,1,0,u8"查找本地项目目录");
+    std::vector<std::string> add;
+    for(auto& choice:suggest_external_workspace_roots(control))add.push_back(std::move(choice.path));
+    if(scan_stopped(control.stop_flag))return {true,u8"已取消授权",{},0,0,true};
+    return update_workspace_roots(add,{},control);
+}
+ActionResult RealGuiBackend::set_auto_authorize_workspaces(bool enabled,const GuiScanControl& control) {
+    const bool previous=impl_->auto_workspaces;
+    impl_->auto_workspaces=enabled;
+    try {impl_->persist();}catch(const std::exception& e){impl_->auto_workspaces=previous;return {false,error_text(e)};}
+    if(!enabled)return {true,u8"已关闭自动授权，已有工作区保留"};
+    auto result=sync_workspaces(control);
+    result.message=u8"已开启自动只读授权 · "+result.message;
+    return result;
+}
+ActionResult RealGuiBackend::after_scan(ActionResult result,const GuiScanControl& control) {
+    if(!impl_->auto_workspaces||result.cancelled||scan_stopped(control.stop_flag))return result;
+    const auto sync=sync_workspaces(control);
+    // Directory counts must never inflate the number of imported sessions.
+    result.cancelled|=sync.cancelled;
+    result.ok&=sync.ok;
+    result.errors+=sync.errors;
+    result.details.insert(result.details.end(),sync.details.begin(),sync.details.end());
+    if(sync.imported||sync.cancelled||sync.errors)result.message+=u8" · "+sync.message;
     return result;
 }
 std::vector<ProjectSummary> RealGuiBackend::list_projects() {
@@ -436,7 +485,7 @@ std::vector<ProjectSummary> RealGuiBackend::list_projects() {
     return out;
 }
 ActionResult RealGuiBackend::add_authorized_directory(std::string_view path,const GuiScanControl& control) {
-    try { return impl_->import_one(fs::u8path(path), true, control); } catch (const std::exception& e) { return {false, error_text(e)}; }
+    try { return after_scan(impl_->import_one(fs::u8path(path), true, control),control); } catch (const std::exception& e) { return {false, error_text(e)}; }
 }
 std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_agent_directories() {
     const auto roots=impl_->probe_roots?*impl_->probe_roots:environment_probe_roots();
@@ -523,11 +572,11 @@ ActionResult RealGuiBackend::scan_agent_candidates(const std::vector<std::string
             try {summary.merge(impl_->import_one(fs::u8path(candidate.path),true,control,i+1,ids.size(),candidate.name),candidate.name);}
             catch(const std::exception& e){summary.add({candidate.name,error_text(e),0,true});}
         }
-        return summary.finish();
+        return after_scan(summary.finish(),control);
     }catch(const std::exception& e){return {false,error_text(e)};}
 }
 ActionResult RealGuiBackend::import_path(std::string_view path,const GuiScanControl& control) {
-    try { return impl_->import_one(fs::u8path(path), false, control); } catch (const std::exception& e) { return {false, error_text(e)}; }
+    try { return after_scan(impl_->import_one(fs::u8path(path), false, control),control); } catch (const std::exception& e) { return {false, error_text(e)}; }
 }
 std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_global_rule_directories() {
     // Do not authorize the user's entire home (which also contains LOCALAPPDATA).
@@ -580,7 +629,7 @@ ActionResult RealGuiBackend::rebuild_index(const GuiScanControl& control) {
             try {summary.merge(impl_->import_one(inputs[i],false,control,i+1,inputs.size(),{},nested),name);}
             catch(const std::exception& e){summary.add({name,error_text(e),0,true});}
         }
-        return summary.finish();
+        return after_scan(summary.finish(),control);
     } catch (const std::exception& e) { return {false, error_text(e)}; }
 }
 SearchResults RealGuiBackend::search(const SearchFilters& filters) {
@@ -734,7 +783,8 @@ FileEvidence RealGuiBackend::load_file_evidence(std::string_view key,std::string
         bool found=false;
         for(const auto& f:impl_->store->files({},key)) {
             found=true;view.path=f.normalized_path;view.display_name=fs::u8path(f.normalized_path).filename().u8string();
-            view.existence=disk_state(f.existence);view.disk_state=disk_existence_label(view.existence);break;
+            view.existence=disk_state(f.existence);view.authorized=f.authorized;
+            view.disk_state=f.authorized?disk_existence_label(view.existence):u8"未授权工作区";break;
         }
         if(!found)throw std::invalid_argument(u8"未找到文件记录");
         view.tag=impl_->tag(key);const auto sources=impl_->sources();
@@ -950,6 +1000,7 @@ ActionResult RealGuiBackend::apply_restore_batch(std::string_view batch,std::str
 }
 RuleSyncStatus RealGuiBackend::rule_sync_status(){return impl_->status;}
 const char* real_backend_glyphs() noexcept {
-    return u8"本地真实索引全局唯一逻辑字节只读扫描完成来源失败请选择会话根目录工程规范隐私已授权规则目录暂无来源先添加或导入文件单字查询项目限制轮次未找到记录已保存清除人工标签脱敏预览固定同快照片段删除目标选择更新旧失效同步无需写入勾选内容等待确认反向批次损坏";
+    return u8"本地真实索引全局唯一逻辑字节只读扫描完成来源失败请选择会话根目录工程规范隐私已授权规则目录暂无来源先添加或导入文件单字查询项目限制轮次未找到记录已保存清除人工标签脱敏预览固定同快照片段删除目标选择更新旧失效同步无需写入勾选内容等待确认反向批次损坏"
+        u8"·上不作关动区历取史启在开所有消留的盘磁移自跳过闭，：";
 }
 }

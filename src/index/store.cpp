@@ -113,6 +113,9 @@ std::string get_env(const char* k){
 }
 struct Store::Impl {
     fs::path path;ProtectedRoots roots;sqlite3* db=nullptr;mutable std::recursive_mutex mutex;
+    // Hints, never grants: a verified junction can itself be the evidence
+    // directory. Don't probe unrelated evidence leaves to discover aliases.
+    std::map<std::string,fs::path> workspace_aliases;
     ~Impl(){if(db)sqlite3_close_v2(db);}
 };
 fs::path default_data_directory() {
@@ -262,22 +265,71 @@ fs::path local_workspace(const fs::path& raw) {
     for(const auto& part:raw)if(part=="..")throw std::invalid_argument("WORKSPACE_PARENT_TRAVERSAL");
     return fs::u8path(path.key).make_preferred();
 }
-fs::path existing_workspace(const fs::path& raw) {
-    const auto path=resolve_workspace_directory(local_workspace(raw));
+// Apply the same policy before and after resolving a junction. Keep removal
+// independent of this policy so legacy grants can always be revoked.
+fs::path safe_workspace(const fs::path& raw) {
+    const auto path=local_workspace(raw);
+    const auto relative=path.relative_path();
+    auto first=relative.begin()->u8string();
+#ifdef _WIN32
+    for(auto& c:first)if(c>='A'&&c<='Z')c=char(c+32);
+    static const std::set<std::string> blocked={"windows","program files","program files (x86)",
+        "programdata","$recycle.bin","system volume information","recovery","boot"};
+#else
+    static const std::set<std::string> blocked={"etc","dev","proc","sys","usr","bin","sbin","lib","lib64",
+        "boot","run","var","lost+found"};
+#endif
+    if(blocked.count(first))throw std::invalid_argument("WORKSPACE_SYSTEM_DIRECTORY_REFUSED");
+    return path;
+}
+fs::path workspace_target(const fs::path& raw) {
+    const auto path=safe_workspace(resolve_workspace_directory(safe_workspace(raw)));
     validate_no_links(path,true);
+    return path;
+}
+fs::path existing_workspace(const fs::path& raw,bool file_hint=false) {
+    const auto path=workspace_target(raw);
     std::error_code ec;
     const auto status=fs::symlink_status(path,ec);
     if(ec==std::errc::no_such_file_or_directory||(!ec&&!fs::exists(status)))
         throw std::invalid_argument("WORKSPACE_DIRECTORY_NOT_FOUND");
     if(ec)throw std::runtime_error("PATH_ACCESS_REFUSED");
+    // A name without a suffix may be an existing file, e.g. Makefile.
+    if(file_hint&&fs::is_regular_file(status))return safe_workspace(path.parent_path());
     if(!fs::is_directory(status))throw std::invalid_argument("WORKSPACE_NOT_DIRECTORY");
     return path;
 }
+}
+bool eligible_workspace_path(std::string_view path) {
+    try { (void)safe_workspace(fs::u8path(path));return true; }
+    catch(const std::exception&) {return false;}
+}
+fs::path Store::register_workspace_for_path(const fs::path& raw) {
+    const auto path=workspace_target(raw);
+    std::error_code ec;
+    const auto status=fs::symlink_status(path,ec);
+    if(!ec&&fs::is_directory(status)) {
+        register_workspace_root(path);
+        const auto alias=local_workspace(raw);
+        if(alias!=path) {
+            std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+            impl_->workspace_aliases[alias.generic_u8string()]=path;
+        }
+        return path;
+    }
+    // A deleted file can still be verified if its parent exists. Never fall
+    // back to an ancestor for access failures, links or special devices.
+    if(ec&&ec!=std::errc::no_such_file_or_directory)throw std::runtime_error("PATH_ACCESS_REFUSED");
+    if(!ec&&fs::exists(status)&&!fs::is_regular_file(status))throw std::invalid_argument("WORKSPACE_INVALID_FILE");
+    register_workspace_root(path.parent_path());
+    return path.parent_path();
 }
 void Store::register_workspace_root(const fs::path& raw) {
     const auto path=existing_workspace(raw);
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
     auto roots=protected_roots();
+    for(const auto& root:roots.state_roots)if(path_within(path,root)||path_within(root,path))
+        throw std::invalid_argument("WORKSPACE_STATE_OVERLAP");
     for(const auto& root:roots.workspace_roots)if(path_within(path,root)&&path_within(root,path))return;
     roots.workspace_roots.push_back(path);validate_state_path(impl_->path,roots);
     Stmt q(impl_->db,"INSERT OR IGNORE INTO safety_roots VALUES ('workspace',?)");q.values(path.u8string());q.run();
@@ -306,17 +358,17 @@ std::vector<fs::path> Store::list_workspace_roots()const {
     while(q.next())out.push_back(fs::u8path(q.text(0)));
     return out;
 }
-std::vector<WorkspaceSuggestion> Store::suggest_external_workspace_roots(std::size_t limit)const {
+std::vector<WorkspaceSuggestion> Store::suggest_external_workspace_roots(std::size_t limit,const std::atomic<bool>* stop_flag)const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
-    // Explicit workspace dialog only: inspect local directory metadata, never
+    // Explicit workspace dialog or opt-in sync: inspect local directory metadata, never
     // enumerate entries, open evidence files, or grant access from a suggestion.
-    if(!limit)return {};
+    if(!limit||scan_stopped(stop_flag))return {};
     auto roots=protected_roots();std::set<std::string> authorized;
     const auto comparable=[](std::string p) {
         if(p.size()>1&&p[1]==':')for(auto& c:p)if(c>='A'&&c<='Z')c=char(c+32);
         return p;
     };
-    for(auto* group:{&roots.source_roots,&roots.workspace_roots})for(const auto& root:*group)
+    for(auto* group:{&roots.source_roots,&roots.workspace_roots,&roots.state_roots})for(const auto& root:*group)
         authorized.insert(comparable(normalize_path(root.u8string()).key));
     const auto covered=[&](const std::string& key){
         constexpr std::size_t root_size=local_domain==PathDomain::posix?1:3;
@@ -326,15 +378,19 @@ std::vector<WorkspaceSuggestion> Store::suggest_external_workspace_roots(std::si
         return false;
     };
     std::map<std::string,WorkspaceSuggestion> counts;
+    std::set<std::string> explicit_leaves;
     Stmt q(impl_->db,R"(SELECT f.normalized_path,count(*) FROM evidence e JOIN files f ON f.key=e.file_key GROUP BY f.key)");
     while(q.next()) {
+        if(scan_stopped(stop_flag))return {};
         const auto path=normalize_path(q.text(0));if(path.domain!=local_domain)continue;
         auto dir=path.key;const auto slash=dir.rfind('/');
-        if(dir.find('.',slash+1)!=dir.npos)dir.resize(slash);
+        if(dir.find('.',slash+2)!=dir.npos)dir.resize(slash);
         const std::size_t root_size=path.domain==PathDomain::posix?1:3;
         if(dir.size()<=root_size)continue;
         auto key=comparable(dir);
-        if(!covered(key)){auto& v=counts[key];v.path=dir;v.frequency+=q.number(1);}
+        if(covered(key)||!eligible_workspace_path(dir))continue;
+        if(dir==path.key)explicit_leaves.insert(dir);
+        auto& v=counts[key];v.path=dir;v.frequency+=q.number(1);
     }
     const auto ranked=[](const auto& a,const auto& b){return a.frequency!=b.frequency?a.frequency>b.frequency:a.path<b.path;};
     std::vector<WorkspaceSuggestion> candidates;
@@ -344,9 +400,13 @@ std::vector<WorkspaceSuggestion> Store::suggest_external_workspace_roots(std::si
     if(candidates.size()>std::max<std::size_t>(256,limit))candidates.resize(std::max<std::size_t>(256,limit));
     counts.clear();
     for(const auto& item:candidates)try {
-        const auto real=existing_workspace(fs::u8path(item.path));
+        if(scan_stopped(stop_flag))return {};
+        const auto raw=fs::u8path(item.path);
+        const auto real=existing_workspace(raw,explicit_leaves.count(item.path)!=0);
         const auto dir=normalize_path(real.u8string()).key,key=comparable(dir);
-        if(covered(key)||path_within(impl_->path,real))continue;
+        if(raw!=real&&raw.parent_path()!=real)impl_->workspace_aliases[item.path]=real;
+        if(covered(key)||path_within(impl_->path,real)||std::any_of(roots.state_roots.begin(),roots.state_roots.end(),
+            [&](const auto& state){return path_within(state,real);}))continue;
         auto& v=counts[key];v.path=dir;v.frequency+=item.frequency;
     }catch(const std::exception&){} // Missing, denied or unsafe candidates are not actionable.
     std::vector<WorkspaceSuggestion> result;
@@ -476,7 +536,10 @@ std::vector<FileRecord> Store::files(std::string_view sid,std::string_view key)c
     std::sort(allowed.begin(),allowed.end());allowed.erase(std::unique(allowed.begin(),allowed.end()),allowed.end());
     while(q.next()) {
         FileRecord f;f.key=q.text(0);f.domain=PathDomain(q.number(1));f.original_path=q.text(2);f.normalized_path=q.text(3);f.logical_bytes=q.number(4);
-        refresh_existence(f,roots.workspace_roots,allowed);out.push_back(std::move(f));
+        const auto alias=impl_->workspace_aliases.find(f.normalized_path);
+        const bool known_directory=alias!=impl_->workspace_aliases.end()&&
+            std::find(roots.workspace_roots.begin(),roots.workspace_roots.end(),alias->second)!=roots.workspace_roots.end();
+        refresh_existence(f,roots.workspace_roots,allowed,known_directory);out.push_back(std::move(f));
     }return out;
 }
 std::vector<FileEvidence> Store::trace(std::string_view path_or_key)const {

@@ -25,7 +25,10 @@ public:
     std::vector<ProjectSummary> list_projects() override;
     std::vector<AgentGroup> list_agents() override;
     std::vector<std::string> list_workspace_roots() override;
-    std::vector<WorkspaceChoice> suggest_external_workspace_roots() override;
+    std::vector<WorkspaceChoice> suggest_external_workspace_roots(const GuiScanControl& = {}) override;
+    ActionResult authorize_workspace_for_path(std::string_view) override;
+    bool auto_authorize_workspaces() const override;
+    ActionResult set_auto_authorize_workspaces(bool, const GuiScanControl& = {}) override;
     ActionResult update_workspace_roots(const std::vector<std::string>&,const std::vector<std::string>&,const GuiScanControl& = {}) override;
     std::uintmax_t total_logical_bytes() override;
     ActionResult add_authorized_directory(std::string_view, const GuiScanControl& = {}) override;
@@ -56,6 +59,8 @@ public:
     RuleSyncStatus rule_sync_status() override;
     const std::filesystem::path& state_directory() const noexcept;
 private:
+    ActionResult after_scan(ActionResult,const GuiScanControl&);
+    ActionResult sync_workspaces(const GuiScanControl&);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

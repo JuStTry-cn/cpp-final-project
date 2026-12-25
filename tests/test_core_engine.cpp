@@ -289,6 +289,32 @@ void regression_antigravity() {
     REQUIRE(store.turns(session.id).size()==2);
     std::cout<<"PASS native Antigravity discovery, ordered tools, incremental result, media, inventory, XML and Markdown\n";
 }
+void regression_workspace_policy() {
+    Temp temp;Store store(temp.path/"state/index.sqlite3");
+    for(const auto* path:{"/","/etc","/etc/subdir","/proc/self","C:/","C:/Windows","C:/wInDoWs/System32",
+                          "C:/Program Files","C:/Program Files (x86)/example","D:/ProgramData","C:/$Recycle.Bin",
+                          "//server/share/test","//wsl.localhost/Test/home",R"(\\.\C:\device)",R"(\\?\C:\device)"}) {
+        REQUIRE(!eligible_workspace_path(path));
+        rejects([&]{store.register_workspace_root(fs::u8path(path));});
+    }
+    const auto hot=temp.path/"projects/most-frequent";
+    std::string text;
+    for(int i=0;i<70;++i) {
+        const auto dir=i<3?hot:temp.path/"projects"/std::to_string(i);
+        fs::create_directories(dir);
+        text+="`"+(dir/(std::to_string(i)+".txt")).generic_u8string()+"` ";
+    }
+    const auto log=temp.path/"source/session.jsonl";
+    write(log,nlohmann::json({{"role","user"},{"content",text}}).dump()+"\n");
+    import_source(store,log,"cli");
+    std::atomic<bool> cancelled{true};REQUIRE(store.suggest_external_workspace_roots(64,&cancelled).empty());
+    const auto suggestions=store.suggest_external_workspace_roots();
+    REQUIRE(suggestions.size()==64&&suggestions.front().path==hot.generic_u8string()&&suggestions.front().frequency==3);
+    REQUIRE(store.list_workspace_roots().empty());
+    store.register_workspace_root(hot.parent_path());REQUIRE(store.suggest_external_workspace_roots().empty());
+    rejects([&]{validate_export_path(hot/"refused.md",store.protected_roots());});
+    std::cout<<"PASS workspace policy, frequency ranking, 64 cap and recursive coverage\n";
+}
 void regression_workspace_alias() {
     using J=nlohmann::json;
     Temp temp;const auto real=temp.path/"real_workspace",alias=temp.path/"WorkBuddy",source=temp.path/"source";
@@ -665,6 +691,7 @@ void test_core_adapters() {
     regression_brain_only();
     regression_shallow_inventory();
     regression_workspace_alias();
+    regression_workspace_policy();
     regression_workbuddy_noise();
     regression_migrated_container();
     regression_partial_scan();

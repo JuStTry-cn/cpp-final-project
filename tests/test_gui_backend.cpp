@@ -2,6 +2,7 @@
 #include <future>
 #include "test_junction.hpp"
 #include "agenttrace/discovery.hpp"
+#include "agenttrace/evidence.hpp"
 #include "../apps/gui/real_backend.hpp"
 #include "agenttrace/store.hpp"
 #include "agenttrace/core.hpp"
@@ -40,8 +41,8 @@ void test_gui_backend(){
             R"({"record":{"identity":{},"rows":{"title":{"val":"summary"}}}})");
         RealGuiBackend backend(base/"diagnostics-state");
         const auto missing=backend.update_workspace_roots({(base/"moved-project").u8string()},{});
-        check(!missing.ok&&missing.details.size()==1&&missing.details[0].code=="WORKSPACE_DIRECTORY_NOT_FOUND"&&
-              missing.details[0].text.find(u8"目录当前不存在（可能已删除或移动）")!=std::string::npos,"friendly missing workspace diagnosis");
+        check(missing.ok&&!missing.errors&&missing.details.empty()&&missing.message.find(u8"跳过 1 项")!=std::string::npos,
+              "a vanished recommendation is a quiet skip");
         const auto result=backend.add_authorized_directory(folder.u8string());
         check(result.ok&&result.errors==0&&result.imported==11,"skips and summaries are informational");
         check(result.message.find(u8"已跳过 Zstd 压缩日志 ×18")!=std::string::npos&&
@@ -130,6 +131,36 @@ void test_gui_backend(){
             result=wait_for_result();
             check(result.result.ok&&result.view&&result.view->logical_bytes==2*event.size(),"cache ready before UI adopts");
         }
+        const auto artifact=base/"inline-project/result.txt",additional=base/"agent-project/other.txt";
+        const auto log_artifact=[&](const fs::path& path) {
+            write(path,"unchanged");
+            write(second,J({{"role","user"},{"content","`"+path.generic_u8string()+"`"}}).dump()+"\n",true);
+        };
+        log_artifact(artifact);
+        check(task.start(backend,{ScanKind::candidates,{},{"codex"}})&&wait_for_result().result.ok,"explicit candidate scan");
+        check(task.start(backend,{ScanKind::workspace_choices}),"start background recommendations");
+        result=wait_for_result();
+        check(!result.auto_workspaces&&result.workspaces.empty()&&result.suggestions.size()==1&&!result.suggestions.front().checked,
+              "metadata recommendations do not grant authority");
+        ScanRequest inline_grant{ScanKind::workspace_path,artifact.generic_u8string()};
+        inline_grant.file_key=agenttrace::describe_file(artifact.u8string()).key;
+        const auto unknown=backend.load_file_evidence(inline_grant.file_key);
+        check(unknown.existence==DiskExistence::unknown&&!unknown.timeline.empty(),"unknown before inline click");
+        inline_grant.turn_id=inline_grant.file_turn_id=unknown.timeline.front().turn_id;
+        check(task.start(backend,inline_grant),"start inline click");result=wait_for_result();
+        check(result.result.ok&&result.view&&result.view->turn&&result.view->turn->turn_id==inline_grant.turn_id&&
+              result.view->evidence&&result.view->evidence->turn_id==inline_grant.turn_id&&result.view->evidence->existence==DiskExistence::exists&&
+              std::any_of(result.view->turn->files.begin(),result.view->turn->files.end(),[&](const auto& f){
+                  return f.file_key==inline_grant.file_key&&f.authorized&&f.existence==DiskExistence::exists;
+              }),"same turn, evidence and row refreshed together");
+        ScanRequest enable{ScanKind::workspace_auto};enable.enable_auto=true;
+        check(task.start(backend,enable)&&wait_for_result().result.ok,"background preference save and sync");
+        log_artifact(additional);
+        check(task.start(backend,{ScanKind::probe})&&wait_for_result().result.ok&&backend.list_workspace_roots().size()==1,
+              "probe alone does not grant the new project");
+        check(task.start(backend,{ScanKind::candidates,{},{"codex"}})&&wait_for_result().result.ok&&backend.list_workspace_roots().size()==2,
+              "confirmed Agent scan automatically grants the new project");
+        check(read(artifact)=="unchanged"&&read(additional)=="unchanged","workspace contents unchanged");
         std::atomic<bool> exited{false};std::promise<void> running;auto started=running.get_future();
         {
             ScanTask closing;
@@ -144,6 +175,94 @@ void test_gui_backend(){
         }
         check(exited,"destructor cancels and joins before returning");
         std::cout<<"PASS async scan lifecycle, stop+join, single active job, 300 nonblocking polls and cached refresh\n";
+    }
+    {
+        const auto state=base/"workspace-state",source=base/"workspace-logs",log=source/"synthetic.jsonl";
+        const auto project=base/"captures",next=base/"other-project",later=base/"after-disable";
+        const auto file=project/"frame.png",missing=project/"gone.txt",gone=base/"moved"/"history.md";
+        const auto key=agenttrace::describe_file(file.u8string()).key;
+        const auto mention=[](const fs::path& p){return "`"+p.generic_u8string()+"` ";};
+        const auto event=[](const std::string& text){return J({{"role","user"},{"content",text}}).dump()+"\n";};
+#ifdef _WIN32
+        const auto system=fs::path("C:/Windows/System32/drivers/etc/hosts");
+#else
+        const auto system=fs::path("/etc/hosts");
+#endif
+        write(file,"pixel");write(log,event(mention(file)+mention(missing)+mention(gone)+mention(system)+mention(source/"inside.txt")));
+        {
+            RealGuiBackend backend(state);
+            check(!backend.auto_authorize_workspaces()&&backend.add_authorized_directory(source.u8string()).ok,"default opt out");
+            check(backend.rebuild_index().ok&&backend.list_workspace_roots().empty(),"no implicit grants on scan or rescan");
+            const auto before=backend.load_file_evidence(key);
+            check(before.ok&&!before.authorized&&before.existence==DiskExistence::unknown,"external metadata initially unknown");
+            const auto suggestions=backend.suggest_external_workspace_roots();
+            check(suggestions.size()==1&&!suggestions.front().checked&&suggestions.front().frequency==2&&backend.list_workspace_roots().empty(),
+                  "recommended existing external parent only, unchecked");
+            for(const auto& path:{system,base.root_path(),fs::path("C:/"),fs::path("C:/Program Files/x"),fs::path("C:/Program Files (x86)/x"),
+                                  fs::path("C:/ProgramData/x"),fs::path("C:/$Recycle.Bin/x"),fs::path("//server/share/x"),fs::path(R"(\\?\C:\unsafe)"),state})
+                check(!backend.authorize_workspace_for_path(path.u8string()).ok,"system, root, network, device or state refused");
+            check(backend.list_workspace_roots().empty(),"rejected paths confer no grants");
+            check(backend.authorize_workspace_for_path(file.u8string()).ok&&backend.list_workspace_roots()==std::vector<std::string>{project.u8string()},
+                  "one click registers the parent only");
+            check(backend.load_file_evidence(key).existence==DiskExistence::exists&&
+                  backend.load_file_evidence(agenttrace::describe_file(missing.u8string()).key).existence==DiskExistence::missing,"immediate file states");
+            const auto turn=before.timeline.at(0).turn_id;
+            const auto preview=backend.preview_markdown(turn);
+            check(preview.ok&&!backend.export_markdown(preview.preview_id,(project/"out.md").u8string()).ok&&
+                  !backend.add_rule_directory(project.u8string(),RuleScope::project).ok&&!fs::exists(project/"out.md")&&read(file)=="pixel",
+                  "one click protects export and rule writes");
+            check(backend.update_workspace_roots({},{project.u8string()}).ok&&backend.authorize_workspace_for_path(project.u8string()).ok&&
+                  backend.list_workspace_roots()==std::vector<std::string>{project.u8string()},"directory grants itself");
+            check(backend.update_workspace_roots({},{project.u8string()}).ok,"remove before auto grant");
+            TestJunction alias(base/"workspace-link",project);check(alias.created,"create synthetic workspace alias");
+            const auto linked=alias.path/"frame.png";
+#ifdef _WIN32
+            write(log,event(mention(linked)+mention(alias.path)),true);
+            check(backend.rebuild_index().ok&&backend.authorize_workspace_for_path(linked.u8string()).ok&&
+                  backend.list_workspace_roots()==std::vector<std::string>{project.u8string()}&&
+                  backend.load_file_evidence(agenttrace::describe_file(linked.u8string()).key).existence==DiskExistence::exists,
+                  "inline NTFS junction resolves and immediately verifies");
+            const auto alias_key=agenttrace::describe_file(alias.path.u8string()).key;
+            check(backend.authorize_workspace_for_path(alias.path.u8string()).ok&&
+                  backend.load_file_evidence(alias_key).existence==DiskExistence::exists,"junction directory itself verified");
+            check(backend.update_workspace_roots({},{project.u8string()}).ok&&
+                  backend.load_file_evidence(alias_key).existence==DiskExistence::unknown,"revoke real target and alias");
+#else
+            check(!backend.authorize_workspace_for_path(linked.u8string()).ok,"POSIX symlink refused");
+#endif
+            std::atomic<bool> stop{true};GuiScanControl cancel;cancel.stop_flag=&stop;
+            check(backend.set_auto_authorize_workspaces(true,cancel).cancelled&&backend.list_workspace_roots().empty(),"cancel before automatic grants");
+            check(backend.set_auto_authorize_workspaces(false).ok,"disable after cancellation");
+            const auto enabled=backend.set_auto_authorize_workspaces(true);
+            check(enabled.ok&&enabled.details.empty()&&backend.list_workspace_roots()==std::vector<std::string>{project.u8string()}&&
+                  backend.load_file_evidence(key).existence==DiskExistence::exists,"opt in immediately grants existing recommendations only");
+            check(J::parse(read(state/"ui-settings.json")).at("auto_authorize_workspaces")==true,"opt in persisted");
+        }
+        {
+            RealGuiBackend backend(state);check(backend.auto_authorize_workspaces(),"opt in restored");
+            write(next/"new.txt","file");write(log,event(mention(next/"new.txt")),true);
+            const auto result=backend.rebuild_index();
+            check(result.ok&&result.imported==1&&result.errors==0&&backend.list_workspace_roots().size()==2&&
+                  backend.load_file_evidence(agenttrace::describe_file((next/"new.txt").u8string()).key).existence==DiskExistence::exists,
+                  "rescan adds only valid new roots and keeps source counts");
+            check(backend.set_auto_authorize_workspaces(false).ok,"disable opt in");
+        }
+        {
+            RealGuiBackend backend(state);write(later/"last.md","later");write(log,event(mention(later/"last.md")),true);
+            check(!backend.auto_authorize_workspaces()&&backend.rebuild_index().ok&&backend.list_workspace_roots().size()==2&&
+                  backend.load_file_evidence(agenttrace::describe_file((later/"last.md").u8string()).key).existence==DiskExistence::unknown,
+                  "disabled state persists and keeps old grants only");
+            const auto batch=backend.update_workspace_roots({later.u8string(),gone.parent_path().u8string()},{});
+            check(batch.ok&&batch.imported==1&&batch.details.empty()&&batch.message.find(u8"跳过 1 项")!=std::string::npos,"batch skips deleted history");
+        }
+        MockGuiBackend demo;const auto choice=demo.suggest_external_workspace_roots();
+        const std::string demo_path=R"(C:\Users\demo\work\thesis-exp\figures\result.png)";
+        check(!choice.empty()&&!choice.front().checked&&demo.authorize_workspace_for_path(demo_path).ok&&
+              demo.load_file_evidence(demo_path).existence==DiskExistence::exists&&demo.update_workspace_roots({},{choice.front().path}).ok&&
+              demo.load_file_evidence(demo_path).existence==DiskExistence::unknown,"demo inline click and revoke");
+        check(demo.set_auto_authorize_workspaces(true).ok&&
+              demo.suggest_external_workspace_roots().empty(),"demo grants stay in memory");
+        std::cout<<"PASS opt-in workspace persistence, cancellation, one-click, rescan, write guards and revocation\n";
     }
     const auto theme_state=base/"theme-state";
     {
@@ -164,10 +283,10 @@ void test_gui_backend(){
     }
     {
         RealGuiBackend backend(theme_state);check(backend.theme_mode()=="dark","return to dark persists");
-        auto settings=J::parse(read(theme_state/"ui-settings.json"));settings.erase("theme");
+        auto settings=J::parse(read(theme_state/"ui-settings.json"));settings.erase("theme");settings.erase("auto_authorize_workspaces");
         agenttrace::rules::save_state_document(theme_state,"ui-settings.json",settings.dump());
     }
-    {RealGuiBackend backend(theme_state);check(backend.theme_mode()=="dark","legacy settings default to dark");}
+    {RealGuiBackend backend(theme_state);check(backend.theme_mode()=="dark"&&!backend.auto_authorize_workspaces(),"legacy settings default to dark and opt out");}
     {MockGuiBackend backend;backend.set_theme_mode("light");check(backend.theme_mode()=="light","demo theme changes only in memory");}
     const auto source=base/"source",state=base/"state",rules=base/"project",log=source/"transcript.jsonl",artifact=source/"artifacts"/"report.md";
     write(artifact,"synthetic report\n");write(source/"scratch"/"step.txt","synthetic process\n");
