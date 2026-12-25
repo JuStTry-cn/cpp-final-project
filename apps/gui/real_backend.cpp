@@ -699,7 +699,7 @@ SearchResults RealGuiBackend::search(const SearchFilters& filters) {
             const auto found=snapshot.evidence.find(file.key);const auto& trace=found==snapshot.evidence.end()?empty:found->second;
             bool visible=false, matches=filters.query.empty();
             FileProvenanceSummary view; view.file_key=file.key; view.path=file.normalized_path;
-            view.display_name=fs::u8path(file.normalized_path).filename().u8string(); view.existence=disk_state(file.existence);view.authorized=file.authorized;
+            view.display_name=fs::u8path(file.normalized_path).filename().u8string(); view.existence=disk_state(file.existence);view.authorized=file.authorized;view.directory=file.is_directory;
             if(snapshot.tags.count(file.key))view.tag=snapshot.tags.at(file.key);
             std::set<std::string> agents;
             for (const auto& e:trace) {

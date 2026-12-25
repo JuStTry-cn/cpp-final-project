@@ -782,7 +782,6 @@ public:
                 for(const auto& file:files_) {
                     if(std::none_of(file.events.begin(),file.events.end(),[&](const auto& e){return std::any_of(session.turns.begin(),session.turns.end(),[&](const auto& t){return t.turn_id==e.turn_id;});}))continue;
                     auto summary_file=make_file_summary(file);
-                    summary_file.directory=file.display_name=="Captures";
                     summary_file.size_label=file.size_text;
                     summary_file.candidate=std::any_of(session.artifacts.begin(),session.artifacts.end(),[&](const auto& a){return a.file_key==file.file_key;});
                     detail.files.push_back(std::move(summary_file));
@@ -1614,6 +1613,7 @@ private:
         summary.file_key = file.file_key;
         summary.path = file.path;
         summary.display_name = file.display_name;
+        summary.directory = file.display_name == "Captures";
         summary.project_id = file.project_id;
         summary.project_name = file.project_name;
         summary.sample_turn_id = file.sample_turn_id;

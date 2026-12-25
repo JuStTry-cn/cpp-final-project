@@ -5,6 +5,7 @@
 
 #include "imgui.h"
 #include "gui_theme.hpp"
+#include "gui_widgets.hpp"
 #include "win_dialogs.hpp"
 
 #include <algorithm>
@@ -21,6 +22,9 @@
 
 namespace agenttrace::gui {
 namespace {
+
+using widgets::Icon;
+using widgets::Kind;
 
 const theme::Tokens& palette(){return theme::palette();}
 
@@ -196,21 +200,23 @@ void draw_text_elided(ImDrawList* draw_list, const ImVec2& pos, ImU32 color, con
     draw_list->AddText(pos, color, shown.c_str());
 }
 
-ImVec2 draw_badge_at(ImDrawList* draw_list, const ImVec2& pos, const char* label, ImU32 color,ImFont* override_font=nullptr) {
-    theme::FontScope font(override_font?override_font:theme::fonts.small);
+ImVec2 draw_badge_at(ImDrawList* draw_list, const ImVec2& pos, const char* label, ImU32 color, Icon icon=Icon::none) {
+    theme::FontScope font(theme::fonts.small);
     const ImVec2 text_size = ImGui::CalcTextSize(label);
-    const float s = ui_scale();
-    const ImVec2 pad(6.0f * s, 2.0f * s);
-    const ImVec2 size(text_size.x + pad.x * 2.0f, text_size.y + pad.y * 2.0f);
-    draw_list->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), theme::pill_background(color),
-                             size.y * 0.45f);
-    draw_list->AddText(ImVec2(pos.x + pad.x, pos.y + pad.y), color, label);
+    const float s = ui_scale(), lead = icon==Icon::none ? 0.f : 18.f*s;
+    const ImVec2 pad(7.0f * s, 2.0f * s);
+    const ImVec2 size(text_size.x + lead + pad.x * 2.0f, text_size.y + pad.y * 2.0f);
+    const ImVec2 end(pos.x + size.x, pos.y + size.y);
+    draw_list->AddRectFilled(pos, end, theme::pill_background(color), size.y * 0.5f);
+    draw_list->AddRect(pos, end, widgets::faded(color, .22f), size.y * 0.5f, 0, s);
+    widgets::draw_icon(draw_list, icon, {pos.x + pad.x + 7*s, pos.y + size.y*.5f}, 15*s, color, 2.f);
+    draw_list->AddText(ImVec2(pos.x + pad.x + lead, pos.y + pad.y), color, label);
     return size;
 }
 
-void badge(const char* label, ImU32 color,ImFont* font=nullptr) {
+void badge(const char* label, ImU32 color, Icon icon=Icon::none) {
     const ImVec2 pos = ImGui::GetCursorScreenPos();
-    const ImVec2 size = draw_badge_at(ImGui::GetWindowDrawList(), pos, label, color,font);
+    const ImVec2 size = draw_badge_at(ImGui::GetWindowDrawList(), pos, label, color, icon);
     ImGui::Dummy(size);
 }
 
@@ -278,40 +284,20 @@ void section_title(const char* title) {
     text_color(palette().ink, title);
 }
 
-float button_width(const char* label,float padding=-1.f) {
+float button_width(const char* label,Icon icon=Icon::none,float padding=-1.f) {
     theme::FontScope font(theme::fonts.body);
-    return ImGui::CalcTextSize(label).x+2*(padding<0?ImGui::GetStyle().FramePadding.x:padding);
+    return widgets::button_width(label,icon,padding<0?ImGui::GetStyle().FramePadding.x:padding,ui_scale());
 }
-bool body_button(const char* label,const ImVec2& size=ImVec2(0,0)) {
-    theme::FontScope font(theme::fonts.body);return ImGui::Button(label,size);
+float small_button_width(const char* label,Icon icon=Icon::none){return button_width(label,icon,8*ui_scale());}
+bool styled_button(Kind kind,Icon icon,const char* label,bool enabled=true,ImVec2 size={0,0},ImU32 ink=0) {
+    theme::FontScope font(theme::fonts.body);
+    widgets::ButtonOptions options;
+    options.kind=kind;options.icon=icon;options.enabled=enabled;options.size=size;options.ink=ink;
+    return widgets::button(label,options,ui_scale());
 }
-bool styled_button(const char* label,ImU32 base,ImU32 hovered,ImU32 active,bool enabled=true,bool outlined=true) {
-    theme::FontScope font(theme::fonts.body);const auto s=ui_scale();
-    ImGui::PushStyleColor(ImGuiCol_Button,base);ImGui::PushStyleColor(ImGuiCol_ButtonHovered,hovered);
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive,active);ImGui::PushStyleColor(ImGuiCol_Border,palette().control_border);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize,outlined?s:0.f);
-    if(!enabled)ImGui::BeginDisabled(true);
-    const bool pressed=body_button(label);
-    if(!enabled)ImGui::EndDisabled();
-    if(outlined&&enabled&&ImGui::IsItemHovered())ImGui::GetWindowDrawList()->AddRect(
-        ImGui::GetItemRectMin(),ImGui::GetItemRectMax(),palette().control_border_hover,7*s,0,s);
-    ImGui::PopStyleVar();ImGui::PopStyleColor(4);return pressed&&enabled;
-}
-bool primary_button(const char* label,bool enabled=true) {
-    ImGui::PushStyleColor(ImGuiCol_Text,palette().on_accent);
-    const bool pressed=styled_button(label,palette().accent,palette().accent_hover,palette().accent_active,enabled,false);
-    ImGui::PopStyleColor();return pressed;
-}
-bool secondary_button(const char* label,bool enabled=true) {
-    ImGui::PushStyleColor(ImGuiCol_Text,palette().control_ink);
-    const bool pressed=styled_button(label,palette().control,palette().control_hover,palette().selected,enabled);
-    ImGui::PopStyleColor();return pressed;
-}
-bool danger_button(const char* label,bool enabled=true) {
-    ImGui::PushStyleColor(ImGuiCol_Text,palette().red);
-    const bool pressed=styled_button(label,palette().red_bg,palette().diff_del,palette().red_bg,enabled);
-    ImGui::PopStyleColor();return pressed;
-}
+bool primary_button(const char* label,bool enabled=true,Icon icon=Icon::none){return styled_button(Kind::primary,icon,label,enabled);}
+bool secondary_button(const char* label,bool enabled=true,Icon icon=Icon::none){return styled_button(Kind::neutral,icon,label,enabled);}
+bool danger_button(const char* label,bool enabled=true,Icon icon=Icon::none){return styled_button(Kind::danger,icon,label,enabled);}
 struct DiagnosticLayout {
     bool visible=false, aligned=true, wrapped=false;
     ImVec2 dismiss, close;
@@ -347,18 +333,8 @@ bool begin_modal(const char* id, float width, float height=0, bool* dismissed=nu
         ImGui::TextUnformatted(id,id+title.size());
     }
     ImGui::SameLine(right-side);
-    ImGui::PushStyleColor(ImGuiCol_Button,IM_COL32(0,0,0,0));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered,palette().hover);
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive,palette().selected);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize,0.f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{0,0});
-    bool close=false;
-    {
-        theme::FontScope font(theme::fonts.heading);
-        close=ImGui::Button(u8"×##dismiss",{side,side});
-    }
+    const bool close=styled_button(Kind::ghost,Icon::close,"##dismiss",true,{side,side});
     if(layout) { layout->visible=true; layout->record_button(true); }
-    ImGui::PopStyleVar(2);ImGui::PopStyleColor(3);
     if(close || (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
                  ImGui::IsKeyPressed(ImGuiKey_Escape,false))) {
         if(dismissed)*dismissed=true;
@@ -380,15 +356,15 @@ bool modal_cancel(const char* primary=nullptr, bool after_auxiliary=false) {
     return cancel;
 }
 
-bool small_secondary_button(const char* label,bool enabled=true) {
+bool small_secondary_button(const char* label,bool enabled=true,Icon icon=Icon::none) {
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(8*ui_scale(),6*ui_scale()));
-    const bool clicked=secondary_button(label,enabled);ImGui::PopStyleVar();return clicked;
+    const bool clicked=secondary_button(label,enabled,icon);ImGui::PopStyleVar();return clicked;
 }
-bool chip_button(const char* label,bool active,ImU32 color) {
-    ImGui::PushStyleColor(ImGuiCol_Text,active?color:palette().control_ink);
-    const bool clicked=styled_button(label,active?palette().selected:palette().control,palette().control_hover,palette().selected);
-    if(active)ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(),ImGui::GetItemRectMax(),palette().selection_border,7*ui_scale(),0,ui_scale());
-    ImGui::PopStyleColor();return clicked;
+bool chip_button(const char* label,bool active,ImU32 color,Icon icon=Icon::none) {
+    return styled_button(active?Kind::selected:Kind::neutral,icon,label,true,{0,0},active?color:0);
+}
+bool menu_row(const char* label,Icon icon=Icon::none,bool selected=false,bool stay=false) {
+    theme::FontScope font(theme::fonts.body);return widgets::menu_row(label,icon,selected,ui_scale(),stay);
 }
 ImVec2 segment_size(const std::vector<const char*>& labels) {
     theme::FontScope font(theme::fonts.body);const float s=ui_scale();float width=8*s;
@@ -399,21 +375,24 @@ ImVec2 segment_size(const std::vector<const char*>& labels) {
 bool segmented_control(const char* id,const std::vector<const char*>& labels,int& active) {
     theme::FontScope font(theme::fonts.body);const auto s=ui_scale();const auto size=segment_size(labels);
     const auto origin=ImGui::GetCursorScreenPos();auto* draw=ImGui::GetWindowDrawList();
-    draw->AddRectFilled(origin,ImVec2(origin.x+size.x,origin.y+size.y),palette().segment_track,9*s);
-    draw->AddRect(origin,ImVec2(origin.x+size.x,origin.y+size.y),palette().control_border,9*s,0,s);
+    draw->AddRectFilled(origin,ImVec2(origin.x+size.x,origin.y+size.y),widgets::styled(palette().segment_track),10*s);
+    draw->AddRect(origin,ImVec2(origin.x+size.x,origin.y+size.y),widgets::styled(palette().raise_border),10*s,0,s);
     ImGui::Dummy(size);const auto next=ImGui::GetCursorScreenPos();float x=origin.x+4*s;bool changed=false;
     ImGui::PushID(id);
     for(std::size_t i=0;i<labels.size();++i) {
         ImGui::PushID(static_cast<int>(i));const bool selected=active==static_cast<int>(i);
         const auto width=ImGui::CalcTextSize(labels[i]).x+24*s;ImGui::SetCursorScreenPos(ImVec2(x,origin.y+4*s));
-        ImGui::PushStyleColor(ImGuiCol_Text,selected?(theme::light?palette().accent_ink:palette().ink):palette().sub);
-        ImGui::PushStyleColor(ImGuiCol_Button,selected?palette().segment_active:theme::rgb(0,0));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered,selected?palette().segment_active:palette().hover);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive,palette().selected);
-        ImGui::PushStyleColor(ImGuiCol_Border,selected?(theme::light?palette().control_border:palette().selection_border):theme::rgb(0,0));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize,selected?s:0.f);
-        if(body_button(labels[i],ImVec2(width,size.y-8*s))){active=static_cast<int>(i);changed=true;}
-        ImGui::PopStyleVar();ImGui::PopStyleColor(5);ImGui::PopID();x+=width+3*s;
+const ImVec2 tab{width,size.y-8*s};
+        if(selected)widgets::raised(draw,{x,origin.y+4*s},{x+tab.x,origin.y+4*s+tab.y},7*s,s,
+            theme::light?widgets::neutral_surface():widgets::Surface{palette().raise_hover_top,palette().raise_hover_bottom,palette().border_strong});
+        const auto ink=selected?(theme::light?palette().accent_ink:palette().ink):palette().sub;
+        // The raised thumb is painted above, so the button itself only adds hover, label and focus.
+        ImGui::PushStyleColor(ImGuiCol_Text,ink);ImGui::PushStyleColor(ImGuiCol_Button,theme::rgb(0,0));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered,selected?theme::rgb(0,0):palette().hover);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive,selected?theme::rgb(0,0):palette().selected);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize,0.f);
+        if(ImGui::Button(labels[i],tab)){active=static_cast<int>(i);changed=true;}
+        ImGui::PopStyleVar();ImGui::PopStyleColor(4);ImGui::PopID();x+=width+3*s;
     }
     ImGui::PopID();ImGui::SetCursorScreenPos(next);return changed;
 }
@@ -424,8 +403,7 @@ bool disclosure(const char* label,bool& open) {
     const bool hover=ImGui::IsItemHovered();
     if(hover)draw->AddRectFilled(p,{p.x+w,p.y+h},palette().hover,7*s);
     const auto color=hover?palette().ink:palette().sub;const float x=p.x+14*s,y=p.y+h*.5f;
-    if(open)draw->AddTriangleFilled({x-4*s,y-2*s},{x+4*s,y-2*s},{x,y+3*s},color);
-    else draw->AddTriangleFilled({x-2*s,y-4*s},{x+3*s,y},{x-2*s,y+4*s},color);
+    widgets::draw_icon(draw,open?Icon::chevron_down:Icon::chevron_right,{x,y},15*s,color,2.f);
     theme::FontScope font(theme::fonts.small);
     draw->AddText({p.x+26*s,y-ImGui::GetFontSize()*.5f},color,label);
     return open;
@@ -433,13 +411,8 @@ bool disclosure(const char* label,bool& open) {
 bool disclosure(const char* label) {
     return disclosure(label,*ImGui::GetStateStorage()->GetBoolRef(ImGui::GetID(label)));
 }
-bool small_checkbox(const char* id,bool* value) {
-    theme::FontScope font(theme::fonts.small);const float pad=3*ui_scale();
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{pad,pad});
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding,5*ui_scale());
-    const bool changed=ImGui::Checkbox(id,value);ImGui::PopStyleVar(2);return changed;
-}
 float small_checkbox_size(){return theme::fonts.small->FontSize+6*ui_scale();}
+bool small_checkbox(const char* id,bool* value){return widgets::checkbox(id,value,small_checkbox_size(),ui_scale());}
 
 struct TextSegment {std::string text;ImU32 color;};
 // Draws as many whole segments as fit and returns the end position.
@@ -461,11 +434,24 @@ std::vector<TextSegment> evidence_segments(std::size_t written,std::size_t faile
     if(mentioned)out.push_back({u8"提及 "+std::to_string(mentioned),palette().muted});
     return out;
 }
-void draw_file_icon(ImDrawList* draw,ImVec2 center,bool directory) {
-    const float s=ui_scale();const auto color=directory?palette().amber:palette().accent_ink;
-    draw->AddRect({center.x-6*s,center.y-6*s},{center.x+7*s,center.y+6*s},color,2*s,0,1.4f*s);
-    if(directory)draw->AddRectFilled({center.x-6*s,center.y-9*s},{center.x+s,center.y-5*s},color,s);
-    else for(int j:{-2,2})draw->AddLine({center.x-3*s,center.y+j*s},{center.x+4*s,center.y+j*s},color,s);
+struct FileLook {Icon icon;ImU32 color;};
+FileLook file_look(std::string_view path,bool directory) {
+    if(directory)return {Icon::folder,palette().amber};
+    const auto dot=path.find_last_of("./\\");
+    if(dot!=std::string_view::npos&&path[dot]=='.') {
+        const auto extension=lower_ascii_copy(std::string(path.substr(dot+1)));
+        const auto any=[&](std::initializer_list<std::string_view> list){return std::find(list.begin(),list.end(),extension)!=list.end();};
+        if(any({"png","jpg","jpeg","gif","bmp","webp","svg","ico","tif","tiff","exr","hdr","mp4","mov"}))
+            return {Icon::image,theme::rgb(theme::light?0x076882:0x67D6EF)};
+        if(any({"c","cc","cpp","cxx","h","hh","hpp","py","js","jsx","ts","tsx","rs","go","java","kt","cs","swift","rb","php","lua",
+                "sh","ps1","bat","cmd","cmake","html","css","scss","vue","sql","json","jsonl","yaml","yml","toml","xml","glsl","hlsl","shader"}))
+            return {Icon::code,theme::rgb(theme::light?0x7744BA:0xC8A6FF)};
+    }
+    return {Icon::file,palette().accent_ink};
+}
+void draw_file_icon(ImDrawList* draw,ImVec2 center,std::string_view path,bool directory) {
+    const auto look=file_look(path,directory);const float s=ui_scale();
+    widgets::icon_tile(draw,look.icon,center,28*s,look.color,s);
 }
 
 void draw_highlighted_text(ImDrawList* draw_list, const ImVec2& pos, ImU32 color, const std::string& text,
@@ -1217,26 +1203,32 @@ struct GuiPanels::Impl {
         auto* draw=ImGui::GetWindowDrawList();
         draw->AddRectFilled(window,ImVec2(window.x+width,window.y+58*s),palette().header);
         draw->AddLine(ImVec2(window.x,window.y+58*s),ImVec2(window.x+width,window.y+58*s),palette().border,s);
-        const char* mode_label=theme::light?u8"深色":u8"浅色";
-        const float probe_w=button_width(u8"探测 Agent"),workspace_w=button_width(u8"关联工作区"),import_w=button_width(u8"导入");
-        const float rescan_w=button_width(u8"重扫"),mode_w=button_width(mode_label);
-        const char* status=u8"● 只读 · 零网络";
-        const auto status_extent=[&](const char* label){theme::FontScope small(theme::fonts.small);const auto size=ImGui::CalcTextSize(label);return ImVec2(size.x+12*s,size.y+4*s);};
+        // Icons are the first thing to go when the window is narrow.
+        bool icons=true;const auto icon=[&](Icon value){return icons?value:Icon::none;};
+        float probe_w=0,workspace_w=0,import_w=0,rescan_w=0;const float mode_w=ImGui::GetFrameHeight();
+        const auto measure=[&] {
+            probe_w=button_width(u8"探测 Agent",icon(Icon::search));workspace_w=button_width(u8"关联工作区",icon(Icon::folder_plus));
+            import_w=button_width(u8"导入",icon(Icon::download));rescan_w=button_width(u8"重扫",icon(Icon::refresh));
+        };
+        measure();
+        const char* status=u8"只读 · 零网络";
+        const auto status_extent=[&](const char* label){theme::FontScope small(theme::fonts.small);const auto size=ImGui::CalcTextSize(label);return ImVec2(size.x+32*s,size.y+4*s);};
         auto status_size=status_extent(status);
         std::vector<const char*> tabs={u8"会话与产物",u8"规则同步 (RuleSync)"};
         float brand_text_width;
         {theme::FontScope heading(theme::fonts.heading);brand_text_width=ImGui::CalcTextSize("AgentTrace").x;}
         bool show_brand_text=true;
-        float actions_w=probe_w+workspace_w+import_w+rescan_w+mode_w+4*gap+12*s+status_size.x;
+        const auto actions=[&]{return probe_w+workspace_w+import_w+rescan_w+mode_w+4*gap+12*s+status_size.x;};
+        float actions_w=actions();
         float brand_w=32*s+10*s+brand_text_width+24*s;
+        if(2*margin+brand_w+segment_size(tabs).x+16*s+actions_w>width){icons=false;measure();actions_w=actions();}
         if(2*margin+brand_w+segment_size(tabs).x+16*s+actions_w>width){show_brand_text=false;brand_w=32*s+16*s;}
         if(2*margin+brand_w+segment_size(tabs).x+16*s+actions_w>width)tabs={u8"会话检索","RuleSync"};
         if(2*margin+brand_w+segment_size(tabs).x+16*s+actions_w>width){
-            status=u8"● 只读 · 离线";status_size=status_extent(status);
-            actions_w=probe_w+workspace_w+import_w+rescan_w+mode_w+4*gap+12*s+status_size.x;
+            status=u8"只读 · 离线";status_size=status_extent(status);actions_w=actions();
         }
         const auto logo=ImVec2(window.x+margin,center_y-16*s);
-        draw->AddRectFilled(logo,ImVec2(logo.x+32*s,logo.y+32*s),palette().accent,8*s);
+        widgets::raised(draw,logo,ImVec2(logo.x+32*s,logo.y+32*s),9*s,s,widgets::button_look(Kind::primary,false,false,0).surface);
         {theme::FontScope heading(theme::fonts.heading);const auto letter=ImGui::CalcTextSize("A");
          draw->AddText(ImVec2(logo.x+(32*s-letter.x)*.5f,center_y-letter.y*.5f),palette().on_accent,"A");
          if(show_brand_text)draw->AddText(ImVec2(logo.x+42*s,center_y-ImGui::GetFontSize()*.5f),palette().ink,"AgentTrace");}
@@ -1246,38 +1238,41 @@ struct GuiPanels::Impl {
         float x=window.x+width-margin-actions_w;
         const float button_h=ImGui::GetFrameHeight();
         const auto place=[&](){ImGui::SetCursorScreenPos(ImVec2(x,center_y-button_h*.5f));};
-        place();if(agents.empty()?primary_button(u8"探测 Agent"):secondary_button(u8"探测 Agent"))pending_scan=ScanRequest{ScanKind::probe};x+=probe_w+gap;
-        place();if(secondary_button(u8"关联工作区"))pending_scan=ScanRequest{ScanKind::workspace_choices};
-        if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",u8"授权工程或产物目录（如 Captures），仅只读核验磁盘存在性");
+        place();if(agents.empty()?primary_button(u8"探测 Agent",true,icon(Icon::search)):secondary_button(u8"探测 Agent",true,icon(Icon::search)))pending_scan=ScanRequest{ScanKind::probe};x+=probe_w+gap;
+        place();if(secondary_button(u8"关联工作区",true,icon(Icon::folder_plus)))pending_scan=ScanRequest{ScanKind::workspace_choices};
+        if(ImGui::IsItemHovered())widgets::tooltip("%s",u8"授权工程或产物目录（如 Captures），仅只读核验磁盘存在性");
         x+=workspace_w+gap;
-        place();if(secondary_button(u8"导入"))ImGui::OpenPopup("##import_popup");x+=import_w+gap;
+        place();if(secondary_button(u8"导入",true,icon(Icon::download)))ImGui::OpenPopup("##import_popup");x+=import_w+gap;
+        widgets::popup_below_item(s);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,{widgets::popup_padding(s),widgets::popup_padding(s)});ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{0,2*s});
         if(ImGui::BeginPopup("##import_popup")) {
-            if(ImGui::MenuItem(u8"添加授权目录...")) {
+            if(menu_row(u8"添加授权目录...",Icon::folder_plus)) {
                 const auto picked=win::pick_folder(owner_hwnd,u8"选择要授权只读访问的会话根目录");
                 if(picked.ok)pending_scan=ScanRequest{ScanKind::directory,picked.path_utf8};
                 else if(!picked.cancelled)notify_toolbar(false,picked.message);
             }
-            if(ImGui::MenuItem(u8"选择 JSON 会话文件...")) {
+            if(menu_row(u8"选择 JSON 会话文件...",Icon::file)) {
                 const auto picked=win::pick_open_json(owner_hwnd,u8"选择要只读导入的 JSON 会话文件");
                 if(picked.ok)pending_scan=ScanRequest{ScanKind::import_path,picked.path_utf8};
                 else if(!picked.cancelled)notify_toolbar(false,picked.message);
             }
-            if(ImGui::MenuItem(u8"选择会话或导出目录...")) {
+            if(menu_row(u8"选择会话或导出目录...",Icon::folder)) {
                 const auto picked=win::pick_folder(owner_hwnd,u8"选择要只读导入的会话或导出目录");
                 if(picked.ok)pending_scan=ScanRequest{ScanKind::import_path,picked.path_utf8};
                 else if(!picked.cancelled)notify_toolbar(false,picked.message);
             }
             ImGui::EndPopup();
         }
-        place();if(secondary_button(u8"重扫"))pending_scan=ScanRequest{ScanKind::rescan};if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",u8"重新扫描已授权来源（F5）");x+=rescan_w+gap;
-        place();if(secondary_button(mode_label)) {
+        ImGui::PopStyleVar(2);
+        place();if(secondary_button(u8"重扫",true,icon(Icon::refresh)))pending_scan=ScanRequest{ScanKind::rescan};if(ImGui::IsItemHovered())widgets::tooltip("%s",u8"重新扫描已授权来源（F5）");x+=rescan_w+gap;
+        place();if(styled_button(Kind::neutral,theme::light?Icon::moon:Icon::sun,"##theme",true,{mode_w,mode_w})) {
             const auto result=guarded([&](){backend->set_theme_mode(theme::light?"dark":"light");return ActionResult{true,{}};});
             if(!result.ok)notify_toolbar(false,result.message);
         }
-        if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",theme::light?u8"深色主题 / Obsidian Dark":u8"浅色主题 / Studio Light");
+        if(ImGui::IsItemHovered())widgets::tooltip("%s",theme::light?u8"切换到深色主题":u8"切换到浅色主题");
         x+=mode_w+12*s;
         ImGui::SetCursorScreenPos(ImVec2(x,center_y-status_size.y*.5f));
-        badge(status,read_only_guard_cache&&offline_cache?palette().green:palette().amber);
+        badge(status,read_only_guard_cache&&offline_cache?palette().green:palette().amber,Icon::shield);
         ImGui::SetCursorScreenPos(ImVec2(window.x,window.y+std::floor(59*s)));
     }
 
@@ -1373,7 +1368,7 @@ struct GuiPanels::Impl {
                             {left+length*(.75f*pulse+.25f),origin.y+height},palette().blue);
         ImGui::SetCursorScreenPos({origin.x+width-106*s,origin.y+5*s});
         ImGui::BeginDisabled(cancelling || state.refreshing);
-        if (body_button(u8"取消扫描",{98*s,28*s})) scan.cancel();
+        if (styled_button(Kind::neutral,Icon::none,u8"取消扫描",true,{98*s,28*s})) scan.cancel();
         ImGui::EndDisabled();
         ImGui::SetCursorScreenPos(origin);ImGui::Dummy({width,height});
     }
@@ -1389,15 +1384,15 @@ struct GuiPanels::Impl {
         theme::FontScope font(theme::fonts.small);
         auto* draw=ImGui::GetWindowDrawList();
         draw->AddRectFilled(origin,{origin.x+width,origin.y+height},theme::pill_background(color),6*s);
-        const float details_w=button_width(u8"查看详情"),close_w=button_width(u8"× 关闭");
+        const float details_w=button_width(u8"查看详情"),close_w=button_width(u8"关闭",Icon::close);
         const float buttons=details_w+close_w+6*s;
         draw_text_elided(draw,{origin.x+10*s,origin.y+(height-ImGui::GetFontSize())*.5f},
                          color,toolbar_notice.summary,width-buttons-20*s);
         ImGui::PushID("toolbar_notice");
         ImGui::SetCursorScreenPos({origin.x+width-buttons,origin.y+5*s});
-        if (body_button(u8"查看详情",{details_w,28*s})) request_details=true;
+        if (styled_button(Kind::neutral,Icon::none,u8"查看详情",true,{details_w,28*s})) request_details=true;
         ImGui::SameLine(0,6*s);
-        if (body_button(u8"× 关闭",{close_w,28*s})) toolbar_notice.clear();
+        if (styled_button(Kind::neutral,Icon::close,u8"关闭",true,{close_w,28*s})) toolbar_notice.clear();
         ImGui::PopID();
         ImGui::SetCursorScreenPos(origin);
         ImGui::Dummy({width,height});
@@ -1432,7 +1427,7 @@ struct GuiPanels::Impl {
             while(clipper.Step())for(int i=clipper.DisplayStart;i<clipper.DisplayEnd;++i)draw_line(i);
         }
         ImGui::EndChild();
-        if (secondary_button(u8"复制全部诊断")) {
+        if (secondary_button(u8"复制全部诊断",true,Icon::copy)) {
             std::string text=toolbar_notice.summary;
             for(const auto& line:toolbar_notice.details)text+="\r\n"+line.text;
             const auto result=win::copy_text_to_clipboard(owner_hwnd,text);
@@ -1507,7 +1502,7 @@ struct GuiPanels::Impl {
         if(hover) {
             auto tip=title+"\n"+std::to_string(sessions)+u8" 个会话 · "+format_bytes(bytes);
             if(grouping&&index>=0)tip+="\n"+projects[static_cast<std::size_t>(index)].root_path;
-            ImGui::SetTooltip("%s",tip.c_str());
+            widgets::tooltip("%s",tip.c_str());
         }
         ImGui::PopID();
         if(clicked){selected_project=grouping?index:-1;selected_agent=grouping||index<0?"":title;refresh_results();}
@@ -1537,14 +1532,14 @@ struct GuiPanels::Impl {
             for(const auto& source:sources) {
                 ImGui::PushID(source.root_path.c_str());
                 const float start=ImGui::GetCursorPosX();
-                const float right=ImGui::GetContentRegionAvail().x-button_width(u8"移除",8*s);
+                const float right=ImGui::GetContentRegionAvail().x-small_button_width(u8"移除");
                 ImGui::AlignTextToFramePadding();
                 text_color_str(palette().sub,fit_text(source.name,right-8*s));
                 ImGui::SameLine(start+right);
                 if(small_secondary_button(u8"移除"))remove=source.root_path;
-                if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",u8"仅从扫描列表中移除，不删除磁盘文件");
+                if(ImGui::IsItemHovered())widgets::tooltip("%s",u8"仅从扫描列表中移除，不删除磁盘文件");
                 text_color_str(palette().muted,fit_path(source.root_path,ImGui::GetContentRegionAvail().x));
-                if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",source.root_path.c_str());
+                if(ImGui::IsItemHovered())widgets::tooltip("%s",source.root_path.c_str());
                 ImGui::Separator();ImGui::PopID();
             }
             if(!remove.empty()) {
@@ -1564,15 +1559,19 @@ struct GuiPanels::Impl {
         theme::FontScope body(theme::fonts.body);const float s=ui_scale(),w=ImGui::GetContentRegionAvail().x;
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{12*s,10*s});
         const bool has_query=!search_query.empty();
-        ImGui::SetNextItemWidth(has_query?w-button_width(u8"清空")-8*s:w);
+        const auto field=ImGui::GetCursorScreenPos();const float field_h=ImGui::GetFrameHeight();
+        ImGui::SetNextItemWidth(has_query?w-button_width(u8"清空",Icon::close)-8*s:w);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{38*s,10*s}); // Room for the magnifier.
         if(focus_search){ImGui::SetKeyboardFocusHere();focus_search=false;}
         const bool entered=input_text_with_hint_string("##search_input",u8"搜索对话、文件名或路径（Ctrl+F）",search_query,ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::PopStyleVar();widgets::focus_ring(s);
+        widgets::draw_icon(ImGui::GetWindowDrawList(),Icon::search,{field.x+20*s,field.y+field_h*.5f},17*s,ImGui::IsItemActive()?palette().accent_ink:palette().muted);
         if(entered){
             const bool path_query=search_query.find_first_of("/\\.")!=std::string::npos;
             if(search_view!=2)search_view=search_query.empty()?0:path_query?2:1;
             refresh_results();
         }
-        if(has_query){ImGui::SameLine(0,8*s);if(secondary_button(u8"清空")){search_query.clear();search_view=0;refresh_results();}}
+        if(has_query){ImGui::SameLine(0,8*s);if(secondary_button(u8"清空",true,Icon::close)){search_query.clear();search_view=0;refresh_results();}}
         ImGui::PopStyleVar();
         if(segmented_control("##search_views",{u8"全部会话",u8"搜索命中",u8"文件与产物"},search_view)) {
             if(search_view==0)search_query.clear();
@@ -1582,26 +1581,30 @@ struct GuiPanels::Impl {
         const auto count=search_view==0?results.sessions.size():search_view==1?results.keyword_hits.size():results.files.size();
         const bool paged=results.has_more||search_offset;
         const auto head=ImGui::GetCursorScreenPos();const float row=30*s;
-        const float page_w=button_width(u8"◀",8*s)+button_width(u8"▶",8*s)+6*s;
+        const float page_w=widgets::step_pair_width("##prev","##next",8*s,s);
         {theme::FontScope small(theme::fonts.small);
          const char* unit=search_view==0?u8" 个会话":search_view==1?u8" 个命中轮次":u8" 个文件";
          const auto caption=paged&&count?u8"第 "+std::to_string(search_offset+1)+"-"+std::to_string(search_offset+count)+u8" 项":std::to_string(count)+unit;
          ImGui::GetWindowDrawList()->AddText({head.x+2*s,head.y+(row-ImGui::GetFontSize())*.5f},palette().sub,caption.c_str());
          if(!scope.empty()) {
              const float x=ImGui::CalcTextSize(caption.c_str()).x+14*s;
-             const auto label=u8"× "+fit_text(scope,w-x-(paged?page_w+10*s:0)-34*s)+"##scope_chip";
+             const auto label=fit_text(scope,w-x-(paged?page_w+10*s:0)-42*s)+"##scope_chip";
              ImGui::SetCursorScreenPos({head.x+x,head.y+3*s});
-             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{8*s,4*s});ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize,0.f);
-             ImGui::PushStyleColor(ImGuiCol_Button,palette().selected);ImGui::PushStyleColor(ImGuiCol_Text,palette().accent_ink);
-             const bool clear=ImGui::Button(label.c_str());
-             ImGui::PopStyleColor(2);ImGui::PopStyleVar(2);
-             if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",u8"清除筛选");
+             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{8*s,4*s});
+             widgets::ButtonOptions chip;chip.kind=Kind::selected;chip.icon=Icon::close;chip.trailing=true;
+             const bool clear=widgets::button(label.c_str(),chip,s);
+             ImGui::PopStyleVar();
+             if(ImGui::IsItemHovered())widgets::tooltip("%s",u8"清除筛选");
              if(clear){selected_agent.clear();selected_project=-1;refresh_results();}
          }}
         if(paged) {
             ImGui::SetCursorScreenPos({head.x+w-page_w,head.y});
-            if(small_secondary_button(u8"◀",search_offset>0)){search_offset=search_offset>=50?search_offset-50:0;refresh_results(false);}
-            ImGui::SameLine(0,6*s);if(small_secondary_button(u8"▶",results.has_more)){search_offset+=50;refresh_results(false);}
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{8*s,6*s});
+            const int step=widgets::step_pair("##prev","##next",search_offset>0,results.has_more,s);
+            ImGui::PopStyleVar();
+            if(step<0)search_offset=search_offset>=50?search_offset-50:0;
+            if(step>0)search_offset+=50;
+            if(step)refresh_results(false);
         }
         ImGui::SetCursorScreenPos({head.x,head.y+row+4*s});
         if(!results.ok){wrapped_str(palette().red,results.error);return;}
@@ -1617,8 +1620,11 @@ struct GuiPanels::Impl {
         ImGui::PushID(card_id.c_str());const bool clicked=ImGui::InvisibleButton("##result",ImVec2(width,height),ImGuiButtonFlags_EnableNav);
         const bool hovered=ImGui::IsItemHovered();
         if(ImGui::IsItemVisible()) {
-            draw->AddRectFilled(pos,ImVec2(pos.x+width,pos.y+height),selected?palette().selected:palette().surface,9*s);
-            draw->AddRect(pos,ImVec2(pos.x+width,pos.y+height),selected?palette().selection_border:(hovered?palette().border_strong:palette().card_border),9*s,0,selected?1.5f*s:s);
+            const ImVec2 end(pos.x+width,pos.y+height);
+            widgets::soft_shadow(draw,pos,end,10*s,s,hovered?1.8f:1.f,selected?palette().accent:IM_COL32(15,23,42,255));
+            draw->AddRectFilled(pos,end,palette().surface,10*s);
+            if(selected)draw->AddRectFilled(pos,end,palette().selected,10*s);
+            draw->AddRect(pos,end,selected?palette().selection_border:(hovered?palette().border_strong:palette().card_border),10*s,0,selected?1.5f*s:s);
             {theme::FontScope bold(theme::fonts.bold);draw_text_elided(draw,ImVec2(pos.x+pad,pos.y+13*s),palette().ink,title,width-2*pad);}
             theme::FontScope small(theme::fonts.small);
             draw_highlighted_text(draw,ImVec2(pos.x+pad,pos.y+39*s),palette().sub,snippet,keyword,width-2*pad);
@@ -1626,7 +1632,7 @@ struct GuiPanels::Impl {
             draw->AddText({pos.x+width-pad-time_width,y},palette().muted,time.c_str());
             draw->AddCircleFilled({pos.x+pad+4*s,y+ImGui::GetFontSize()*.5f},3.5f*s,dot);
             draw_segments(draw,{pos.x+pad+14*s,y},pos.x+width-pad-time_width-10*s,meta);
-            if(hovered)ImGui::SetTooltip("%s\n%s",fit_text(title,720*s).c_str(),card_id.c_str());
+            if(hovered)widgets::tooltip("%s\n%s",fit_text(title,720*s).c_str(),card_id.c_str());
         }
         ImGui::PopID();
         if(clicked&&!turn_id.empty())pending_turn=turn_id;
@@ -1673,8 +1679,8 @@ struct GuiPanels::Impl {
             ImGui::PushID(i);if(ImGui::InvisibleButton("##file",{w,h},ImGuiButtonFlags_EnableNav))picked=std::size_t(i);ImGui::PopID();
             const bool hover=ImGui::IsItemHovered();
             if(selected||hover)draw->AddRectFilled(p,{p.x+w,p.y+h-s},selected?palette().selected:palette().hover,8*s);
-            draw_file_icon(draw,{p.x+pad+7*s,p.y+20*s},file.directory);
-            const float x=p.x+pad+24*s,right=p.x+w-pad;
+            draw_file_icon(draw,{p.x+pad+14*s,p.y+28*s},file.path,file.directory);
+            const float x=p.x+pad+40*s,right=p.x+w-pad;
             float date_width;
             {theme::FontScope small(theme::fonts.small);const auto date=file.last_activity.substr(0,10);
              date_width=ImGui::CalcTextSize(date.c_str()).x;draw->AddText({right-date_width,p.y+13*s},palette().muted,date.c_str());}
@@ -1688,7 +1694,7 @@ struct GuiPanels::Impl {
              draw_segments(draw,{right-state_width+10*s,p.y+55*s},right+s,state);
              draw_segments(draw,{x,p.y+55*s},right-state_width,evidence_segments(file.write_success,file.write_failed,file.read_only,file.mention_only));}
             draw->AddLine({p.x,p.y+h-s},{p.x+w,p.y+h-s},palette().border,s);
-            if(hover)ImGui::SetTooltip("%s",file.path.c_str());
+            if(hover)widgets::tooltip("%s",file.path.c_str());
         }
         ImGui::PopStyleVar();ImGui::EndChild();
         if(picked<results.files.size()) {
@@ -1702,60 +1708,64 @@ struct GuiPanels::Impl {
         if(turn.turns.empty())return;
         const float s=ui_scale(),w=ImGui::GetContentRegionAvail().x;
         const auto pos=ImGui::GetCursorScreenPos();
-        const char* prev=u8"◀ 上一轮";const char* next=u8"下一轮 ▶";
+const char* prev=u8"上一轮";const char* next=u8"下一轮";
         std::size_t index=0;for(std::size_t i=0;i<turn.turns.size();++i)if(turn.turns[i].id==turn.turn_id)index=i;
-        const auto label=u8"第 "+std::to_string(index+1)+" / "+std::to_string(turn.turns.size())+u8" 轮";
-        const float left=button_width(prev),right=button_width(next);
+        const float steps=widgets::step_pair_width(prev,next,ImGui::GetStyle().FramePadding.x,s),field=w-steps-8*s;
         std::string target;
-        if(secondary_button(prev,index>0))target=turn.turns[index-1].id;
-        ImGui::SetCursorScreenPos({pos.x+left+8*s,pos.y});
-        ImGui::SetNextItemWidth(w-left-right-16*s);
-        ImGui::PushStyleColor(ImGuiCol_FrameBg,palette().selected);ImGui::PushStyleColor(ImGuiCol_Text,palette().accent_ink);
-        const bool open=ImGui::BeginCombo("##jump",label.c_str(),ImGuiComboFlags_HeightLarge);
-        ImGui::PopStyleColor(2);
-        if(open) {
+        auto label=u8"第 "+std::to_string(index+1)+" / "+std::to_string(turn.turns.size())+u8" 轮";
+        if(!turn.turns[index].summary.empty())label+=u8"  ·  "+turn.turns[index].summary;
+        if(widgets::begin_select("##jump",fit_text(label,field-52*s).c_str(),field,s)) {
+            const float row_w=field-60*s;
             for(std::size_t i=0;i<turn.turns.size();++i){
                 const auto& t=turn.turns[i];ImGui::PushID(int(i));
                 const auto line=u8"第 "+std::to_string(t.ordinal)+u8" 轮  ·  "+(t.summary.empty()?u8"未记录用户提问":t.summary);
-                if(ImGui::Selectable(fit_text(line,w-36*s).c_str(),i==index))target=t.id;
+                if(menu_row((fit_text(line,row_w-28*s)+"##turn").c_str(),Icon::none,i==index))target=t.id;
                 if(i==index)ImGui::SetItemDefaultFocus();
                 ImGui::PopID();
             }
             ImGui::EndCombo();
         }
-        ImGui::SetCursorScreenPos({pos.x+w-right,pos.y});
-        if(secondary_button(next,index+1<turn.turns.size()))target=turn.turns[index+1].id;
+        ImGui::SetCursorScreenPos({pos.x+w-steps,pos.y});
+        const int step=widgets::step_pair(prev,next,index>0,index+1<turn.turns.size(),s);
+        if(step)target=turn.turns[step<0?index-1:index+1].id;
         if(!target.empty())select_turn(target,true);
     }
     // Each card is one target: click anywhere to reveal the location in Explorer.
     void draw_location_card() {
         const float s=ui_scale();const auto origin=ImGui::GetCursorScreenPos();
-        const auto gap=8*s,w=(ImGui::GetContentRegionAvail().x-2*gap)/3.f,h=54*s;
+        const auto gap=10*s,w=(ImGui::GetContentRegionAvail().x-2*gap)/3.f,h=58*s;
         auto* draw=ImGui::GetWindowDrawList();
-        const auto location=[&](int index,const char* title,const std::string& path,bool available) {
+        const auto location=[&](int index,Icon icon,ImU32 color,const char* title,const std::string& path,bool available) {
             const auto x=origin.x+index*(w+gap),y=origin.y;
             ImGui::SetCursorScreenPos({x,y});ImGui::PushID(index);
             ImGui::BeginDisabled(!available);
             const bool clicked=ImGui::InvisibleButton("##location",{w,h},ImGuiButtonFlags_EnableNav);
             ImGui::EndDisabled();ImGui::PopID();
             const bool hover=available&&ImGui::IsItemHovered();
-            draw->AddRectFilled({x,y},{x+w,y+h},hover?palette().hover:palette().elevated,8*s);
-            if(hover)draw->AddRect({x,y},{x+w,y+h},palette().control_border_hover,8*s,0,s);
-            float open_width=0;
-            {theme::FontScope small(theme::fonts.small);
-             if(available){open_width=ImGui::CalcTextSize(u8"打开").x+8*s;draw->AddText({x+w-open_width-2*s,y+9*s},palette().accent_ink,u8"打开");}
-             draw_text_elided(draw,{x+10*s,y+9*s},palette().sub,title,w-20*s-open_width);}
+const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
+            const ImVec2 a{x,y},b{x+w,y+h};
+            if(path.empty()) { // Nothing recorded: keep the slot, but don't let it look clickable.
+                draw->AddRectFilled(a,b,palette().elevated,10*s);draw->AddRect(a,b,palette().border,10*s,0,s);
+            } else widgets::raised(draw,a,b,10*s,s,widgets::neutral_surface(hover,held));
+            widgets::icon_tile(draw,icon,{x+28*s,y+h*.5f},34*s,path.empty()?palette().muted:color,s);
+            const float tx=x+54*s;float right=x+w-12*s;
+            if(available) {
+                widgets::draw_icon(draw,Icon::open,{right-8*s,y+h*.5f},17*s,hover?palette().accent_ink:palette().muted,2.f);
+                right-=26*s;
+            }
+            {theme::FontScope small(theme::fonts.small);draw_text_elided(draw,{tx,y+10*s},palette().sub,title,right-tx);}
             const auto name=path.substr(path.find_last_of("/\\")+1);
-            draw_text_elided(draw,{x+10*s,y+29*s},path.empty()?palette().muted:palette().ink,path.empty()?u8"未记录":name,w-20*s);
-            if(!path.empty()&&ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))ImGui::SetTooltip("%s",path.c_str());
+            draw_text_elided(draw,{tx,y+30*s},path.empty()?palette().muted:palette().ink,path.empty()?u8"未记录":name,right-tx);
+            if(!path.empty()&&ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))widgets::tooltip(available?u8"在资源管理器中打开\n%s":"%s",path.c_str());
             if(clicked){const auto result=win::reveal_in_explorer(owner_hwnd,path);notify_trace(result.ok,result.message);}
         };
-        location(0,u8"对话日志",turn.conversation_log_path,!turn.conversation_log_path.empty());
+        const auto violet=theme::rgb(theme::light?0x7744BA:0xC8A6FF);
+        location(0,Icon::chat,palette().accent_ink,u8"对话日志",turn.conversation_log_path,!turn.conversation_log_path.empty());
         const auto process=turn.intermediate_paths.empty()?std::string():turn.intermediate_paths.front();
-        location(1,u8"中间过程目录",process,!process.empty());
-        if(!turn.artifact_directory.empty())location(2,u8"产物目录",turn.artifact_directory,true);
-        else if(turn.candidate_artifacts.empty())location(2,u8"主要产物",{},false);
-        else location(2,u8"主要产物",turn.candidate_artifacts.front().path,turn.candidate_artifacts.front().existence==DiskExistence::exists);
+        location(1,Icon::folder,palette().amber,u8"中间过程目录",process,!process.empty());
+        if(!turn.artifact_directory.empty())location(2,Icon::box,violet,u8"产物目录",turn.artifact_directory,true);
+        else if(turn.candidate_artifacts.empty())location(2,Icon::box,violet,u8"主要产物",{},false);
+        else location(2,Icon::box,violet,u8"主要产物",turn.candidate_artifacts.front().path,turn.candidate_artifacts.front().existence==DiskExistence::exists);
         ImGui::SetCursorScreenPos({origin.x,origin.y+h+10*s});
     }
     // One scrolling reader. Heights are cached because a message can be megabytes long.
@@ -1775,18 +1785,23 @@ struct GuiPanels::Impl {
             const bool user=message.role=="user";
             {theme::FontScope small(theme::fonts.small);
              if(i)ImGui::Dummy({0,2*s});
-             text_color(user?palette().accent_ink:palette().green,user?u8"用户提问":u8"助手回复");}
+             const auto color=user?palette().accent_ink:palette().green;const auto at=ImGui::GetCursorScreenPos();
+             widgets::draw_icon(draw,user?Icon::user:Icon::chat,{at.x+8*s,at.y+ImGui::GetFontSize()*.5f},16*s,color,2.f);
+             ImGui::SetCursorScreenPos({at.x+22*s,at.y});text_color(color,user?u8"用户提问":u8"助手回复");}
             const float full=message_heights[i],limit=200*s;
             const bool folded=user&&!user_expanded&&full>limit+40*s;
             const float shown=folded?limit:full,pad=user?10*s:0.f,inset=user?12*s:0.f;
             const auto p=ImGui::GetCursorScreenPos();
             ImGui::Dummy({width,shown+2*pad});
             if(ImGui::IsItemVisible()) {
-                if(user)draw->AddRectFilled(p,{p.x+width,p.y+shown+2*pad},palette().elevated,8*s);
+                if(user) {
+                    const ImVec2 end{p.x+width,p.y+shown+2*pad};
+                    draw->AddRectFilled(p,end,palette().elevated,9*s);draw->AddRect(p,end,palette().border,9*s,0,s);
+                }
                 const ImVec4 clip{p.x,p.y,p.x+width,p.y+shown+2*pad};
                 draw->AddText(nullptr,0.f,{p.x+inset,p.y+pad},palette().ink,message.text.data(),message.text.data()+message.text.size(),wrap,&clip);
             }
-            if(user&&full>limit+40*s&&small_secondary_button(folded?u8"展开全文":u8"收起"))user_expanded=!user_expanded;
+            if(user&&full>limit+40*s&&small_secondary_button(folded?u8"展开全文":u8"收起",true,folded?Icon::chevron_down:Icon::chevron_up))user_expanded=!user_expanded;
             if(!message.raw.empty()&&disclosure(u8"注入的系统上下文（AGENTS.md / 环境信息）")) {
                 theme::FontScope small(theme::fonts.small);wrapped_str(palette().sub,message.raw);
             }
@@ -1797,12 +1812,18 @@ struct GuiPanels::Impl {
             theme::FontScope font(theme::fonts.mono);
             ImGui::InputTextMultiline("##turn_content",turn_content_buf.data(),turn_content_buf.size(),ImVec2(-1,std::max(180*s,height*.6f)),ImGuiInputTextFlags_ReadOnly);
         }
+        // Fade text out where it continues beyond the edge instead of slicing it.
+        const auto top=ImGui::GetWindowPos();const float bottom=top.y+ImGui::GetWindowHeight(),fade=18*s;
+        const auto solid=palette().surface,clear=with_alpha(solid,0);
+        if(ImGui::GetScrollY()>1)draw->AddRectFilledMultiColor(top,{top.x+width,top.y+fade},solid,solid,clear,clear);
+        if(ImGui::GetScrollY()<ImGui::GetScrollMaxY()-1)
+            draw->AddRectFilledMultiColor({top.x,bottom-fade},{top.x+width,bottom},clear,clear,solid,solid);
         ImGui::PopStyleVar();ImGui::EndChild();ImGui::PopID();
     }
     void file_location_action(const std::string& path,DiskExistence state,bool authorized) {
         if(state==DiskExistence::unknown&&!authorized&&eligible_workspace_path(path)) {
             if(small_secondary_button(u8"授权目录"))pending_scan=ScanRequest{ScanKind::workspace_path,path};
-            if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",u8"只读授权该文件所在目录，核验文件是否存在");
+            if(ImGui::IsItemHovered())widgets::tooltip("%s",u8"只读授权该文件所在目录，核验文件是否存在");
         } else if(small_secondary_button(u8"打开位置",state==DiskExistence::exists)) {
             const auto result=win::reveal_in_explorer(owner_hwnd,path);notify_trace(result.ok,result.message);
         }
@@ -1816,12 +1837,12 @@ struct GuiPanels::Impl {
         {theme::FontScope bold(theme::fonts.bold);const auto title=u8"文件与产物  "+std::to_string(turn.files.size());
          outer->AddText({x,head.y+12*s},palette().ink,title.c_str());x+=ImGui::CalcTextSize(title.c_str()).x+14*s;}
         const bool unknown=std::any_of(turn.files.begin(),turn.files.end(),[](const auto& f){return f.existence==DiskExistence::unknown&&!f.authorized;});
-        const float back=has_file?button_width(u8"返回对话",8*s):0.f;
+        const float back=has_file?small_button_width(u8"返回对话",Icon::back):0.f;
         {theme::FontScope small(theme::fonts.small);
          const char* hint=turn.files.empty()?u8"本会话没有记录文件路径":has_file?"":unknown?u8"部分目录未授权，点「授权目录」可只读核验":u8"点击文件查看证据链";
          draw_text_elided(outer,{x,head.y+14*s},palette().muted,hint,head.x+width-back-x-10*s);}
         bool close=false;
-        if(has_file){ImGui::SetCursorScreenPos({head.x+width-back,head.y+6*s});close=small_secondary_button(u8"返回对话");}
+        if(has_file){ImGui::SetCursorScreenPos({head.x+width-back,head.y+6*s});close=small_secondary_button(u8"返回对话",true,Icon::back);}
         ImGui::SetCursorScreenPos({head.x,head.y+(section_head+4)*s});
         if(turn.files.empty()||height<=0){ImGui::Dummy({0,0});if(close){has_file=false;selected_file_key.clear();}return;}
         std::string toggle_key,toggle_turn;
@@ -1832,7 +1853,7 @@ struct GuiPanels::Impl {
             const auto& f=turn.files[std::size_t(i)];ImGui::PushID(i);
             const auto p=ImGui::GetCursorScreenPos();auto* draw=ImGui::GetWindowDrawList();
             const bool grant=f.existence==DiskExistence::unknown&&!f.authorized&&eligible_workspace_path(f.path);
-            const auto w=ImGui::GetContentRegionAvail().x,open=button_width(grant?u8"授权目录":u8"打开位置",8*s);
+            const auto w=ImGui::GetContentRegionAvail().x,open=small_button_width(grant?u8"授权目录":u8"打开位置");
             const auto status=f.write_success?EvidenceStatus::write_success:f.write_failed?EvidenceStatus::write_failed:
                 f.read_only?EvidenceStatus::read_only:f.mention_only?EvidenceStatus::mention_only:EvidenceStatus::unknown;
             const bool candidate=f.tag==ManualTag::none&&f.candidate&&!f.write_success;
@@ -1842,19 +1863,19 @@ struct GuiPanels::Impl {
             const bool selected=has_file&&selected_file_key==f.file_key;
             if(ImGui::InvisibleButton("##row",{w-open-8*s,step},ImGuiButtonFlags_EnableNav)){toggle_key=f.file_key;toggle_turn=f.sample_turn_id;}
             const bool hover=ImGui::IsItemHovered();
-            if(hover)ImGui::SetTooltip("%s",f.path.c_str());
+            if(hover)widgets::tooltip("%s",f.path.c_str());
             if(selected||hover)draw->AddRectFilled(p,{p.x+w-open-4*s,p.y+step-s},selected?palette().selected:palette().hover,7*s);
             const float mid=p.y+step*.5f;float text_right=p.x+w-open-16*s;
-            draw_file_icon(draw,{p.x+14*s,mid},f.directory);
+            draw_file_icon(draw,{p.x+20*s,mid},f.path,f.directory);
             {theme::FontScope small(theme::fonts.small);
              // Existing files are the normal case; only exceptions need words.
              if(f.existence!=DiskExistence::exists) {
                  text_right-=ImGui::CalcTextSize(disk).x;
                  draw->AddText({text_right,mid-ImGui::GetFontSize()*.5f},existence_color(f.existence),disk);text_right-=10*s;
              }
-             const float label_width=ImGui::CalcTextSize(label).x+12*s;
+             const float label_width=ImGui::CalcTextSize(label).x+14*s;
              if(text_right-p.x>label_width+150*s){text_right-=label_width;draw_badge_at(draw,{text_right,mid-ImGui::GetFontSize()*.5f-2*s},label,label_color);text_right-=10*s;}}
-            const float tx=p.x+30*s;
+            const float tx=p.x+44*s;
             draw_text_elided(draw,{tx,mid-19*s},palette().ink,f.display_name,text_right-tx);
             {theme::FontScope small(theme::fonts.small);
              const auto prefix=f.size_label.empty()?std::string():f.size_label+"  ·  ";
@@ -1884,7 +1905,7 @@ struct GuiPanels::Impl {
         ImGui::SameLine(0,8*s);badge(disk_existence_label(file_evidence.existence),existence_color(file_evidence.existence));
         if(file_evidence.tag!=ManualTag::none){ImGui::SameLine(0,6*s);badge(manual_tag_label(file_evidence.tag),tag_color(file_evidence.tag));}
         {theme::FontScope mono(theme::fonts.mono);text_color_str(palette().sub,fit_path(file_evidence.path,width));}
-        if(ImGui::IsItemHovered())ImGui::SetTooltip("%s\n%s",file_evidence.path.c_str(),file_evidence.disk_state.c_str());
+        if(ImGui::IsItemHovered())widgets::tooltip("%s\n%s",file_evidence.path.c_str(),file_evidence.disk_state.c_str());
 
         const auto row=ImGui::GetCursorScreenPos();std::optional<ManualTag> tag;
         {theme::FontScope small(theme::fonts.small);ImGui::GetWindowDrawList()->AddText({row.x,row.y+7*s},palette().muted,u8"标记为");
@@ -1897,7 +1918,7 @@ struct GuiPanels::Impl {
         if(file_evidence.tag!=ManualTag::none){if(chip_button(u8"清除标记",false,palette().sub))tag=ManualTag::none;ImGui::SameLine(0,6*s);}
         ImGui::PopStyleVar();
         const bool grant=file_evidence.existence==DiskExistence::unknown&&!file_evidence.authorized&&eligible_workspace_path(file_evidence.path);
-        ImGui::SetCursorScreenPos({std::max(ImGui::GetCursorScreenPos().x,row.x+width-button_width(grant?u8"授权目录":u8"打开位置",8*s)),row.y});
+        ImGui::SetCursorScreenPos({std::max(ImGui::GetCursorScreenPos().x,row.x+width-small_button_width(grant?u8"授权目录":u8"打开位置")),row.y});
         file_location_action(file_evidence.path,file_evidence.existence,file_evidence.authorized);
 
         ImGui::Spacing();
@@ -1918,7 +1939,7 @@ struct GuiPanels::Impl {
                 const bool hover=ImGui::IsItemHovered();
                 if(hover){
                     if(target&&!here)draw->AddRectFilled({p.x+20*s,p.y},{p.x+w,p.y+step},palette().hover,7*s);
-                    ImGui::SetTooltip("%s\n%s",fit_text(event.summary,720*s).c_str(),!target?u8"没有对应的轮次":here?u8"就是当前轮次":u8"点击跳转到这一轮");
+                    widgets::tooltip("%s\n%s",fit_text(event.summary,720*s).c_str(),!target?u8"没有对应的轮次":here?u8"就是当前轮次":u8"点击跳转到这一轮");
                 }
                 const float cx=p.x+8*s,cy=p.y+17*s;
                 if(i>0)draw->AddLine({cx,p.y},{cx,cy},palette().border_strong,1.5f*s);
@@ -1927,7 +1948,7 @@ struct GuiPanels::Impl {
                 draw->AddCircleFilled({cx,cy},4.5f*s,evidence_color(event.status));
                 const float x=p.x+28*s;float right=p.x+w-8*s;
                 {theme::FontScope small(theme::fonts.small);const char* label=evidence_status_label(event.status);
-                 right-=ImGui::CalcTextSize(label).x+12*s;draw_badge_at(draw,{right,p.y+7*s},label,evidence_color(event.status));right-=10*s;}
+                 right-=ImGui::CalcTextSize(label).x+14*s;draw_badge_at(draw,{right,p.y+7*s},label,evidence_color(event.status));right-=10*s;}
                 const auto agent=fit_text(event.agent_name,(right-x)*.6f);
                 draw->AddText({x,p.y+8*s},palette().ink,agent.c_str());
                 const float tool=x+ImGui::CalcTextSize(agent.c_str()).x+10*s;
@@ -1952,18 +1973,18 @@ struct GuiPanels::Impl {
             if(has_file){ImGui::Spacing();draw_evidence_section();}
             return;
         }
-        const float copy_w=button_width(u8"复制整轮"),export_w=button_width(u8"脱敏导出 MD"),actions_w=copy_w+export_w+8*s;
+        const float copy_w=button_width(u8"复制整轮",Icon::copy),export_w=button_width(u8"脱敏导出 MD",Icon::upload),actions_w=copy_w+export_w+8*s;
         {theme::FontScope heading(theme::fonts.heading);const auto shown=fit_text(turn.session_title,std::max(40*s,width-actions_w-16*s));
          ImGui::GetWindowDrawList()->AddText(ImVec2(row.x,row.y+(height-ImGui::GetFontSize())*.5f),palette().ink,shown.c_str());}
         ImGui::SetCursorScreenPos(ImVec2(row.x+width-actions_w,row.y));
-        if(secondary_button(u8"复制整轮")){const auto result=win::copy_text_to_clipboard(owner_hwnd,turn.content);notify_trace(result.ok,result.message);}
+        if(secondary_button(u8"复制整轮",true,Icon::copy)){const auto result=win::copy_text_to_clipboard(owner_hwnd,turn.content);notify_trace(result.ok,result.message);}
         ImGui::SetCursorScreenPos(ImVec2(row.x+width-export_w,row.y));
-        if(primary_button(u8"脱敏导出 MD"))open_export_modal();
+        if(primary_button(u8"脱敏导出 MD",true,Icon::upload))open_export_modal();
         ImGui::SetCursorScreenPos(ImVec2(row.x,row.y+height+6*s));
         badge(fit_text(turn.agent_name,width*.4f).c_str(),agent_color(turn.agent_name));ImGui::SameLine(0,8*s);
         {theme::FontScope small(theme::fonts.small);ImGui::SetCursorPosY(ImGui::GetCursorPosY()+2*s);
          text_color_str(palette().sub,fit_text(turn.project_name+u8" · "+display_time(turn.timestamp),ImGui::GetContentRegionAvail().x));}
-        if(ImGui::IsItemHovered())ImGui::SetTooltip("%s\n%s",fit_text(turn.session_title,720*s).c_str(),turn.project_name.c_str());
+        if(ImGui::IsItemHovered())widgets::tooltip("%s\n%s",fit_text(turn.session_title,720*s).c_str(),turn.project_name.c_str());
         ImGui::SetCursorScreenPos({row.x,ImGui::GetCursorScreenPos().y+2*s});
         draw_turn_picker();
         ImGui::SetCursorScreenPos({row.x,ImGui::GetCursorScreenPos().y+2*s});
@@ -2015,8 +2036,8 @@ struct GuiPanels::Impl {
     void draw_rules_left() {
         const float s=ui_scale();const float width=ImGui::GetContentRegionAvail().x;
         const auto head=heading_row(u8"规则片段");
-        ImGui::SetCursorScreenPos({head.x+width-button_width(u8"+ 新建"),head.y});
-        if(secondary_button(u8"+ 新建"))add_snippet();
+        ImGui::SetCursorScreenPos({head.x+width-button_width(u8"新建",Icon::plus),head.y});
+        if(secondary_button(u8"新建",true,Icon::plus))add_snippet();
         end_heading(head);
 
         const float row=36*s;
@@ -2024,7 +2045,7 @@ struct GuiPanels::Impl {
         int clicked=-1;
         ImGui::BeginChild("##snippet_list",{0,list});
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{0,0});
-        if(snippets.empty())wrapped_text(palette().muted,u8"还没有规则片段，点击「+ 新建」开始编辑。");
+        if(snippets.empty())wrapped_text(palette().muted,u8"还没有规则片段，点击「新建」开始编辑。");
         for(std::size_t index=0;index<snippets.size();++index) {
             ImGui::PushID(static_cast<int>(index));
             const bool selected=selected_snippet==static_cast<int>(index);
@@ -2046,7 +2067,7 @@ struct GuiPanels::Impl {
                 if(result.ok){snippets[index].enabled=enabled;invalidate_sync_preview(true);}
                 notify_rules(result.ok,result.message);
             }
-            if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",enabled?u8"点击停用此片段":u8"点击启用此片段");
+            if(ImGui::IsItemHovered())widgets::tooltip("%s",enabled?u8"点击停用此片段":u8"点击启用此片段");
             ImGui::SetCursorScreenPos({p.x,p.y+row});ImGui::Dummy({0,2*s});
             ImGui::PopID();
         }
@@ -2062,14 +2083,16 @@ struct GuiPanels::Impl {
         ImGui::SetNextItemWidth(-1.f);
         const auto edited=[&](){snippet_dirty=true;update_current_draft();invalidate_sync_preview(true);};
         if(input_text_string("##snippet_title",snippet_title))edited();
+        widgets::focus_ring(s);
         {theme::FontScope small(theme::fonts.small);text_color(palette().sub,u8"正文（Markdown）");}
         const float footer=ImGui::GetFrameHeight()+15*s+3*8*s;
         if(input_text_multiline_string("##snippet_body",snippet_body,{ImGui::GetContentRegionAvail().x,std::max(84*s,ImGui::GetContentRegionAvail().y-footer)}))edited();
+        widgets::focus_ring(s);
         const auto actions=ImGui::GetCursorScreenPos();
-        if(primary_button(u8"保存修改",snippet_dirty))save_current_snippet();
+        if(primary_button(u8"保存修改",snippet_dirty,Icon::check))save_current_snippet();
         if(snippet_dirty){ImGui::SameLine();ImGui::AlignTextToFramePadding();text_color(palette().amber,u8"未保存");}
-        ImGui::SetCursorScreenPos({actions.x+width-button_width(u8"删除片段"),actions.y});
-        if(danger_button(u8"删除片段")) {
+        ImGui::SetCursorScreenPos({actions.x+width-button_width(u8"删除片段",Icon::trash),actions.y});
+        if(danger_button(u8"删除片段",true,Icon::trash)) {
             pending_delete_id=snippets[static_cast<std::size_t>(selected_snippet)].id;
             pending_delete_title=snippets[static_cast<std::size_t>(selected_snippet)].title;
             request_delete_confirm=true;
@@ -2085,13 +2108,15 @@ struct GuiPanels::Impl {
          const auto caption=u8"已勾选 "+std::to_string(selected_editable_count())+" / "+std::to_string(targets.size());
          ImGui::GetWindowDrawList()->AddText({head.x+theme::fonts.heading->CalcTextSizeA(theme::fonts.heading->FontSize,1e9f,0,u8"目标文件").x+14*s,
              head.y+(heading_height()-ImGui::GetFontSize())*.5f+2*s},palette().muted,caption.c_str());}
-        ImGui::SetCursorScreenPos({head.x+width-button_width(u8"授权规则目录"),head.y});
-        if(secondary_button(u8"授权规则目录")) {
+        ImGui::SetCursorScreenPos({head.x+width-button_width(u8"授权规则目录",Icon::folder_plus),head.y});
+        if(secondary_button(u8"授权规则目录",true,Icon::folder_plus)) {
             global_profiles.clear();
             ImGui::OpenPopup("##authorize_rule_root");
         }
+        widgets::popup_below_item(s);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,{widgets::popup_padding(s),widgets::popup_padding(s)});ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{0,2*s});
         if (ImGui::BeginPopup("##authorize_rule_root")) {
-            if (body_button(u8"探测全局规则目录")) {
+            if (menu_row(u8"探测全局规则目录",Icon::search,false,true)) {
                 const auto result = guarded([&]() {
                     global_profiles = backend->probe_global_rule_directories();
                     return ActionResult{!global_profiles.empty(), u8"未发现可用候选"};
@@ -2102,7 +2127,7 @@ struct GuiPanels::Impl {
                 ImGui::PushID(profile.id.c_str());
                 text_color_str(palette().sub, profile.path);
                 if (!profile.diagnostic.empty()) text_color_str(palette().amber, profile.diagnostic);
-                if (ImGui::MenuItem((u8"授权 " + profile.name).c_str())) {
+                if (menu_row((u8"授权 " + profile.name).c_str(),Icon::check)) {
                     const auto result = guarded([&]() { return backend->add_rule_directory(profile.path, RuleScope::global); });
                     if (result.ok) reload_rule_data(true);
                     notify_toolbar(result.ok, result.message);
@@ -2111,7 +2136,7 @@ struct GuiPanels::Impl {
             }
             ImGui::Separator();
             for (const auto scope : {RuleScope::project, RuleScope::global}) {
-                if (ImGui::MenuItem(scope == RuleScope::project ? u8"添加项目规则目录..." : u8"添加全局规则目录...")) {
+                if (menu_row(scope == RuleScope::project ? u8"添加项目规则目录..." : u8"添加全局规则目录...",Icon::folder_plus)) {
                     const auto picked = win::pick_folder(owner_hwnd, u8"选择允许写入规则文件的目录");
                     if (picked.ok) {
                         const auto result = guarded([&]() { return backend->add_rule_directory(picked.path_utf8, scope); });
@@ -2122,6 +2147,7 @@ struct GuiPanels::Impl {
             }
             ImGui::EndPopup();
         }
+        ImGui::PopStyleVar(2);
         end_heading(head);
 
         if(targets.empty()){wrapped_text(palette().muted,u8"还没有目标文件，先授权一个规则目录。");return;}
@@ -2136,7 +2162,7 @@ struct GuiPanels::Impl {
             ImGui::SetCursorScreenPos({p.x+box+18*s,p.y});
             const bool clicked=ImGui::InvisibleButton("##target_focus",{std::max(1.f,w-box-18*s),row},ImGuiButtonFlags_EnableNav);
             const bool hover=ImGui::IsItemHovered();
-            if(hover)ImGui::SetTooltip("%s\n%s",target.path.c_str(),target.format_label.c_str());
+            if(hover)widgets::tooltip("%s\n%s",target.path.c_str(),target.format_label.c_str());
             if(focused||hover)draw->AddRectFilled(p,{p.x+w,p.y+row-s},focused?palette().selected:palette().hover,7*s);
             if(clicked) {
                 selected_target=static_cast<int>(index);
@@ -2145,7 +2171,7 @@ struct GuiPanels::Impl {
             }
             float right=p.x+w-10*s;
             {theme::FontScope small(theme::fonts.small);const float y=mid-ImGui::GetFontSize()*.5f;
-             const char* drift=rule_drift_label(target.drift);right-=ImGui::CalcTextSize(u8"未创建").x+12*s;
+             const char* drift=rule_drift_label(target.drift);right-=ImGui::CalcTextSize(u8"未创建").x+14*s;
              draw_badge_at(draw,{right,y-2*s},drift,drift_color(target.drift));
              const char* scope=rule_scope_label(target.scope);right-=ImGui::CalcTextSize(scope).x+16*s;
              draw->AddText({right,y},palette().muted,scope);right-=16*s;}
@@ -2163,7 +2189,7 @@ struct GuiPanels::Impl {
                 else notify_rules(false,result.message);
             }
             ImGui::EndDisabled();
-            if(!target.editable&&ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))ImGui::SetTooltip("%s",u8"非 Markdown 文件只读，不参与同步");
+            if(!target.editable&&ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))widgets::tooltip("%s",u8"非 Markdown 文件只读，不参与同步");
             draw->AddLine({p.x,p.y+row-s},{p.x+w,p.y+row-s},palette().border,s);
             ImGui::SetCursorScreenPos({p.x,p.y+row});ImGui::Dummy({0,0});
             ImGui::PopID();
@@ -2180,13 +2206,13 @@ struct GuiPanels::Impl {
 
         const auto head=heading_row(u8"变更预览");
         const char* generate=stale?u8"生成预览":u8"重新生成";
-        const float actions=button_width(generate)+gap+button_width(u8"确认同步")+(can_rollback?button_width(u8"回滚上次同步")+gap:0.f);
+        const float actions=button_width(generate,Icon::refresh)+gap+button_width(u8"确认同步",Icon::check)+(can_rollback?button_width(u8"回滚上次同步",Icon::undo)+gap:0.f);
         ImGui::SetCursorScreenPos({head.x+width-actions,head.y});
-        if(can_rollback){if(danger_button(u8"回滚上次同步"))request_restore_preview();ImGui::SameLine(0,gap);}
+        if(can_rollback){if(danger_button(u8"回滚上次同步",true,Icon::undo))request_restore_preview();ImGui::SameLine(0,gap);}
         // The one emphasized button is always the next step.
-        if(stale&&!snippet_dirty?primary_button(generate):secondary_button(generate,!snippet_dirty))generate_sync_preview(false);
+        if(stale&&!snippet_dirty?primary_button(generate,true,Icon::refresh):secondary_button(generate,!snippet_dirty,Icon::refresh))generate_sync_preview(false);
         ImGui::SameLine(0,gap);
-        if(can_sync?primary_button(u8"确认同步"):secondary_button(u8"确认同步",false))request_sync_confirm=true;
+        if(can_sync?primary_button(u8"确认同步",true,Icon::check):secondary_button(u8"确认同步",false,Icon::check))request_sync_confirm=true;
         end_heading(head);
 
         const bool failed=!has_sync_preview&&sync_status.stage==RuleSyncStage::failed;
@@ -2196,7 +2222,7 @@ struct GuiPanels::Impl {
         else if(sync_preview_invalidated&&!failed){message=u8"目标或片段已变更，请重新生成预览。";color=palette().amber;}
         {theme::FontScope small(theme::fonts.small);
          if(can_rollback&&!sync_status.last_target_name.empty())message+=u8"  ·  上次同步 "+sync_status.last_target_name+" "+sync_status.last_time;
-         if(!message.empty()){text_color_str(color,fit_text(message,width));if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",message.c_str());}}
+         if(!message.empty()){text_color_str(color,fit_text(message,width));if(ImGui::IsItemHovered())widgets::tooltip("%s",message.c_str());}}
 
         const RuleDiffPreview* file=nullptr;
         if(has_sync_preview&&!sync_preview.files.empty()) {
@@ -2204,12 +2230,11 @@ struct GuiPanels::Impl {
             const auto label=[](const RuleDiffPreview& item) {
                 return item.target_name+(item.up_to_date?std::string(u8"   无变更"):"   +"+std::to_string(item.added_lines)+" / -"+std::to_string(item.removed_lines));
             };
-            ImGui::SetNextItemWidth(-1.f);
-            if(ImGui::BeginCombo("##preview_file_combo",label(sync_preview.files[static_cast<std::size_t>(preview_file_index)]).c_str())) {
+            if(widgets::begin_select("##preview_file_combo",fit_text(label(sync_preview.files[static_cast<std::size_t>(preview_file_index)]),width-52*s).c_str(),width,s)) {
                 for(std::size_t index=0;index<sync_preview.files.size();++index) {
                     const bool selected=static_cast<int>(index)==preview_file_index;
                     ImGui::PushID(static_cast<int>(index));
-                    if(ImGui::Selectable(label(sync_preview.files[index]).c_str(),selected))preview_file_index=static_cast<int>(index);
+                    if(menu_row(label(sync_preview.files[index]).c_str(),Icon::file,selected))preview_file_index=static_cast<int>(index);
                     if(selected)ImGui::SetItemDefaultFocus();
                     ImGui::PopID();
                 }
@@ -2220,10 +2245,10 @@ struct GuiPanels::Impl {
             const auto hashes=file->before_sha256.substr(0,8)+" → "+file->after_sha256.substr(0,8);
             const float hash_width=ImGui::CalcTextSize(hashes.c_str()).x;
             text_color_str(palette().muted,fit_path(file->target_path,width-hash_width-20*s));
-            if(ImGui::IsItemHovered())ImGui::SetTooltip("%s\n%s",file->target_path.c_str(),file->managed_block_note.c_str());
+            if(ImGui::IsItemHovered())widgets::tooltip("%s\n%s",file->target_path.c_str(),file->managed_block_note.c_str());
             ImGui::SameLine(ImGui::GetStyle().WindowPadding.x+width-hash_width);
             text_color_str(palette().muted,hashes);
-            if(ImGui::IsItemHovered())ImGui::SetTooltip("SHA-256\n%s\n%s",file->before_sha256.c_str(),file->after_sha256.c_str());
+            if(ImGui::IsItemHovered())widgets::tooltip("SHA-256\n%s\n%s",file->before_sha256.c_str(),file->after_sha256.c_str());
         }
         ImGui::PushStyleColor(ImGuiCol_ChildBg,palette().canvas);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0.f,4.f*s));
@@ -2270,7 +2295,7 @@ struct GuiPanels::Impl {
         }
         ImGui::Spacing();
         if (export_preview.ok) {
-            if (secondary_button(u8"复制 Markdown")) {
+            if (secondary_button(u8"复制 Markdown",true,Icon::copy)) {
                 const win::DialogResult result =
                     win::copy_text_to_clipboard(owner_hwnd, export_preview.markdown_text);
                 export_modal_notice = result.message;
@@ -2435,7 +2460,7 @@ struct GuiPanels::Impl {
         if (request_agent_probe) { ImGui::OpenPopup(modal_id); request_agent_probe = false; }
         if (!begin_modal(modal_id,820)) return;
         wrapped_text(palette().sub, u8"目前只检查了目录是否存在。勾选并授权后，才会读取其中的会话。");
-        if (secondary_button(u8"探测其他目录...")) {
+        if (secondary_button(u8"探测其他目录...",true,Icon::search)) {
             const auto picked = win::pick_folder(owner_hwnd, u8"选择自定义目录探测");
             if (picked.ok) {
                 pending_scan=ScanRequest{ScanKind::custom_probe,picked.path_utf8};
@@ -2456,7 +2481,7 @@ struct GuiPanels::Impl {
              text_color(available?palette().green:palette().muted,available?u8"已找到":disk_existence_label(candidate.existence));
              ImGui::SameLine(0,10*s);text_color_str(palette().muted,candidate.adapter_kind);
              text_color_str(palette().sub,fit_path(candidate.path,ImGui::GetContentRegionAvail().x));
-             if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",candidate.path.c_str());
+             if(ImGui::IsItemHovered())widgets::tooltip("%s",candidate.path.c_str());
              if(!candidate.diagnostic.empty())wrapped_str(palette().amber,candidate.diagnostic);}
             ImGui::EndGroup();ImGui::Separator();ImGui::PopID();
         }
@@ -2492,18 +2517,19 @@ struct GuiPanels::Impl {
         const auto lower=[](std::string text){for(auto& c:text)if(c>='A'&&c<='Z')c=char(c+32);return text;};
         ImGui::SetNextItemWidth(std::min(320*s,ImGui::GetContentRegionAvail().x*.4f));
         ImGui::InputTextWithHint("##workspace_filter",u8"筛选目录，如 3DGS 或 Captures",workspace_filter,sizeof(workspace_filter));
+        widgets::focus_ring(s);
         const auto filter=lower(workspace_filter);
         const auto matches=[&](const std::string& path){return filter.empty()||lower(path).find(filter)!=std::string::npos;};
         ImGui::SameLine();
-        if(small_secondary_button(u8"全选推荐"))for(auto& item:suggestions)if(matches(item.path))item.checked=true;
+        if(secondary_button(u8"全选推荐"))for(auto& item:suggestions)if(matches(item.path))item.checked=true;
         const auto button_center=[](){
             const auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();
             return ImVec2((a.x+b.x)*.5f,(a.y+b.y)*.5f);
         };
         select_all_at=button_center();
-        if(ImGui::IsItemHovered())ImGui::SetTooltip(u8"仅勾选当前筛选出的目录");
+        if(ImGui::IsItemHovered())widgets::tooltip(u8"仅勾选当前筛选出的目录");
         ImGui::SameLine();
-        if(small_secondary_button(u8"取消全选"))for(auto& item:suggestions)item.checked=false;
+        if(secondary_button(u8"取消全选"))for(auto& item:suggestions)item.checked=false;
         clear_all_at=button_center();
         ImGui::SameLine();
         const auto selected=std::count_if(suggestions.begin(),suggestions.end(),[](const auto& item){return item.checked;});
@@ -2521,7 +2547,7 @@ struct GuiPanels::Impl {
             float note_w;{theme::FontScope small(theme::fonts.small);note_w=ImGui::CalcTextSize(note.c_str()).x;}
             const float path_w=ImGui::GetContentRegionAvail().x-note_w-16*s,right=ImGui::GetCursorPosX()+path_w+16*s;
             text_color_str(palette().ink,fit_path(choice.path,path_w));
-            if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",choice.path.c_str());
+            if(ImGui::IsItemHovered())widgets::tooltip("%s",choice.path.c_str());
             if(ImGui::IsItemClicked())choice.checked=!choice.checked;
             ImGui::SameLine(right);
             {theme::FontScope small(theme::fonts.small);text_color_str(palette().muted,note);}
@@ -2543,7 +2569,7 @@ struct GuiPanels::Impl {
             ImGui::SameLine();wrapped_str(remove?palette().red:palette().ink,path);ImGui::PopID();
         }
         ImGui::EndChild();
-        if(secondary_button(u8"手动选择目录...")) {
+        if(secondary_button(u8"手动选择目录...",true,Icon::folder_plus)) {
             const auto picked=win::pick_folder(owner_hwnd,u8"选择工程或产物目录");
             if(picked.ok){workspace_filter[0]=0;suggestions.insert(suggestions.begin(),{picked.path_utf8,0,true});}
             else if(!picked.cancelled)notify_toolbar(false,picked.message);
@@ -2582,13 +2608,13 @@ struct GuiPanels::Impl {
         const float s=ui_scale();const auto display=ImGui::GetIO().DisplaySize;
         const int alpha=static_cast<int>(255*std::min(1.0,left/.3));
         const auto text=fit_text(toast,std::min(640*s,display.x-80*s));
-        const float w=ImGui::CalcTextSize(text.c_str()).x+46*s,h=42*s;
+        const float w=ImGui::CalcTextSize(text.c_str()).x+52*s,h=42*s;
         const ImVec2 p{(display.x-w)*.5f,display.y-h-24*s};auto* draw=ImGui::GetForegroundDrawList();
         draw->AddRectFilled({p.x,p.y+3*s},{p.x+w,p.y+h+3*s},theme::rgb(0,alpha/6),10*s);
         draw->AddRectFilled(p,{p.x+w,p.y+h},with_alpha(palette().elevated,alpha),10*s);
         draw->AddRect(p,{p.x+w,p.y+h},with_alpha(palette().border_strong,alpha),10*s,0,s);
-        draw->AddCircleFilled({p.x+18*s,p.y+h*.5f},4*s,with_alpha(palette().green,alpha));
-        draw->AddText({p.x+31*s,p.y+(h-ImGui::GetFontSize())*.5f},with_alpha(palette().ink,alpha),text.c_str());
+        widgets::draw_icon(draw,Icon::check,{p.x+20*s,p.y+h*.5f},16*s,with_alpha(palette().green,alpha),2.6f);
+        draw->AddText({p.x+36*s,p.y+(h-ImGui::GetFontSize())*.5f},with_alpha(palette().ink,alpha),text.c_str());
     }
 
     void draw() {
