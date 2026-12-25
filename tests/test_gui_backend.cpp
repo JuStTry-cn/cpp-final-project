@@ -46,6 +46,7 @@ protected:
         test("theme is saved and restored",&GuiBackendUnitTest::saved_theme);
         test("search, evidence, export, rule sync and restart",&GuiBackendUnitTest::trace_export_and_rules);
         test("sessions are listed by latest activity",&GuiBackendUnitTest::session_order);
+        test("search hits are listed newest first",&GuiBackendUnitTest::hit_order);
         test("a single-file import stays limited to that file",&GuiBackendUnitTest::single_file_import);
         test("rule snippets survive a restart",&GuiBackendUnitTest::saved_snippets);
         test("a sync is reported even if settings cannot be saved",&GuiBackendUnitTest::unsaved_settings_warning);
@@ -64,6 +65,7 @@ private:
     void saved_theme();
     void trace_export_and_rules();
     void session_order();
+    void hit_order();
     void single_file_import();
     void saved_snippets();
     void unsaved_settings_warning();
@@ -442,6 +444,32 @@ void GuiBackendUnitTest::session_order() {
     check(backend.search(SearchFilters{}).sessions[2].timestamp.rfind("2026-04-01T08:00",0)==0,"the card shows the latest activity");
     write(logs/"a.jsonl",row("2026-06-01T08:00:00Z","back again"),true);
     check(backend.rebuild_index().ok&&titles(50).front()=="march","a resumed session moves to the top");
+}
+void GuiBackendUnitTest::hit_order() {
+    const auto logs=base/"logs";
+    const auto row=[](const char* time,const char* text) {
+        J event={{"role","user"},{"content",text}};if(*time)event["timestamp"]=time;
+        return event.dump()+"\n";
+    };
+    // The two sessions take turns, so their hits must interleave.
+    write(logs/"a.jsonl",row("2026-01-01T08:00:00Z","alpha needle 1")+row("2026-03-01T08:00:00Z","alpha needle 3"));
+    write(logs/"b.jsonl",row("2026-02-01T08:00:00Z","beta needle 2")+row("2026-04-01T08:00:00+08:00","beta needle 4"));
+    write(logs/"c.jsonl",row("","undated needle"));
+    RealGuiBackend backend(base/"state");
+    check(backend.add_authorized_directory(logs.u8string()).ok,"import dated turns");
+    const std::vector<std::pair<std::string,std::string>> expected={{"beta needle 4","beta needle 2"},{"alpha needle 3","alpha needle 1"},
+        {"beta needle 2","beta needle 2"},{"alpha needle 1","alpha needle 1"},{"undated needle","undated needle"}};
+    for(const bool all:{true,false})for(const std::size_t limit:{50,2}) {
+        SearchFilters filters;filters.query="needle";filters.limit=limit;
+        if(!all)filters.allow[agent_source_index(AgentSourceKind::manual_import)]=false; // Takes the merged path.
+        std::vector<std::pair<std::string,std::string>> found;
+        for(bool more=true;more;filters.offset+=limit) {
+            const auto page=backend.search(filters);check(page.ok&&page.keyword_hits.size()<=limit,"hit page");
+            for(const auto& hit:page.keyword_hits)found.emplace_back(hit.snippet,hit.session_title);
+            more=page.has_more;
+        }
+        check(found==expected,"newest hit first, each with the title of its own session");
+    }
 }
 void GuiBackendUnitTest::single_file_import() {
     const auto single=base/"single-import",isolated=base/"single-state";

@@ -16,6 +16,11 @@ std::string clean_session_title(std::string_view raw);
 bool is_file_reference(std::string_view line);
 // The evidence scanner retains user-mentioned files even when cards hide them.
 std::string clean_display_text(std::string_view raw, bool keep_file_list = false);
+// Milliseconds since 1970 for "2026-01-31T08:30:00.123Z", "+08:00" and similar forms.
+// A time without a zone is local. Empty if the text is not a time.
+std::optional<std::int64_t> parse_timestamp(std::string_view text);
+// "2026-01-31 16:30" in the computer's time zone; text that is not a time is returned unchanged.
+std::string local_timestamp(std::string_view text);
 std::string extract_user_intent(std::string_view raw, std::size_t characters = 38);
 enum class EvidenceState { WriteSucceeded, WriteFailed, Read, Mentioned, UnknownResult };
 const char* to_string(EvidenceState state) noexcept;

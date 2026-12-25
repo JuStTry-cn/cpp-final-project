@@ -86,6 +86,7 @@ Windows 程序静态链接 C/C++ 运行库，打包脚本会检查它只依赖�
 |---|---|---|
 | `Sha256UnitTest` | `sha256` | 标准向量、长输入 |
 | `UnicodeUnitTest` | `unicode` | UTF-8 / UTF-16 转换、非法编码 |
+| `TimeUnitTest` | `unicode` | 时间解析、时区换算 |
 | `PathUnitTest` | `paths` | Windows、POSIX、WSL 路径规范化和拒绝规则 |
 | `SqliteUnitTest` | `sqlite` | 参数绑定、错误处理 |
 | `AdapterUnitTest` | `core_adapters` | 各 Agent 的发现与解析、扫描取消、大小限制 |

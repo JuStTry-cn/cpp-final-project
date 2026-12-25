@@ -1,7 +1,10 @@
 #include "unit_test_framework.hpp"
 #include "agenttrace/core.hpp"
 #include "agenttrace/database.hpp"
+#include "agenttrace/models.hpp"
 #include "agenttrace/paths.hpp"
+#include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -120,11 +123,65 @@ private:
     const std::string payload_ = std::string("'中文; --") + '\0' + "tail";
     std::optional<Database> db_;
 };
+
+class TimeUnitTest : public testing::UnitTestCase {
+public:
+    std::string name() const override { return "TimeUnitTest"; }
+    std::string suite() const override { return "unicode"; }
+protected:
+    void run() override {
+        test("time zones and precisions", &TimeUnitTest::zones);
+        test("text that is not a time", &TimeUnitTest::not_a_time);
+        test("display in the computer's time zone", &TimeUnitTest::local_display);
+    }
+private:
+    void zones() {
+        const std::int64_t expected = 1767225600000; // 2026-01-01T00:00:00Z
+        for (const auto* text : {"2026-01-01T00:00:00Z", "2026-01-01 00:00Z", "2026-01-01T00:00:00.000000+00:00",
+                                 "2026-01-01T08:00:00+08:00", "2026-01-01T08:00:00+0800", "2025-12-31T18:30:00-05:30"})
+            REQUIRE(parse_timestamp(text) == expected);
+        REQUIRE(parse_timestamp("2026-01-01T00:00:00.1239Z") == expected + 123);
+        REQUIRE(parse_timestamp("1970-01-01T00:00:00Z") == 0);
+        REQUIRE(parse_timestamp("2024-02-29T12:00:00Z") == 1709208000000);
+        REQUIRE(parse_timestamp("2026-06-01") && parse_timestamp("2026-06-01T10:00"));
+    }
+    void not_a_time() {
+        for (const auto* text : {"", "yesterday", "12345", "2026-02-29T00:00:00Z", "2026-13-01T00:00:00Z", "2026-01-01T25:00:00Z",
+                                 "2026-01-01T00:00:00Zjunk", "2026-01-01T00:00:00+8", "2026-01-01T", "2026-1-1"}) {
+            REQUIRE(!parse_timestamp(text));
+            REQUIRE(local_timestamp(text) == text);
+        }
+    }
+    void local_display() {
+        // A time without a zone is already local, so going through UTC must give it back.
+        for (const auto* text : {"2026-01-15 08:30", "2026-07-15 23:59"}) {
+            REQUIRE(local_timestamp(text) == text);
+            const auto offset = *parse_timestamp(std::string(text) + "Z") - *parse_timestamp(text); // of this computer
+            REQUIRE(offset % 60000 == 0 && std::abs(offset) <= 14 * 3600000);
+            const auto minutes = std::abs(offset) / 60000;
+            char zone[16];
+            std::snprintf(zone, sizeof(zone), "%c%02d:%02d", offset < 0 ? '-' : '+', int(minutes / 60), int(minutes % 60));
+            REQUIRE(local_timestamp(text + std::string(":59.999") + zone) == text);
+        }
+        REQUIRE(local_timestamp("2026-07-15") == "2026-07-15");
+        REQUIRE(local_timestamp("2026-07-15T08:30:45") == "2026-07-15 08:30");
+#ifndef _WIN32
+        const char* before = std::getenv("TZ");
+        const std::optional<std::string> saved = before ? std::optional<std::string>(before) : std::nullopt;
+        setenv("TZ", "CST-8", 1); tzset();
+        const auto shown = local_timestamp("2026-12-31T16:05:00.123Z");
+        if (saved) setenv("TZ", saved->c_str(), 1); else unsetenv("TZ");
+        tzset();
+        REQUIRE(shown == "2027-01-01 00:05");
+#endif
+    }
+};
 } // namespace
 
 void add_basic_tests(agenttrace::testing::TestRunner& runner) {
     runner.add<Sha256UnitTest>();
     runner.add<UnicodeUnitTest>();
+    runner.add<TimeUnitTest>();
     runner.add<PathUnitTest>();
     runner.add<SqliteUnitTest>();
 }

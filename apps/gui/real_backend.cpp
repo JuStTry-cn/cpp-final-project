@@ -221,7 +221,7 @@ struct RealGuiBackend::Impl {
         std::map<std::string,std::vector<agenttrace::FileEvidence>> evidence;
         std::map<std::string,ManualTag> tags;
         std::map<std::string,SessionSummary> counts;
-        std::map<std::string,std::string> last_activity;
+        std::map<std::string,agenttrace::Store::Activity> last_activity;
     };
     QueryView query_view(const SearchFilters& filters) const {
         QueryView view;view.sources=sources();view.projects=projects();view.last_activity=store->last_activity();
@@ -270,7 +270,7 @@ struct RealGuiBackend::Impl {
             if(out.preview.empty())out.preview=first->summary==out.title?out.project_name:first->summary;
             out.preview_turn_id=first->turn_id;out.timestamp=first->timestamp;
         }
-        if(const auto latest=view.last_activity.find(s.id);latest!=view.last_activity.end())out.timestamp=latest->second;
+        if(const auto latest=view.last_activity.find(s.id);latest!=view.last_activity.end())out.timestamp=latest->second.timestamp;
         return out;
     }
     ActionResult import_one(const fs::path& raw, bool scan, const GuiScanControl& control,
@@ -666,31 +666,34 @@ SearchResults RealGuiBackend::search(const SearchFilters& filters) {
                     query.source = kind; auto page = impl_->store->search(query);
                     hits.insert(hits.end(), page.begin(), page.end());
                 }
-                std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) { return std::tie(a.session_id,a.ordinal,a.turn_id) < std::tie(b.session_id,b.ordinal,b.turn_id); });
+                std::sort(hits.begin(), hits.end(), agenttrace::newer_hit);
                 if (filters.offset >= hits.size()) hits.clear();
                 else hits.erase(hits.begin(), hits.begin() + static_cast<std::ptrdiff_t>(filters.offset));
             }
             out.has_more = hits.size() > filters.limit;
             if (hits.size() > filters.limit) hits.resize(filters.limit);
+            std::map<std::string,std::string> titles;
             for (const auto& hit : hits) {
                 const auto& s = sessions.at(hit.session_id);
-                if (shown_sessions.insert(s.id).second) out.sessions.push_back(impl_->summary(s,snapshot));
-                KeywordHit view; view.turn_id=hit.turn_id; view.session_id=s.id; view.session_title=out.sessions.back().title;
+                if (shown_sessions.insert(s.id).second) {
+                    out.sessions.push_back(impl_->summary(s,snapshot));titles[s.id]=out.sessions.back().title;
+                }
+                KeywordHit view; view.turn_id=hit.turn_id; view.session_id=s.id; view.session_title=titles.at(s.id);
                 view.project_id=s.project_id; view.project_name=projects.count(s.project_id)?projects.at(s.project_id).name:s.project_id;
                 view.source_kind=source_kind(hit.source); view.agent_name=s.agent; view.turn_index=hit.ordinal;
                 view.snippet=hit.matched_field=="user"?clean_display_text(hit.snippet):hit.snippet; view.match_count=1;
-                if (const auto detail=impl_->store->get_turn_detail(hit.turn_id)) view.timestamp=detail->turn.timestamp;
+                view.timestamp=hit.timestamp;
                 out.keyword_hits.push_back(std::move(view));
             }
         } else {
             // Most recently active first; sessions without a time come last.
-            std::vector<std::pair<std::string,const SessionRecord*>> listed;
+            std::vector<std::pair<std::int64_t,const SessionRecord*>> listed;
             for (const auto& [id,s] : sessions) {
                 const auto source=sources.find(s.source_id);
                 if (!filters.project_id.empty()&&s.project_id!=filters.project_id) continue;
                 if (source==sources.end()||!filters.allow[agent_source_index(source_kind(source->second.kind))]) continue;
                 const auto latest=snapshot.last_activity.find(id);
-                listed.emplace_back(latest==snapshot.last_activity.end()?std::string{}:latest->second,&s);
+                listed.emplace_back(latest==snapshot.last_activity.end()?0:latest->second.time,&s);
             }
             std::stable_sort(listed.begin(),listed.end(),[](const auto& a,const auto& b){return a.first>b.first;});
             for (std::size_t i=filters.offset;i<listed.size();++i) {

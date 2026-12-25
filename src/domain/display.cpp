@@ -1,6 +1,11 @@
 #include "agenttrace/models.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
+#include <ctime>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace agenttrace {
 std::string canonical_agent(std::string_view name) {
@@ -146,5 +151,101 @@ std::string extract_user_intent(std::string_view raw,std::size_t characters) {
         if((static_cast<unsigned char>(line[i])&0xc0)!=0x80 && ++count>characters)
             return std::string(line.substr(0,i))+u8"…";
     return std::string(line);
+}
+
+namespace {
+struct Civil {int year=0,month=0,day=0,hour=0,minute=0,second=0,millis=0;};
+constexpr std::int64_t day_ms=86400000;
+// Days since 1970-01-01 in the Gregorian calendar, and back.
+std::int64_t days_from_civil(std::int64_t y,int m,int d) {
+    y-=m<=2;const auto era=(y>=0?y:y-399)/400;const auto yoe=y-era*400;
+    const auto doy=(153*(m+(m>2?-3:9))+2)/5+d-1;
+    return era*146097+yoe*365+yoe/4-yoe/100+doy-719468;
+}
+Civil civil_from_ms(std::int64_t ms) {
+    auto days=ms/day_ms,rest=ms%day_ms;if(rest<0){rest+=day_ms;--days;}
+    days+=719468;const auto era=(days>=0?days:days-146096)/146097;const auto doe=days-era*146097;
+    const auto yoe=(doe-doe/1460+doe/36524-doe/146096)/365;const auto doy=doe-(365*yoe+yoe/4-yoe/100);const auto mp=(5*doy+2)/153;
+    Civil c;c.day=int(doy-(153*mp+2)/5+1);c.month=int(mp<10?mp+3:mp-9);c.year=int(yoe+era*400+(c.month<=2));
+    c.hour=int(rest/3600000);c.minute=int(rest/60000%60);c.second=int(rest/1000%60);c.millis=int(rest%1000);
+    return c;
+}
+std::int64_t ms_from_civil(const Civil& c) {
+    return days_from_civil(c.year,c.month,c.day)*day_ms+((c.hour*60LL+c.minute)*60+c.second)*1000+c.millis;
+}
+#ifdef _WIN32
+SYSTEMTIME system_time(const Civil& c) {
+    SYSTEMTIME t{};t.wYear=WORD(c.year);t.wMonth=WORD(c.month);t.wDay=WORD(c.day);t.wHour=WORD(c.hour);t.wMinute=WORD(c.minute);t.wSecond=WORD(c.second);return t;
+}
+std::int64_t to_ms(const SYSTEMTIME& t){return ms_from_civil({t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,0});}
+#endif
+// Both return the input unchanged when the system cannot convert it.
+std::int64_t local_from_utc(std::int64_t ms) {
+#ifdef _WIN32
+    const auto utc=system_time(civil_from_ms(ms));SYSTEMTIME local{};
+    return SystemTimeToTzSpecificLocalTime(nullptr,&utc,&local)?to_ms(local):ms;
+#else
+    const auto seconds=static_cast<std::time_t>(ms/1000);std::tm t{};
+    return localtime_r(&seconds,&t)?ms_from_civil({t.tm_year+1900,t.tm_mon+1,t.tm_mday,t.tm_hour,t.tm_min,t.tm_sec,0}):ms;
+#endif
+}
+std::int64_t utc_from_local(std::int64_t ms) {
+    const auto c=civil_from_ms(ms);
+#ifdef _WIN32
+    const auto local=system_time(c);SYSTEMTIME utc{};
+    return TzSpecificLocalTimeToSystemTime(nullptr,&local,&utc)?to_ms(utc)+c.millis:ms;
+#else
+    std::tm t{};t.tm_year=c.year-1900;t.tm_mon=c.month-1;t.tm_mday=c.day;t.tm_hour=c.hour;t.tm_min=c.minute;t.tm_sec=c.second;t.tm_isdst=-1;
+    const auto seconds=std::mktime(&t);return seconds==std::time_t(-1)?ms:std::int64_t(seconds)*1000+c.millis;
+#endif
+}
+struct ParsedTime {std::int64_t ms=0;bool zoned=false,has_clock=false;};
+std::optional<ParsedTime> parse_time(std::string_view s) {
+    s=trim(s);std::size_t p=0;
+    const auto digit=[&](std::size_t i){return i<s.size()&&s[i]>='0'&&s[i]<='9';};
+    const auto number=[&](int width,int& value) {
+        value=0;for(int i=0;i<width;++i,++p){if(!digit(p))return false;value=value*10+(s[p]-'0');}return true;
+    };
+    const auto skip=[&](char c){if(p<s.size()&&s[p]==c){++p;return true;}return false;};
+    Civil c;ParsedTime out;
+    if(!number(4,c.year)||!skip('-')||!number(2,c.month)||!skip('-')||!number(2,c.day))return {};
+    static constexpr int lengths[]={31,28,31,30,31,30,31,31,30,31,30,31};
+    if(c.year<1970||c.month<1||c.month>12)return {};
+    const bool leap=c.year%4==0&&(c.year%100!=0||c.year%400==0);
+    if(c.day<1||c.day>lengths[c.month-1]+(c.month==2&&leap?1:0))return {};
+    int offset=0;
+    if(p<s.size()) {
+        if(!skip('T')&&!skip('t')&&!skip(' '))return {};
+        if(!number(2,c.hour)||!skip(':')||!number(2,c.minute))return {};
+        if(skip(':')) {
+            if(!number(2,c.second))return {};
+            if(skip('.')||skip(',')){if(!digit(p))return {};for(int unit=100;digit(p);++p,unit/=10)c.millis+=(s[p]-'0')*unit;}
+        }
+        if(c.hour>23||c.minute>59||c.second>60)return {};
+        out.has_clock=true;skip(' ');
+        if(skip('Z')||skip('z'))out.zoned=true;
+        else if(p<s.size()&&(s[p]=='+'||s[p]=='-')) {
+            const int sign=s[p++]=='-'?-1:1;int hours=0,minutes=0;
+            if(!number(2,hours))return {};
+            if(p<s.size()){skip(':');if(!number(2,minutes))return {};}
+            if(hours>23||minutes>59)return {};
+            offset=sign*(hours*60+minutes);out.zoned=true;
+        }
+        if(p!=s.size())return {};
+    }
+    out.ms=ms_from_civil(c)-offset*60000LL;
+    return out;
+}
+}
+std::optional<std::int64_t> parse_timestamp(std::string_view text) {
+    const auto parsed=parse_time(text);if(!parsed)return {};
+    return parsed->zoned?parsed->ms:utc_from_local(parsed->ms);
+}
+std::string local_timestamp(std::string_view text) {
+    const auto parsed=parse_time(text);
+    if(!parsed||!parsed->has_clock)return std::string(text);
+    const auto c=civil_from_ms(parsed->zoned?local_from_utc(parsed->ms):parsed->ms);
+    char out[32];std::snprintf(out,sizeof(out),"%04d-%02d-%02d %02d:%02d",c.year,c.month,c.day,c.hour,c.minute);
+    return out;
 }
 }

@@ -235,11 +235,7 @@ ImU32 agent_color(std::string_view name) {
     if(name=="Trae")return theme::rgb(theme::light?0xAF326D:0xF9A8D4);
     return palette().sub;
 }
-std::string display_time(const std::string& stamp) {
-    auto text=single_line_text(stamp);
-    if(text.size()>=16&&text[4]=='-'&&text[7]=='-'){text.resize(16);if(text[10]=='T')text[10]=' ';}
-    return text;
-}
+std::string display_time(const std::string& stamp) {return single_line_text(agenttrace::local_timestamp(stamp));}
 ImU32 evidence_color(EvidenceStatus status) {
     switch (status) {
     case EvidenceStatus::write_success: return palette().green;

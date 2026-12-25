@@ -2,6 +2,7 @@
 #include "agenttrace/store.hpp"
 #include "agenttrace/paths.hpp"
 #include <algorithm>
+#include <tuple>
 
 namespace agenttrace {
 namespace {
@@ -70,6 +71,10 @@ std::string centered_snippet(std::string_view text,std::string_view query,std::s
     auto end=std::min(text.size(),begin+max_bytes);
     while(end>begin&&end<text.size()&&(static_cast<unsigned char>(text[end])&0xc0)==0x80)--end;
     return (begin?"...":"")+std::string(text.substr(begin,end-begin))+(end<text.size()?"...":"");
+}
+bool newer_hit(const SearchHit& a,const SearchHit& b) {
+    if(a.time!=b.time)return a.time>b.time;
+    return std::tie(a.session_id,a.ordinal,a.turn_id)<std::tie(b.session_id,b.ordinal,b.turn_id);
 }
 std::vector<SearchHit> search(const Store& store,const SearchQuery& query) { return store.search(query); }
 }

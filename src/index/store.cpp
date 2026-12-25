@@ -547,13 +547,15 @@ std::map<RecordId,std::string> Store::artifact_previews()const {
     while(q.next())out.emplace(q.text(0),q.text(1));
     return out;
 }
-std::map<RecordId,std::string> Store::last_activity()const {
+std::map<RecordId,Store::Activity> Store::last_activity()const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
-    std::map<RecordId,std::string> out;
-    // Agents write different precisions and time zones; strftime makes them comparable.
-    Stmt q(impl_->db,R"(SELECT session_id,MAX(strftime('%Y-%m-%dT%H:%M:%fZ',timestamp)) AS latest FROM events
-        WHERE timestamp LIKE '____-__-__%' GROUP BY session_id HAVING latest IS NOT NULL)");
-    while(q.next())out.emplace(q.text(0),q.text(1));
+    std::map<RecordId,Activity> out;
+    Stmt q(impl_->db,"SELECT session_id,timestamp FROM events WHERE timestamp<>''");
+    while(q.next()) {
+        auto text=q.text(1);const auto time=parse_timestamp(text);if(!time)continue;
+        auto& latest=out[q.text(0)];
+        if(latest.timestamp.empty()||*time>latest.time)latest={*time,std::move(text)};
+    }
     return out;
 }
 std::vector<FileRecord> Store::files(std::string_view sid,std::string_view key)const {
@@ -867,18 +869,18 @@ WHERE (?='' OR s.project_id=? OR s.project_id IN(SELECT id FROM projects WHERE n
         while(q.next())candidates.push_back(q.text(0));
     }
     std::vector<SearchHit> hits;
-    Stmt row(db,R"(SELECT t.id,t.session_id,s.project_id,src.kind,t.branch,t.ordinal,t.user_text,t.assistant_text,t.tool_text,t.user_norm,t.assistant_norm,t.tool_norm,s.agent
+    Stmt row(db,R"(SELECT t.id,t.session_id,s.project_id,src.kind,t.branch,t.ordinal,t.user_text,t.assistant_text,t.tool_text,t.user_norm,t.assistant_norm,t.tool_norm,s.agent,t.timestamp
 FROM turns t JOIN sessions s ON s.id=t.session_id JOIN sources src ON src.id=s.source_id WHERE t.id=?)");
     for(const auto& id:candidates) {
         row.values(id);if(row.next()&&(input.agent_name.empty()||canonical_agent(row.text(12))==agent_group)) {
             for(int field=0;field<(input.include_tools?3:2);++field)if(row.text(9+field).find(normalized)!=std::string::npos) {
                 auto snippet=centered_snippet(row.text(6+field),input.text);
                 hits.push_back({row.text(0),row.text(1),row.text(2),row.text(3),row.text(4),snippet,
-                               field==0?"user":(field==1?"assistant":"tool"),row.number(5)});break;
+                               field==0?"user":(field==1?"assistant":"tool"),row.number(5),row.text(13),parse_timestamp(row.text(13)).value_or(0)});break;
             }
         }row.reset();
     }
-    std::sort(hits.begin(),hits.end(),[](const auto& a,const auto& b){return std::tie(a.session_id,a.ordinal,a.turn_id)<std::tie(b.session_id,b.ordinal,b.turn_id);});
+    std::sort(hits.begin(),hits.end(),newer_hit);
     if(input.offset>=hits.size())return {};
     hits.erase(hits.begin(),hits.begin()+static_cast<std::ptrdiff_t>(input.offset));
     if(hits.size()>input.limit)hits.resize(input.limit);

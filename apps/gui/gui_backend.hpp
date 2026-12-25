@@ -744,8 +744,9 @@ public:
             }
             results.files.push_back(make_file_summary(file));
         }
-        std::stable_sort(results.sessions.begin(), results.sessions.end(),
-                         [](const auto& a, const auto& b) { return a.timestamp > b.timestamp; });
+        const auto newer = [](const auto& a, const auto& b) { return a.timestamp > b.timestamp; };
+        std::stable_sort(results.sessions.begin(), results.sessions.end(), newer);
+        std::stable_sort(results.keyword_hits.begin(), results.keyword_hits.end(), newer);
 
         if (has_query) {
             results.notice = u8"关键词「" + filters.query + u8"」命中 " +
