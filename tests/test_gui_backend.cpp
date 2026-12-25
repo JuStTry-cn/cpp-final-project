@@ -1,6 +1,7 @@
 #include "../apps/gui/scan_task.hpp"
 #include <future>
 #include "test_junction.hpp"
+#include "unit_test_framework.hpp"
 #include "agenttrace/discovery.hpp"
 #include "agenttrace/evidence.hpp"
 #include "../apps/gui/real_backend.hpp"
@@ -19,251 +20,291 @@
 namespace {
 namespace fs=std::filesystem;
 using J=nlohmann::json;
-void check(bool value,const char* message){if(!value)throw std::runtime_error(message);}
 std::string read(const fs::path& p){std::ifstream in(p,std::ios::binary);return {std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>()};}
 void write(const fs::path& p,const std::string& text,bool append=false){
     fs::create_directories(p.parent_path());std::ofstream out(p,std::ios::binary|(append?std::ios::app:std::ios::trunc));out<<text;
     if(!out)throw std::runtime_error("integration fixture write failed");
 }
+using namespace agenttrace::gui;
+// Drives the real backend of the desktop app, without a window, inside a private folder.
+class GuiBackendUnitTest : public agenttrace::testing::UnitTestCase {
+public:
+    std::string name() const override {return "GuiBackendUnitTest";}
+    std::string suite() const override {return "core_persistence";}
+protected:
+    void set_up() override {
+        static unsigned count=0;
+        base=fs::temp_directory_path()/("agenttrace-backend-"+std::to_string(std::chrono::high_resolution_clock::now().time_since_epoch().count())+"-"+std::to_string(++count));
+        check(fs::create_directory(base),"create the test folder");
+    }
+    void tear_down() override {std::error_code ec;fs::remove_all(base,ec);}
+    void run() override {
+        test("compact notices keep every diagnostic",&GuiBackendUnitTest::compact_notices);
+        test("damaged archives do not hide good sessions",&GuiBackendUnitTest::archive_failures);
+        test("background scan, progress and cancellation",&GuiBackendUnitTest::background_scan);
+        test("one-click and automatic workspace access",&GuiBackendUnitTest::workspace_authorization);
+        test("theme is saved and restored",&GuiBackendUnitTest::saved_theme);
+        test("search, evidence, export, rule sync and restart",&GuiBackendUnitTest::trace_export_and_rules);
+        test("a single-file import stays limited to that file",&GuiBackendUnitTest::single_file_import);
+        test("rule snippets survive a restart",&GuiBackendUnitTest::saved_snippets);
+        test("a sync is reported even if settings cannot be saved",&GuiBackendUnitTest::unsaved_settings_warning);
+        test("overlapping sources and selective removal",&GuiBackendUnitTest::overlapping_sources);
+        test("empty and failed sources stay protected",&GuiBackendUnitTest::empty_and_failed_sources);
+        test("agent folders reached through links",&GuiBackendUnitTest::migrated_profile);
+        test("folders moved after they were authorized",&GuiBackendUnitTest::relocated_folders);
+        test("agent probe needs explicit selection",&GuiBackendUnitTest::agent_probe);
+    }
+private:
+    fs::path base;
+    void compact_notices();
+    void archive_failures();
+    void background_scan();
+    void workspace_authorization();
+    void saved_theme();
+    void trace_export_and_rules();
+    void single_file_import();
+    void saved_snippets();
+    void unsaved_settings_warning();
+    void overlapping_sources();
+    void empty_and_failed_sources();
+    void migrated_profile();
+    void relocated_folders();
+    void agent_probe();
+};
+void GuiBackendUnitTest::compact_notices() {
+    check(single_line_text(" \r\n\tA  B   \r\n中文 \t  C  ")=="A B 中文 C","card title, preview and tabs become one line");
+    check(single_line_text("\r\n  \t").empty(),"whitespace-only card");
+    check(single_line_text(u8"矩阵\n\n显存🚀")==u8"矩阵 显存🚀","UTF-8 remains intact");
+    const auto folder=base/"scan-diagnostics";
+    for(int i=0;i<18;++i)write(folder/("compressed-"+std::to_string(i)+".zstd"),"unused");
+    for(int i=0;i<11;++i)write(folder/("summary-"+std::to_string(i)+".json"),
+        R"({"record":{"identity":{},"rows":{"title":{"val":"summary"}}}})");
+    RealGuiBackend backend(base/"diagnostics-state");
+    const auto missing=backend.update_workspace_roots({(base/"moved-project").u8string()},{});
+    check(missing.ok&&!missing.errors&&missing.details.empty()&&missing.message.find(u8"跳过 1 项")!=std::string::npos,
+          "a vanished recommendation is a quiet skip");
+    const auto result=backend.add_authorized_directory(folder.u8string());
+    check(result.ok&&result.errors==0&&result.imported==11,"skips and summaries are informational");
+    check(result.message.find(u8"已跳过 Zstd 压缩日志 ×18")!=std::string::npos&&
+          result.message.find(u8"仅含摘要无用户消息 ×11")!=std::string::npos,"duplicate diagnostics aggregated");
+    check(result.message.find_first_of("\r\n\t")==std::string::npos&&result.details.size()==29,"one line, all individual details retained");
+    CompactNotice notice;notice.show(result);
+    check(notice.visible()&&!notice.error&&notice.details.size()==29&&notice.height==38,"compact banner state");
+    check(std::any_of(notice.details.begin(),notice.details.end(),[](const auto& line){return line.text.find("compressed-17.zstd")!=std::string::npos;}),"path in detail");
+    notice.clear();check(!notice.visible()&&notice.details.empty(),"dismiss clears summary and details");
+    const auto partial=base/"partial";
+    for(const auto& name:{"a.jsonl","z.jsonl"})write(partial/name,R"({"role":"user","content":"ok"})" "\n");
+    write(partial/"api_conversation_history.json","not valid JSON");
+    const auto mixed=backend.add_authorized_directory(partial.u8string());
+    check(!mixed.ok&&mixed.errors==1&&mixed.imported==2&&mixed.details.size()==1&&mixed.details[0].error,"bad import isolated, two good sessions committed");
+    const auto refreshed=backend.rebuild_index();notice.show(refreshed);
+    check(notice.error&&refreshed.errors==1&&notice.summary.find(u8"×18")!=std::string::npos&&notice.summary.find(u8"×11")!=std::string::npos,"rescan keeps aggregates and separate errors");
+    check(notice.summary.find_first_of("\n\r")==std::string::npos,"no multiline banner after refresh");
+    std::cout<<"PASS compact notices: 18 + 11 diagnostics, details, dismissal, partial success and single-line cards\n";
 }
-void test_gui_backend(){
-    using namespace agenttrace::gui;
-    const auto base=fs::temp_directory_path()/("agenttrace-backend-"+std::to_string(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
-    fs::create_directory(base);
-    struct Cleanup{fs::path p;~Cleanup(){std::error_code ec;fs::remove_all(p,ec);}}cleanup{base};
-    {
-        check(single_line_text(" \r\n\tA  B   \r\n中文 \t  C  ")=="A B 中文 C","card title, preview and tabs become one line");
-        check(single_line_text("\r\n  \t").empty(),"whitespace-only card");
-        check(single_line_text(u8"矩阵\n\n显存🚀")==u8"矩阵 显存🚀","UTF-8 remains intact");
-        const auto folder=base/"scan-diagnostics";
-        for(int i=0;i<18;++i)write(folder/("compressed-"+std::to_string(i)+".zstd"),"unused");
-        for(int i=0;i<11;++i)write(folder/("summary-"+std::to_string(i)+".json"),
-            R"({"record":{"identity":{},"rows":{"title":{"val":"summary"}}}})");
-        RealGuiBackend backend(base/"diagnostics-state");
-        const auto missing=backend.update_workspace_roots({(base/"moved-project").u8string()},{});
-        check(missing.ok&&!missing.errors&&missing.details.empty()&&missing.message.find(u8"跳过 1 项")!=std::string::npos,
-              "a vanished recommendation is a quiet skip");
-        const auto result=backend.add_authorized_directory(folder.u8string());
-        check(result.ok&&result.errors==0&&result.imported==11,"skips and summaries are informational");
-        check(result.message.find(u8"已跳过 Zstd 压缩日志 ×18")!=std::string::npos&&
-              result.message.find(u8"仅含摘要无用户消息 ×11")!=std::string::npos,"duplicate diagnostics aggregated");
-        check(result.message.find_first_of("\r\n\t")==std::string::npos&&result.details.size()==29,"one line, all individual details retained");
-        CompactNotice notice;notice.show(result);
-        check(notice.visible()&&!notice.error&&notice.details.size()==29&&notice.height==38,"compact banner state");
-        check(std::any_of(notice.details.begin(),notice.details.end(),[](const auto& line){return line.text.find("compressed-17.zstd")!=std::string::npos;}),"path in detail");
-        notice.clear();check(!notice.visible()&&notice.details.empty(),"dismiss clears summary and details");
-        const auto partial=base/"partial";
-        for(const auto& name:{"a.jsonl","z.jsonl"})write(partial/name,R"({"role":"user","content":"ok"})" "\n");
-        write(partial/"api_conversation_history.json","not valid JSON");
-        const auto mixed=backend.add_authorized_directory(partial.u8string());
-        check(!mixed.ok&&mixed.errors==1&&mixed.imported==2&&mixed.details.size()==1&&mixed.details[0].error,"bad import isolated, two good sessions committed");
-        const auto refreshed=backend.rebuild_index();notice.show(refreshed);
-        check(notice.error&&refreshed.errors==1&&notice.summary.find(u8"×18")!=std::string::npos&&notice.summary.find(u8"×11")!=std::string::npos,"rescan keeps aggregates and separate errors");
-        check(notice.summary.find_first_of("\n\r")==std::string::npos,"no multiline banner after refresh");
-        std::cout<<"PASS compact notices: 18 + 11 diagnostics, details, dismissal, partial success and single-line cards\n";
-    }
-    {
-        const auto folder=base/"codex-home/sessions";
-        const auto env=std::getenv("AGENTTRACE_FIXTURES");
-        const auto frames=fs::u8path(env?env:AGENTTRACE_FIXTURE_DIR)/"zstd";
-        const auto zeros=read(frames/"zeros.frame");std::string bomb;
-        for(unsigned i=0;i<65;++i)bomb+=zeros;
-        write(folder/"a.jsonl.zst","not zstandard");
-        write(folder/"b.jsonl.zst",bomb);
-        write(folder/"c.jsonl.zst",read(frames/"rollout.frame"));
-        write(folder/"d.jsonl",std::string(5*1024*1024,'X')+"\n"+R"({"role":"user","content":"survived"})" "\n");
-        RealGuiBackend backend(base/"archive-state");
-        const auto mixed=backend.add_authorized_directory(folder.u8string());
-        check(!mixed.ok&&mixed.errors==2&&mixed.imported==2&&mixed.details.size()==3,"failed archives isolated from ordinary and archived sessions");
-        for(const auto label:{u8"Zstd 日志损坏、截断或格式不支持 ×1",u8"Zstd 解压大小或窗口超过 64 MiB ×1",u8"已跳过超长日志行 ×1"})
-            check(mixed.message.find(label)!=std::string::npos,"readable archive and row diagnostics");
-        std::cout<<"PASS GUI archive failures and nonfatal JSONL diagnostics\n";
-    }
-    {
-        using namespace std::chrono_literals;
-        const auto home=base/"batch-profile",state=base/"batch-state";
-        const auto first=home/".claude/projects/first.jsonl",second=home/".codex/sessions/second.jsonl";
-        const std::string event=R"({"role":"user","content":"async session"})" "\n";
-        write(first,event);write(second,event);
-        RealGuiBackend backend(state,{},AgentProbeRoots{home,{},{}});
-        ScanTask task;
-        const auto wait_for_result=[&] {
-            const auto deadline=std::chrono::steady_clock::now()+10s;
-            while(std::chrono::steady_clock::now()<deadline) {
-                if(auto result=task.poll())return std::move(*result);
-                std::this_thread::sleep_for(1ms);
-            }
-            throw std::runtime_error("scan task timeout");
-        };
-        check(task.start(backend,{ScanKind::probe}),"start probe");
-        check(!wait_for_result().candidates.empty()&&backend.list_sources().empty(),"async probe remains metadata-only");
-        std::promise<void> progress_seen;auto ready=progress_seen.get_future();
-        const auto caller=std::this_thread::get_id();
-        check(task.start_job([&](GuiScanControl control,ScanOutput& output) {
-            check(std::this_thread::get_id()!=caller,"I/O must execute off the caller thread");
-            const auto publish=control.progress;
-            control.progress=[&](std::size_t i,std::size_t total,std::size_t n,std::string_view name) {
-                publish(i,total,n,name);
-                if(i==2&&n==0) {
-                    progress_seen.set_value();
-                    const auto deadline=std::chrono::steady_clock::now()+5s;
-                    while(!agenttrace::scan_stopped(control.stop_flag)&&std::chrono::steady_clock::now()<deadline)
-                        std::this_thread::sleep_for(1ms);
-                }
-            };
-            output.result=backend.scan_agent_candidates({"claude","codex"},control);
-        }),"start controlled scan");
-        check(ready.wait_for(5s)==std::future_status::ready,"progress reached second source");
-        check(!task.start(backend,{ScanKind::rescan}),"reject overlapping task");
-        for(int i=0;i<300;++i) {
-            const auto progress=task.snapshot();
-            check(progress.current==2&&progress.total==2&&progress.name=="Codex CLI"&&!task.poll(),"nonblocking progress only");
+void GuiBackendUnitTest::archive_failures() {
+    const auto folder=base/"codex-home/sessions";
+    const auto env=std::getenv("AGENTTRACE_FIXTURES");
+    const auto frames=fs::u8path(env?env:AGENTTRACE_FIXTURE_DIR)/"zstd";
+    const auto zeros=read(frames/"zeros.frame");std::string bomb;
+    for(unsigned i=0;i<65;++i)bomb+=zeros;
+    write(folder/"a.jsonl.zst","not zstandard");
+    write(folder/"b.jsonl.zst",bomb);
+    write(folder/"c.jsonl.zst",read(frames/"rollout.frame"));
+    write(folder/"d.jsonl",std::string(5*1024*1024,'X')+"\n"+R"({"role":"user","content":"survived"})" "\n");
+    RealGuiBackend backend(base/"archive-state");
+    const auto mixed=backend.add_authorized_directory(folder.u8string());
+    check(!mixed.ok&&mixed.errors==2&&mixed.imported==2&&mixed.details.size()==3,"failed archives isolated from ordinary and archived sessions");
+    for(const auto label:{u8"Zstd 日志损坏、截断或格式不支持 ×1",u8"Zstd 解压大小或窗口超过 64 MiB ×1",u8"已跳过超长日志行 ×1"})
+        check(mixed.message.find(label)!=std::string::npos,"readable archive and row diagnostics");
+    std::cout<<"PASS GUI archive failures and nonfatal JSONL diagnostics\n";
+}
+void GuiBackendUnitTest::background_scan() {
+    using namespace std::chrono_literals;
+    const auto home=base/"batch-profile",state=base/"batch-state";
+    const auto first=home/".claude/projects/first.jsonl",second=home/".codex/sessions/second.jsonl";
+    const std::string event=R"({"role":"user","content":"async session"})" "\n";
+    write(first,event);write(second,event);
+    RealGuiBackend backend(state,{},AgentProbeRoots{home,{},{}});
+    ScanTask task;
+    const auto wait_for_result=[&] {
+        const auto deadline=std::chrono::steady_clock::now()+10s;
+        while(std::chrono::steady_clock::now()<deadline) {
+            if(auto result=task.poll())return std::move(*result);
+            std::this_thread::sleep_for(1ms);
         }
-        task.cancel();auto result=wait_for_result();
-        check(result.result.cancelled&&result.result.imported==1&&!task.active(),"cancel after first complete commit");
-        check(backend.list_sources().size()==1&&read(first)==event&&read(second)==event,"committed first only; logs untouched");
-        check(task.start(backend,{ScanKind::candidates,{},{"claude","codex"}}),"start reusable candidate scan");
-        result=wait_for_result();
-        check(result.result.ok&&!result.result.cancelled&&result.view&&result.view->results.sessions.size()==2,"candidate refresh snapshot");
-        for(const auto& request:std::vector<ScanRequest>{{ScanKind::directory,first.parent_path().u8string()},
-                  {ScanKind::import_path,second.u8string()},{ScanKind::rescan}}) {
-            check(task.start(backend,request),"start asynchronous import operation");
-            result=wait_for_result();
-            check(result.result.ok&&result.view&&result.view->logical_bytes==2*event.size(),"cache ready before UI adopts");
-        }
-        const auto artifact=base/"inline-project/result.txt",additional=base/"agent-project/other.txt";
-        const auto log_artifact=[&](const fs::path& path) {
-            write(path,"unchanged");
-            write(second,J({{"role","user"},{"content","`"+path.generic_u8string()+"`"}}).dump()+"\n",true);
-        };
-        log_artifact(artifact);
-        check(task.start(backend,{ScanKind::candidates,{},{"codex"}})&&wait_for_result().result.ok,"explicit candidate scan");
-        check(task.start(backend,{ScanKind::workspace_choices}),"start background recommendations");
-        result=wait_for_result();
-        check(!result.auto_workspaces&&result.workspaces.empty()&&result.suggestions.size()==1&&!result.suggestions.front().checked,
-              "metadata recommendations do not grant authority");
-        ScanRequest inline_grant{ScanKind::workspace_path,artifact.generic_u8string()};
-        inline_grant.file_key=agenttrace::describe_file(artifact.u8string()).key;
-        const auto unknown=backend.load_file_evidence(inline_grant.file_key);
-        check(unknown.existence==DiskExistence::unknown&&!unknown.timeline.empty(),"unknown before inline click");
-        inline_grant.turn_id=inline_grant.file_turn_id=unknown.timeline.front().turn_id;
-        check(task.start(backend,inline_grant),"start inline click");result=wait_for_result();
-        check(result.result.ok&&result.view&&result.view->turn&&result.view->turn->turn_id==inline_grant.turn_id&&
-              result.view->evidence&&result.view->evidence->turn_id==inline_grant.turn_id&&result.view->evidence->existence==DiskExistence::exists&&
-              std::any_of(result.view->turn->files.begin(),result.view->turn->files.end(),[&](const auto& f){
-                  return f.file_key==inline_grant.file_key&&f.authorized&&f.existence==DiskExistence::exists;
-              }),"same turn, evidence and row refreshed together");
-        ScanRequest enable{ScanKind::workspace_auto};enable.enable_auto=true;
-        check(task.start(backend,enable)&&wait_for_result().result.ok,"background preference save and sync");
-        log_artifact(additional);
-        check(task.start(backend,{ScanKind::probe})&&wait_for_result().result.ok&&backend.list_workspace_roots().size()==1,
-              "probe alone does not grant the new project");
-        check(task.start(backend,{ScanKind::candidates,{},{"codex"}})&&wait_for_result().result.ok&&backend.list_workspace_roots().size()==2,
-              "confirmed Agent scan automatically grants the new project");
-        check(read(artifact)=="unchanged"&&read(additional)=="unchanged","workspace contents unchanged");
-        std::atomic<bool> exited{false};std::promise<void> running;auto started=running.get_future();
-        {
-            ScanTask closing;
-            closing.start_job([&](const GuiScanControl& control,ScanOutput&) {
-                running.set_value();
+        throw std::runtime_error("scan task timeout");
+    };
+    check(task.start(backend,{ScanKind::probe}),"start probe");
+    check(!wait_for_result().candidates.empty()&&backend.list_sources().empty(),"async probe remains metadata-only");
+    std::promise<void> progress_seen;auto ready=progress_seen.get_future();
+    const auto caller=std::this_thread::get_id();
+    check(task.start_job([&](GuiScanControl control,ScanOutput& output) {
+        check(std::this_thread::get_id()!=caller,"I/O must execute off the caller thread");
+        const auto publish=control.progress;
+        control.progress=[&](std::size_t i,std::size_t total,std::size_t n,std::string_view name) {
+            publish(i,total,n,name);
+            if(i==2&&n==0) {
+                progress_seen.set_value();
                 const auto deadline=std::chrono::steady_clock::now()+5s;
                 while(!agenttrace::scan_stopped(control.stop_flag)&&std::chrono::steady_clock::now()<deadline)
                     std::this_thread::sleep_for(1ms);
-                exited=agenttrace::scan_stopped(control.stop_flag);
-            });
-            check(started.wait_for(5s)==std::future_status::ready,"background job started");
-        }
-        check(exited,"destructor cancels and joins before returning");
-        std::cout<<"PASS async scan lifecycle, stop+join, single active job, 300 nonblocking polls and cached refresh\n";
+            }
+        };
+        output.result=backend.scan_agent_candidates({"claude","codex"},control);
+    }),"start controlled scan");
+    check(ready.wait_for(5s)==std::future_status::ready,"progress reached second source");
+    check(!task.start(backend,{ScanKind::rescan}),"reject overlapping task");
+    for(int i=0;i<300;++i) {
+        const auto progress=task.snapshot();
+        check(progress.current==2&&progress.total==2&&progress.name=="Codex CLI"&&!task.poll(),"nonblocking progress only");
+    }
+    task.cancel();auto result=wait_for_result();
+    check(result.result.cancelled&&result.result.imported==1&&!task.active(),"cancel after first complete commit");
+    check(backend.list_sources().size()==1&&read(first)==event&&read(second)==event,"committed first only; logs untouched");
+    check(task.start(backend,{ScanKind::candidates,{},{"claude","codex"}}),"start reusable candidate scan");
+    result=wait_for_result();
+    check(result.result.ok&&!result.result.cancelled&&result.view&&result.view->results.sessions.size()==2,"candidate refresh snapshot");
+    for(const auto& request:std::vector<ScanRequest>{{ScanKind::directory,first.parent_path().u8string()},
+              {ScanKind::import_path,second.u8string()},{ScanKind::rescan}}) {
+        check(task.start(backend,request),"start asynchronous import operation");
+        result=wait_for_result();
+        check(result.result.ok&&result.view&&result.view->logical_bytes==2*event.size(),"cache ready before UI adopts");
+    }
+    const auto artifact=base/"inline-project/result.txt",additional=base/"agent-project/other.txt";
+    const auto log_artifact=[&](const fs::path& path) {
+        write(path,"unchanged");
+        write(second,J({{"role","user"},{"content","`"+path.generic_u8string()+"`"}}).dump()+"\n",true);
+    };
+    log_artifact(artifact);
+    check(task.start(backend,{ScanKind::candidates,{},{"codex"}})&&wait_for_result().result.ok,"explicit candidate scan");
+    check(task.start(backend,{ScanKind::workspace_choices}),"start background recommendations");
+    result=wait_for_result();
+    check(!result.auto_workspaces&&result.workspaces.empty()&&result.suggestions.size()==1&&!result.suggestions.front().checked,
+          "metadata recommendations do not grant authority");
+    ScanRequest inline_grant{ScanKind::workspace_path,artifact.generic_u8string()};
+    inline_grant.file_key=agenttrace::describe_file(artifact.u8string()).key;
+    const auto unknown=backend.load_file_evidence(inline_grant.file_key);
+    check(unknown.existence==DiskExistence::unknown&&!unknown.timeline.empty(),"unknown before inline click");
+    inline_grant.turn_id=inline_grant.file_turn_id=unknown.timeline.front().turn_id;
+    check(task.start(backend,inline_grant),"start inline click");result=wait_for_result();
+    check(result.result.ok&&result.view&&result.view->turn&&result.view->turn->turn_id==inline_grant.turn_id&&
+          result.view->evidence&&result.view->evidence->turn_id==inline_grant.turn_id&&result.view->evidence->existence==DiskExistence::exists&&
+          std::any_of(result.view->turn->files.begin(),result.view->turn->files.end(),[&](const auto& f){
+              return f.file_key==inline_grant.file_key&&f.authorized&&f.existence==DiskExistence::exists;
+          }),"same turn, evidence and row refreshed together");
+    ScanRequest enable{ScanKind::workspace_auto};enable.enable_auto=true;
+    check(task.start(backend,enable)&&wait_for_result().result.ok,"background preference save and sync");
+    log_artifact(additional);
+    check(task.start(backend,{ScanKind::probe})&&wait_for_result().result.ok&&backend.list_workspace_roots().size()==1,
+          "probe alone does not grant the new project");
+    check(task.start(backend,{ScanKind::candidates,{},{"codex"}})&&wait_for_result().result.ok&&backend.list_workspace_roots().size()==2,
+          "confirmed Agent scan automatically grants the new project");
+    check(read(artifact)=="unchanged"&&read(additional)=="unchanged","workspace contents unchanged");
+    std::atomic<bool> exited{false};std::promise<void> running;auto started=running.get_future();
+    {
+        ScanTask closing;
+        closing.start_job([&](const GuiScanControl& control,ScanOutput&) {
+            running.set_value();
+            const auto deadline=std::chrono::steady_clock::now()+5s;
+            while(!agenttrace::scan_stopped(control.stop_flag)&&std::chrono::steady_clock::now()<deadline)
+                std::this_thread::sleep_for(1ms);
+            exited=agenttrace::scan_stopped(control.stop_flag);
+        });
+        check(started.wait_for(5s)==std::future_status::ready,"background job started");
+    }
+    check(exited,"destructor cancels and joins before returning");
+    std::cout<<"PASS async scan lifecycle, stop+join, single active job, 300 nonblocking polls and cached refresh\n";
+}
+void GuiBackendUnitTest::workspace_authorization() {
+    const auto state=base/"workspace-state",source=base/"workspace-logs",log=source/"synthetic.jsonl";
+    const auto project=base/"captures",next=base/"other-project",later=base/"after-disable";
+    const auto file=project/"frame.png",missing=project/"gone.txt",gone=base/"moved"/"history.md";
+    const auto key=agenttrace::describe_file(file.u8string()).key;
+    const auto mention=[](const fs::path& p){return "`"+p.generic_u8string()+"` ";};
+    const auto event=[](const std::string& text){return J({{"role","user"},{"content",text}}).dump()+"\n";};
+#ifdef _WIN32
+    const auto system=fs::path("C:/Windows/System32/drivers/etc/hosts");
+#else
+    const auto system=fs::path("/etc/hosts");
+#endif
+    write(file,"pixel");write(log,event(mention(file)+mention(missing)+mention(gone)+mention(system)+mention(source/"inside.txt")));
+    {
+        RealGuiBackend backend(state);
+        check(!backend.auto_authorize_workspaces()&&backend.add_authorized_directory(source.u8string()).ok,"default opt out");
+        check(backend.rebuild_index().ok&&backend.list_workspace_roots().empty(),"no implicit grants on scan or rescan");
+        const auto before=backend.load_file_evidence(key);
+        check(before.ok&&!before.authorized&&before.existence==DiskExistence::unknown,"external metadata initially unknown");
+        const auto suggestions=backend.suggest_external_workspace_roots();
+        check(suggestions.size()==1&&!suggestions.front().checked&&suggestions.front().frequency==2&&backend.list_workspace_roots().empty(),
+              "recommended existing external parent only, unchecked");
+        for(const auto& path:{system,base.root_path(),fs::path("C:/"),fs::path("C:/Program Files/x"),fs::path("C:/Program Files (x86)/x"),
+                              fs::path("C:/ProgramData/x"),fs::path("C:/$Recycle.Bin/x"),fs::path("//server/share/x"),fs::path(R"(\\?\C:\unsafe)"),state})
+            check(!backend.authorize_workspace_for_path(path.u8string()).ok,"system, root, network, device or state refused");
+        check(backend.list_workspace_roots().empty(),"rejected paths confer no grants");
+        check(backend.authorize_workspace_for_path(file.u8string()).ok&&backend.list_workspace_roots()==std::vector<std::string>{project.u8string()},
+              "one click registers the parent only");
+        check(backend.load_file_evidence(key).existence==DiskExistence::exists&&
+              backend.load_file_evidence(agenttrace::describe_file(missing.u8string()).key).existence==DiskExistence::missing,"immediate file states");
+        const auto turn=before.timeline.at(0).turn_id;
+        const auto preview=backend.preview_markdown(turn);
+        check(preview.ok&&!backend.export_markdown(preview.preview_id,(project/"out.md").u8string()).ok&&
+              !backend.add_rule_directory(project.u8string(),RuleScope::project).ok&&!fs::exists(project/"out.md")&&read(file)=="pixel",
+              "one click protects export and rule writes");
+        check(backend.update_workspace_roots({},{project.u8string()}).ok&&backend.authorize_workspace_for_path(project.u8string()).ok&&
+              backend.list_workspace_roots()==std::vector<std::string>{project.u8string()},"directory grants itself");
+        check(backend.update_workspace_roots({},{project.u8string()}).ok,"remove before auto grant");
+        TestJunction alias(base/"workspace-link",project);check(alias.created,"create synthetic workspace alias");
+        const auto linked=alias.path/"frame.png";
+#ifdef _WIN32
+        write(log,event(mention(linked)+mention(alias.path)),true);
+        check(backend.rebuild_index().ok&&backend.authorize_workspace_for_path(linked.u8string()).ok&&
+              backend.list_workspace_roots()==std::vector<std::string>{project.u8string()}&&
+              backend.load_file_evidence(agenttrace::describe_file(linked.u8string()).key).existence==DiskExistence::exists,
+              "inline NTFS junction resolves and immediately verifies");
+        const auto alias_key=agenttrace::describe_file(alias.path.u8string()).key;
+        check(backend.authorize_workspace_for_path(alias.path.u8string()).ok&&
+              backend.load_file_evidence(alias_key).existence==DiskExistence::exists,"junction directory itself verified");
+        check(backend.update_workspace_roots({},{project.u8string()}).ok&&
+              backend.load_file_evidence(alias_key).existence==DiskExistence::unknown,"revoke real target and alias");
+#else
+        check(!backend.authorize_workspace_for_path(linked.u8string()).ok,"POSIX symlink refused");
+#endif
+        std::atomic<bool> stop{true};GuiScanControl cancel;cancel.stop_flag=&stop;
+        check(backend.set_auto_authorize_workspaces(true,cancel).cancelled&&backend.list_workspace_roots().empty(),"cancel before automatic grants");
+        check(backend.set_auto_authorize_workspaces(false).ok,"disable after cancellation");
+        const auto enabled=backend.set_auto_authorize_workspaces(true);
+        check(enabled.ok&&enabled.details.empty()&&backend.list_workspace_roots()==std::vector<std::string>{project.u8string()}&&
+              backend.load_file_evidence(key).existence==DiskExistence::exists,"opt in immediately grants existing recommendations only");
+        check(J::parse(read(state/"ui-settings.json")).at("auto_authorize_workspaces")==true,"opt in persisted");
     }
     {
-        const auto state=base/"workspace-state",source=base/"workspace-logs",log=source/"synthetic.jsonl";
-        const auto project=base/"captures",next=base/"other-project",later=base/"after-disable";
-        const auto file=project/"frame.png",missing=project/"gone.txt",gone=base/"moved"/"history.md";
-        const auto key=agenttrace::describe_file(file.u8string()).key;
-        const auto mention=[](const fs::path& p){return "`"+p.generic_u8string()+"` ";};
-        const auto event=[](const std::string& text){return J({{"role","user"},{"content",text}}).dump()+"\n";};
-#ifdef _WIN32
-        const auto system=fs::path("C:/Windows/System32/drivers/etc/hosts");
-#else
-        const auto system=fs::path("/etc/hosts");
-#endif
-        write(file,"pixel");write(log,event(mention(file)+mention(missing)+mention(gone)+mention(system)+mention(source/"inside.txt")));
-        {
-            RealGuiBackend backend(state);
-            check(!backend.auto_authorize_workspaces()&&backend.add_authorized_directory(source.u8string()).ok,"default opt out");
-            check(backend.rebuild_index().ok&&backend.list_workspace_roots().empty(),"no implicit grants on scan or rescan");
-            const auto before=backend.load_file_evidence(key);
-            check(before.ok&&!before.authorized&&before.existence==DiskExistence::unknown,"external metadata initially unknown");
-            const auto suggestions=backend.suggest_external_workspace_roots();
-            check(suggestions.size()==1&&!suggestions.front().checked&&suggestions.front().frequency==2&&backend.list_workspace_roots().empty(),
-                  "recommended existing external parent only, unchecked");
-            for(const auto& path:{system,base.root_path(),fs::path("C:/"),fs::path("C:/Program Files/x"),fs::path("C:/Program Files (x86)/x"),
-                                  fs::path("C:/ProgramData/x"),fs::path("C:/$Recycle.Bin/x"),fs::path("//server/share/x"),fs::path(R"(\\?\C:\unsafe)"),state})
-                check(!backend.authorize_workspace_for_path(path.u8string()).ok,"system, root, network, device or state refused");
-            check(backend.list_workspace_roots().empty(),"rejected paths confer no grants");
-            check(backend.authorize_workspace_for_path(file.u8string()).ok&&backend.list_workspace_roots()==std::vector<std::string>{project.u8string()},
-                  "one click registers the parent only");
-            check(backend.load_file_evidence(key).existence==DiskExistence::exists&&
-                  backend.load_file_evidence(agenttrace::describe_file(missing.u8string()).key).existence==DiskExistence::missing,"immediate file states");
-            const auto turn=before.timeline.at(0).turn_id;
-            const auto preview=backend.preview_markdown(turn);
-            check(preview.ok&&!backend.export_markdown(preview.preview_id,(project/"out.md").u8string()).ok&&
-                  !backend.add_rule_directory(project.u8string(),RuleScope::project).ok&&!fs::exists(project/"out.md")&&read(file)=="pixel",
-                  "one click protects export and rule writes");
-            check(backend.update_workspace_roots({},{project.u8string()}).ok&&backend.authorize_workspace_for_path(project.u8string()).ok&&
-                  backend.list_workspace_roots()==std::vector<std::string>{project.u8string()},"directory grants itself");
-            check(backend.update_workspace_roots({},{project.u8string()}).ok,"remove before auto grant");
-            TestJunction alias(base/"workspace-link",project);check(alias.created,"create synthetic workspace alias");
-            const auto linked=alias.path/"frame.png";
-#ifdef _WIN32
-            write(log,event(mention(linked)+mention(alias.path)),true);
-            check(backend.rebuild_index().ok&&backend.authorize_workspace_for_path(linked.u8string()).ok&&
-                  backend.list_workspace_roots()==std::vector<std::string>{project.u8string()}&&
-                  backend.load_file_evidence(agenttrace::describe_file(linked.u8string()).key).existence==DiskExistence::exists,
-                  "inline NTFS junction resolves and immediately verifies");
-            const auto alias_key=agenttrace::describe_file(alias.path.u8string()).key;
-            check(backend.authorize_workspace_for_path(alias.path.u8string()).ok&&
-                  backend.load_file_evidence(alias_key).existence==DiskExistence::exists,"junction directory itself verified");
-            check(backend.update_workspace_roots({},{project.u8string()}).ok&&
-                  backend.load_file_evidence(alias_key).existence==DiskExistence::unknown,"revoke real target and alias");
-#else
-            check(!backend.authorize_workspace_for_path(linked.u8string()).ok,"POSIX symlink refused");
-#endif
-            std::atomic<bool> stop{true};GuiScanControl cancel;cancel.stop_flag=&stop;
-            check(backend.set_auto_authorize_workspaces(true,cancel).cancelled&&backend.list_workspace_roots().empty(),"cancel before automatic grants");
-            check(backend.set_auto_authorize_workspaces(false).ok,"disable after cancellation");
-            const auto enabled=backend.set_auto_authorize_workspaces(true);
-            check(enabled.ok&&enabled.details.empty()&&backend.list_workspace_roots()==std::vector<std::string>{project.u8string()}&&
-                  backend.load_file_evidence(key).existence==DiskExistence::exists,"opt in immediately grants existing recommendations only");
-            check(J::parse(read(state/"ui-settings.json")).at("auto_authorize_workspaces")==true,"opt in persisted");
-        }
-        {
-            RealGuiBackend backend(state);check(backend.auto_authorize_workspaces(),"opt in restored");
-            write(next/"new.txt","file");write(log,event(mention(next/"new.txt")),true);
-            const auto result=backend.rebuild_index();
-            check(result.ok&&result.imported==1&&result.errors==0&&backend.list_workspace_roots().size()==2&&
-                  backend.load_file_evidence(agenttrace::describe_file((next/"new.txt").u8string()).key).existence==DiskExistence::exists,
-                  "rescan adds only valid new roots and keeps source counts");
-            check(backend.set_auto_authorize_workspaces(false).ok,"disable opt in");
-        }
-        {
-            RealGuiBackend backend(state);write(later/"last.md","later");write(log,event(mention(later/"last.md")),true);
-            check(!backend.auto_authorize_workspaces()&&backend.rebuild_index().ok&&backend.list_workspace_roots().size()==2&&
-                  backend.load_file_evidence(agenttrace::describe_file((later/"last.md").u8string()).key).existence==DiskExistence::unknown,
-                  "disabled state persists and keeps old grants only");
-            const auto batch=backend.update_workspace_roots({later.u8string(),gone.parent_path().u8string()},{});
-            check(batch.ok&&batch.imported==1&&batch.details.empty()&&batch.message.find(u8"跳过 1 项")!=std::string::npos,"batch skips deleted history");
-        }
-        MockGuiBackend demo;const auto choice=demo.suggest_external_workspace_roots();
-        const std::string demo_path=R"(C:\Users\demo\work\thesis-exp\figures\result.png)";
-        check(!choice.empty()&&!choice.front().checked&&demo.authorize_workspace_for_path(demo_path).ok&&
-              demo.load_file_evidence(demo_path).existence==DiskExistence::exists&&demo.update_workspace_roots({},{choice.front().path}).ok&&
-              demo.load_file_evidence(demo_path).existence==DiskExistence::unknown,"demo inline click and revoke");
-        check(demo.set_auto_authorize_workspaces(true).ok&&
-              demo.suggest_external_workspace_roots().empty(),"demo grants stay in memory");
-        std::cout<<"PASS opt-in workspace persistence, cancellation, one-click, rescan, write guards and revocation\n";
+        RealGuiBackend backend(state);check(backend.auto_authorize_workspaces(),"opt in restored");
+        write(next/"new.txt","file");write(log,event(mention(next/"new.txt")),true);
+        const auto result=backend.rebuild_index();
+        check(result.ok&&result.imported==1&&result.errors==0&&backend.list_workspace_roots().size()==2&&
+              backend.load_file_evidence(agenttrace::describe_file((next/"new.txt").u8string()).key).existence==DiskExistence::exists,
+              "rescan adds only valid new roots and keeps source counts");
+        check(backend.set_auto_authorize_workspaces(false).ok,"disable opt in");
     }
+    {
+        RealGuiBackend backend(state);write(later/"last.md","later");write(log,event(mention(later/"last.md")),true);
+        check(!backend.auto_authorize_workspaces()&&backend.rebuild_index().ok&&backend.list_workspace_roots().size()==2&&
+              backend.load_file_evidence(agenttrace::describe_file((later/"last.md").u8string()).key).existence==DiskExistence::unknown,
+              "disabled state persists and keeps old grants only");
+        const auto batch=backend.update_workspace_roots({later.u8string(),gone.parent_path().u8string()},{});
+        check(batch.ok&&batch.imported==1&&batch.details.empty()&&batch.message.find(u8"跳过 1 项")!=std::string::npos,"batch skips deleted history");
+    }
+    MockGuiBackend demo;const auto choice=demo.suggest_external_workspace_roots();
+    const std::string demo_path=R"(C:\Users\demo\work\thesis-exp\figures\result.png)";
+    check(!choice.empty()&&!choice.front().checked&&demo.authorize_workspace_for_path(demo_path).ok&&
+          demo.load_file_evidence(demo_path).existence==DiskExistence::exists&&demo.update_workspace_roots({},{choice.front().path}).ok&&
+          demo.load_file_evidence(demo_path).existence==DiskExistence::unknown,"demo inline click and revoke");
+    check(demo.set_auto_authorize_workspaces(true).ok&&
+          demo.suggest_external_workspace_roots().empty(),"demo grants stay in memory");
+    std::cout<<"PASS opt-in workspace persistence, cancellation, one-click, rescan, write guards and revocation\n";
+}
+void GuiBackendUnitTest::saved_theme() {
     const auto theme_state=base/"theme-state";
     {
         RealGuiBackend backend(theme_state);check(backend.theme_mode()=="dark","default Obsidian theme");
@@ -288,6 +329,8 @@ void test_gui_backend(){
     }
     {RealGuiBackend backend(theme_state);check(backend.theme_mode()=="dark"&&!backend.auto_authorize_workspaces(),"legacy settings default to dark and opt out");}
     {MockGuiBackend backend;backend.set_theme_mode("light");check(backend.theme_mode()=="light","demo theme changes only in memory");}
+}
+void GuiBackendUnitTest::trace_export_and_rules() {
     const auto source=base/"source",state=base/"state",rules=base/"project",log=source/"transcript.jsonl",artifact=source/"artifacts"/"report.md";
     write(artifact,"synthetic report\n");write(source/"scratch"/"step.txt","synthetic process\n");
     std::vector<J> rows={
@@ -369,6 +412,8 @@ void test_gui_backend(){
         agenttrace::Store store(state/"index.sqlite3");
         check(reopened.total_logical_bytes()==store.stats().logical_bytes,"GUI uses StoreStats.logical_bytes");
     }
+}
+void GuiBackendUnitTest::single_file_import() {
     const auto single=base/"single-import",isolated=base/"single-state";
     write(single/"chosen.jsonl","{\"role\":\"user\",\"content\":\"selectedFileNeedle\"}\n");
     write(single/"private-neighbor.jsonl","{\"role\":\"user\",\"content\":\"unselectedNeighborNeedle\"}\n");
@@ -384,6 +429,8 @@ void test_gui_backend(){
         SearchFilters q;q.query="unselectedneighborneedle";
         check(reopened.search(q).keyword_hits.empty(),"persisted refresh may not broaden authorization");
     }
+}
+void GuiBackendUnitTest::saved_snippets() {
     const auto snippet_state=base/"snippet-state";std::map<std::string,std::string> previous_snippets;
     {
         RealGuiBackend initial(snippet_state);RuleSnippet snippet;snippet.title="Persisted rule";snippet.body="Original body must survive restart.\n";
@@ -404,6 +451,8 @@ void test_gui_backend(){
         }
         fresh.id="caller-selected-new-id";check(!restarted.save_rule_snippet(fresh).ok,"unknown update ID may not upsert");
     }
+}
+void GuiBackendUnitTest::unsaved_settings_warning() {
     const auto warning_state=base/"metadata-warning",warning_rules=base/"warning-project";
     write(warning_rules/"AGENTS.md","original warning fixture\n");
     {
@@ -424,48 +473,50 @@ void test_gui_backend(){
         check(backend.rule_sync_status().stage==RuleSyncStage::rolled_back&&read(warning_rules/"AGENTS.md")=="original warning fixture\n","actual restored bytes retained");
         fs::remove(config);fs::rename(held,config);
     }
+}
+void GuiBackendUnitTest::overlapping_sources() {
+    const auto container=base/"container",work=container/"workbuddy-home",empty=container/".qoder";
+    const auto state=base/"overlap-state",log=work/"chat.jsonl",bad=work/"broken.jsonl.zstd";
+    const std::string event=R"({"role":"user","content":"workbuddy rescan"})" "\n";
+    write(log,event);fs::create_directories(empty);
     {
-        const auto container=base/"container",work=container/"workbuddy-home",empty=container/".qoder";
-        const auto state=base/"overlap-state",log=work/"chat.jsonl",bad=work/"broken.jsonl.zstd";
-        const std::string event=R"({"role":"user","content":"workbuddy rescan"})" "\n";
-        write(log,event);fs::create_directories(empty);
-        {
-            RealGuiBackend backend(state);
-            check(backend.add_authorized_directory(work.u8string()).ok&&backend.add_authorized_directory(container.u8string()).ok&&
-                  backend.add_authorized_directory(empty.u8string()).ok,"nested grants including empty child");
-            check(backend.list_authorized_sources().size()==3,"one row per grant, even for empty directories");
-            write(bad,"invalid frame");
-            const auto refreshed=backend.rebuild_index();
-            check(refreshed.imported==1&&refreshed.errors==1&&std::count_if(refreshed.details.begin(),refreshed.details.end(),
-                  [](const auto& d){return d.code=="ZSTD_DECODE_FAILED";})==1,"one import and one error across overlapping scans");
-            check(!backend.remove_authorized_source(base.u8string()).ok,"reject unknown grant");
-            const auto removed=backend.remove_authorized_source(container.u8string());
-            check(removed.ok&&removed.message==u8"已从扫描列表移除（磁盘文件未改动）"&&backend.list_authorized_sources().size()==2,
-                  "remove only parent grant");
-            check(backend.remove_authorized_source(empty.u8string()).ok&&fs::is_directory(empty),"remove empty directory without deletion");
-            write(container/"unselected.jsonl",event);
-            const auto child_only=backend.rebuild_index();
-            check(child_only.imported==1&&child_only.errors==1&&read(log)==event&&read(bad)=="invalid frame","live rescan limited to child");
-            const auto saved=J::parse(read(state/"ui-settings.json"));
-            check(saved.at("authorized")==J::array({work.u8string()})&&saved.at("inputs")==saved.at("authorized"),"persist exact remaining grant");
-        }
-        {
-            RealGuiBackend backend(state);
-            check(backend.list_authorized_sources().size()==1&&backend.rebuild_index().imported==1,"reopened scan retains child only");
-            check(backend.remove_authorized_source(work.u8string()).ok&&backend.list_authorized_sources().empty()&&
-                  backend.rebuild_index().imported==0&&backend.search(SearchFilters{}).sessions.size()==1,"removal preserves indexed history");
-            check(!backend.add_rule_directory(work.u8string(),RuleScope::project).ok&&read(log)==event,"source remains protected");
-        }
-        RealGuiBackend reopened(state);
-        check(reopened.list_authorized_sources().empty()&&reopened.rebuild_index().imported==0,"no authorizations resurrected from Store");
-        check(reopened.import_path(log.u8string()).ok&&reopened.remove_authorized_source(work.u8string()).ok&&
-              reopened.rebuild_index().imported==0&&read(log)==event,"file-only inputs removed with parent grant");
-        const auto transcript=work/"desktop/transcript.jsonl";
-        write(transcript,event);
-        check(reopened.import_path(transcript.u8string()).ok&&reopened.add_authorized_directory(transcript.parent_path().u8string()).ok&&
-              reopened.rebuild_index().imported==1,"explicit transcript and desktop directory read only once");
-        std::cout<<"PASS overlapping rescan, selective persistent removal, empty and file-only grants, retained source protection\n";
+        RealGuiBackend backend(state);
+        check(backend.add_authorized_directory(work.u8string()).ok&&backend.add_authorized_directory(container.u8string()).ok&&
+              backend.add_authorized_directory(empty.u8string()).ok,"nested grants including empty child");
+        check(backend.list_authorized_sources().size()==3,"one row per grant, even for empty directories");
+        write(bad,"invalid frame");
+        const auto refreshed=backend.rebuild_index();
+        check(refreshed.imported==1&&refreshed.errors==1&&std::count_if(refreshed.details.begin(),refreshed.details.end(),
+              [](const auto& d){return d.code=="ZSTD_DECODE_FAILED";})==1,"one import and one error across overlapping scans");
+        check(!backend.remove_authorized_source(base.u8string()).ok,"reject unknown grant");
+        const auto removed=backend.remove_authorized_source(container.u8string());
+        check(removed.ok&&removed.message==u8"已从扫描列表移除（磁盘文件未改动）"&&backend.list_authorized_sources().size()==2,
+              "remove only parent grant");
+        check(backend.remove_authorized_source(empty.u8string()).ok&&fs::is_directory(empty),"remove empty directory without deletion");
+        write(container/"unselected.jsonl",event);
+        const auto child_only=backend.rebuild_index();
+        check(child_only.imported==1&&child_only.errors==1&&read(log)==event&&read(bad)=="invalid frame","live rescan limited to child");
+        const auto saved=J::parse(read(state/"ui-settings.json"));
+        check(saved.at("authorized")==J::array({work.u8string()})&&saved.at("inputs")==saved.at("authorized"),"persist exact remaining grant");
     }
+    {
+        RealGuiBackend backend(state);
+        check(backend.list_authorized_sources().size()==1&&backend.rebuild_index().imported==1,"reopened scan retains child only");
+        check(backend.remove_authorized_source(work.u8string()).ok&&backend.list_authorized_sources().empty()&&
+              backend.rebuild_index().imported==0&&backend.search(SearchFilters{}).sessions.size()==1,"removal preserves indexed history");
+        check(!backend.add_rule_directory(work.u8string(),RuleScope::project).ok&&read(log)==event,"source remains protected");
+    }
+    RealGuiBackend reopened(state);
+    check(reopened.list_authorized_sources().empty()&&reopened.rebuild_index().imported==0,"no authorizations resurrected from Store");
+    check(reopened.import_path(log.u8string()).ok&&reopened.remove_authorized_source(work.u8string()).ok&&
+          reopened.rebuild_index().imported==0&&read(log)==event,"file-only inputs removed with parent grant");
+    const auto transcript=work/"desktop/transcript.jsonl";
+    write(transcript,event);
+    check(reopened.import_path(transcript.u8string()).ok&&reopened.add_authorized_directory(transcript.parent_path().u8string()).ok&&
+          reopened.rebuild_index().imported==1,"explicit transcript and desktop directory read only once");
+    std::cout<<"PASS overlapping rescan, selective persistent removal, empty and file-only grants, retained source protection\n";
+}
+void GuiBackendUnitTest::empty_and_failed_sources() {
     const auto empty=base/"gui-empty-source",empty_state=base/"gui-empty-state";fs::create_directory(empty);
     {
         RealGuiBackend backend(empty_state);check(backend.add_authorized_directory(empty.u8string()).ok,"authorize empty GUI source");
@@ -484,104 +535,106 @@ void test_gui_backend(){
         const auto roots=agenttrace::Store::inspect_protected_roots(failed_state/"index.sqlite3");
         check(std::any_of(roots.source_roots.begin(),roots.source_roots.end(),[&](const auto& r){return agenttrace::path_within(failed_source,r)&&agenttrace::path_within(r,failed_source);}),"failed GUI import still persists source guard");
     }
+}
+void GuiBackendUnitTest::migrated_profile() {
     // Resolve only metadata of a known profile alias; the UI can authorize only
     // its displayed, link-free target. No real profile lookup in this test.
-    {
-        const auto profile=base/"migrated-profile",container=base/"migrated-agent";
-        const auto codex=container/"chatgpt/data/codex-home", dsh=container/"deepseek harness/data/dsh-home";
-        const auto work=container/"workbuddy/data/workbuddy-home", state_dir=base/"migrated-state";
-        const auto live=codex/"sessions", archive=codex/"archived_sessions";
-        const auto log_path=live/"2026/12/24/rollout-demo.jsonl";
-        const std::string demo=R"({"role":"user","content":"migrated test"})" "\n";
-        fs::create_directories(profile);write(log_path,demo);write(archive/"old.jsonl",demo);
-        write(codex/"AGENTS.md","handwritten\n");write(dsh/"storages/session_projcache/sessions/session-demo.json",R"({"record":{"identity":{},"rows":{"goal":{"val":"summary"}}}})");
-        const auto env=std::getenv("AGENTTRACE_FIXTURES");
-        write(dsh/"sessions/ws/session-1/session.v4.JSONL.ZSTD",read(fs::u8path(env?env:AGENTTRACE_FIXTURE_DIR)/"zstd/rollout.frame"));
-        write(work/"app/data/expert-history.json",R"({"sessions":{"test":{"messages":[{"role":"user","content":"expert"}]}}})");
-        write(container/"runtime/bin/.codex/sessions/wrong.jsonl",demo);
-        TestJunction alias(profile/".codex",codex),alias_dsh(profile/".dsh",dsh),alias_work(profile/".workbuddy",work);
-        check(alias.created&&alias_dsh.created&&alias_work.created,"real synthetic profile junctions");
-        RealGuiBackend gui(state_dir,{},AgentProbeRoots{profile,{},{}});
-        auto list=gui.probe_agent_directories();
-        const auto same=[](const fs::path& a,const fs::path& b){return agenttrace::path_within(a,b)&&agenttrace::path_within(b,a);};
-        for(const auto& [id,dir]:std::map<std::string,fs::path>{{"codex",live},{"codex-archive",archive},{"workbuddy",work},{"dsh",dsh/"sessions"},{"dsh-summary",dsh/"storages/session_projcache/sessions"}}) {
-            const auto it=std::find_if(list.begin(),list.end(),[&](const auto& c){return c.id==id;});
-            check(it!=list.end()&&!it->selected&&it->existence==DiskExistence::exists,"resolved candidate available and unchecked");
-            check(same(fs::u8path(it->path),dir)&&it->diagnostic.find(u8"解析自联接目录")!=std::string::npos,"show resolved local path and provenance");
-        }
-        const auto custom=gui.probe_custom_directory(container.u8string());
-        check(custom.size()==5&&std::none_of(custom.begin(),custom.end(),[](const auto& c){return c.selected;}),"deduplicated custom real directories, all unchecked");
-        check(gui.list_sources().empty()&&agenttrace::Store::inspect_protected_roots(state_dir/"index.sqlite3").source_roots.empty(),"probes do not grant authorization");
-        check(!gui.add_authorized_directory(alias.path.u8string()).ok,"direct junction scans still refused");
-        auto scan=gui.scan_agent_candidates({"codex"});if(!scan.ok)throw std::runtime_error(scan.message);
-        check(gui.list_sources().size()==1&&same(fs::u8path(gui.list_sources().front().root_path),live),"authorize real sessions only");
-        check(read(log_path)==demo,"read-only target unchanged");
-        RealGuiBackend local(profile/"AppData/Local/AgentTrace",{},AgentProbeRoots{profile,{},{}});
-        const auto rules_found=local.probe_global_rule_directories();
-        const auto dir=std::find_if(rules_found.begin(),rules_found.end(),[](const auto& item){return item.name==".codex";});
-        check(dir!=rules_found.end()&&same(fs::u8path(dir->path),codex)&&!dir->diagnostic.empty(),"global menu resolves to narrow real profile");
-        check(local.list_rule_targets().empty(),"rule probe does not grant permissions");
-        check(!local.add_rule_directory(alias.path.u8string(),RuleScope::global).ok,"raw rule junction refused");
-        check(local.add_rule_directory(dir->path,RuleScope::global).ok,"authorize only concrete profile outside state");
-        check(gui.add_rule_directory(profile.u8string(),RuleScope::global).ok,"explicit global profile");
-        const auto targets=gui.list_rule_targets();
-        const auto target=std::find_if(targets.begin(),targets.end(),[&](const auto& t){return same(fs::u8path(t.path),codex/"AGENTS.md");});
-        check(target!=targets.end()&&target->editable&&!target->selected&&target->managed_block_note.find(u8"解析自联接目录")!=std::string::npos,"rule discovery resolves alias only");
-        check(gui.set_rule_target_selected(target->id,true).ok,"select resolved rule");
-        auto plan=gui.preview_rule_sync({target->id},gui.list_rule_snippets());
-        check(plan.ok&&plan.changed_files==1&&read(codex/"AGENTS.md")=="handwritten\n","rule preview did not write");
-        check(!gui.apply_rule_sync("wrong").ok&&gui.apply_rule_sync(plan.plan_token).ok,"only exact token authorizes real rule update");
-        check(read(codex/"AGENTS.md").find("AGENTTRACE:BEGIN")!=std::string::npos&&read(log_path)==demo,"only real selected rule changed");
-        agenttrace::rules::DiscoveryOptions rejected;rejected.global_roots={profile};
-        rejected.selected_target_paths=std::vector<fs::path>{alias.path/"AGENTS.md"};
-        bool refused=false;
-        try { refused=!agenttrace::rules::make_sync_plan(rejected,{}).valid; }catch(const std::exception&){refused=true;}
-        check(refused,"alias path must never become a sync target");
-        RealGuiBackend other(base/"custom-state",{},AgentProbeRoots{});
-        const auto more=other.probe_custom_directory(container.u8string());
-        check(more.size()==5&&other.list_sources().empty(),"custom-only probe does not import");
-        std::vector<std::string> selected;for(const auto& item:more)selected.push_back(item.id);
-        check(other.scan_agent_candidates(selected).ok&&other.list_sources().size()==5,"authorize custom-only selection");
-        const auto groups=other.list_agents();
-        check(std::any_of(groups.begin(),groups.end(),[](const auto& group){return group.name=="DeepSeek Harness"&&group.session_count==2;}),
-              "full and summary records grouped together");
-        std::cout<<"PASS migrated profile: real junctions, explicit target authorization and RuleSync token\n";
+    const auto profile=base/"migrated-profile",container=base/"migrated-agent";
+    const auto codex=container/"chatgpt/data/codex-home", dsh=container/"deepseek harness/data/dsh-home";
+    const auto work=container/"workbuddy/data/workbuddy-home", state_dir=base/"migrated-state";
+    const auto live=codex/"sessions", archive=codex/"archived_sessions";
+    const auto log_path=live/"2026/12/24/rollout-demo.jsonl";
+    const std::string demo=R"({"role":"user","content":"migrated test"})" "\n";
+    fs::create_directories(profile);write(log_path,demo);write(archive/"old.jsonl",demo);
+    write(codex/"AGENTS.md","handwritten\n");write(dsh/"storages/session_projcache/sessions/session-demo.json",R"({"record":{"identity":{},"rows":{"goal":{"val":"summary"}}}})");
+    const auto env=std::getenv("AGENTTRACE_FIXTURES");
+    write(dsh/"sessions/ws/session-1/session.v4.JSONL.ZSTD",read(fs::u8path(env?env:AGENTTRACE_FIXTURE_DIR)/"zstd/rollout.frame"));
+    write(work/"app/data/expert-history.json",R"({"sessions":{"test":{"messages":[{"role":"user","content":"expert"}]}}})");
+    write(container/"runtime/bin/.codex/sessions/wrong.jsonl",demo);
+    TestJunction alias(profile/".codex",codex),alias_dsh(profile/".dsh",dsh),alias_work(profile/".workbuddy",work);
+    check(alias.created&&alias_dsh.created&&alias_work.created,"real synthetic profile junctions");
+    RealGuiBackend gui(state_dir,{},AgentProbeRoots{profile,{},{}});
+    auto list=gui.probe_agent_directories();
+    const auto same=[](const fs::path& a,const fs::path& b){return agenttrace::path_within(a,b)&&agenttrace::path_within(b,a);};
+    for(const auto& [id,dir]:std::map<std::string,fs::path>{{"codex",live},{"codex-archive",archive},{"workbuddy",work},{"dsh",dsh/"sessions"},{"dsh-summary",dsh/"storages/session_projcache/sessions"}}) {
+        const auto it=std::find_if(list.begin(),list.end(),[&](const auto& c){return c.id==id;});
+        check(it!=list.end()&&!it->selected&&it->existence==DiskExistence::exists,"resolved candidate available and unchecked");
+        check(same(fs::u8path(it->path),dir)&&it->diagnostic.find(u8"解析自联接目录")!=std::string::npos,"show resolved local path and provenance");
     }
+    const auto custom=gui.probe_custom_directory(container.u8string());
+    check(custom.size()==5&&std::none_of(custom.begin(),custom.end(),[](const auto& c){return c.selected;}),"deduplicated custom real directories, all unchecked");
+    check(gui.list_sources().empty()&&agenttrace::Store::inspect_protected_roots(state_dir/"index.sqlite3").source_roots.empty(),"probes do not grant authorization");
+    check(!gui.add_authorized_directory(alias.path.u8string()).ok,"direct junction scans still refused");
+    auto scan=gui.scan_agent_candidates({"codex"});if(!scan.ok)throw std::runtime_error(scan.message);
+    check(gui.list_sources().size()==1&&same(fs::u8path(gui.list_sources().front().root_path),live),"authorize real sessions only");
+    check(read(log_path)==demo,"read-only target unchanged");
+    RealGuiBackend local(profile/"AppData/Local/AgentTrace",{},AgentProbeRoots{profile,{},{}});
+    const auto rules_found=local.probe_global_rule_directories();
+    const auto dir=std::find_if(rules_found.begin(),rules_found.end(),[](const auto& item){return item.name==".codex";});
+    check(dir!=rules_found.end()&&same(fs::u8path(dir->path),codex)&&!dir->diagnostic.empty(),"global menu resolves to narrow real profile");
+    check(local.list_rule_targets().empty(),"rule probe does not grant permissions");
+    check(!local.add_rule_directory(alias.path.u8string(),RuleScope::global).ok,"raw rule junction refused");
+    check(local.add_rule_directory(dir->path,RuleScope::global).ok,"authorize only concrete profile outside state");
+    check(gui.add_rule_directory(profile.u8string(),RuleScope::global).ok,"explicit global profile");
+    const auto targets=gui.list_rule_targets();
+    const auto target=std::find_if(targets.begin(),targets.end(),[&](const auto& t){return same(fs::u8path(t.path),codex/"AGENTS.md");});
+    check(target!=targets.end()&&target->editable&&!target->selected&&target->managed_block_note.find(u8"解析自联接目录")!=std::string::npos,"rule discovery resolves alias only");
+    check(gui.set_rule_target_selected(target->id,true).ok,"select resolved rule");
+    auto plan=gui.preview_rule_sync({target->id},gui.list_rule_snippets());
+    check(plan.ok&&plan.changed_files==1&&read(codex/"AGENTS.md")=="handwritten\n","rule preview did not write");
+    check(!gui.apply_rule_sync("wrong").ok&&gui.apply_rule_sync(plan.plan_token).ok,"only exact token authorizes real rule update");
+    check(read(codex/"AGENTS.md").find("AGENTTRACE:BEGIN")!=std::string::npos&&read(log_path)==demo,"only real selected rule changed");
+    agenttrace::rules::DiscoveryOptions rejected;rejected.global_roots={profile};
+    rejected.selected_target_paths=std::vector<fs::path>{alias.path/"AGENTS.md"};
+    bool refused=false;
+    try { refused=!agenttrace::rules::make_sync_plan(rejected,{}).valid; }catch(const std::exception&){refused=true;}
+    check(refused,"alias path must never become a sync target");
+    RealGuiBackend other(base/"custom-state",{},AgentProbeRoots{});
+    const auto more=other.probe_custom_directory(container.u8string());
+    check(more.size()==5&&other.list_sources().empty(),"custom-only probe does not import");
+    std::vector<std::string> selected;for(const auto& item:more)selected.push_back(item.id);
+    check(other.scan_agent_candidates(selected).ok&&other.list_sources().size()==5,"authorize custom-only selection");
+    const auto groups=other.list_agents();
+    check(std::any_of(groups.begin(),groups.end(),[](const auto& group){return group.name=="DeepSeek Harness"&&group.session_count==2;}),
+          "full and summary records grouped together");
+    std::cout<<"PASS migrated profile: real junctions, explicit target authorization and RuleSync token\n";
+}
+void GuiBackendUnitTest::relocated_folders() {
+    // Moving a data directory and leaving a link behind must not lock the user out.
+    const auto root=base/"relocated",logs=root/"logs",moved=root/"moved",other=root/"other",project=root/"project",rules=root/"rules",state_dir=root/"state";
+    for(const auto& dir:{other,project,rules})fs::create_directories(dir);
+    write(logs/"a.jsonl",R"({"role":"user","content":"first"})" "\n");write(other/"b.jsonl",R"({"role":"user","content":"second"})" "\n");
     {
-        // Moving a data directory and leaving a link behind must not lock the user out.
-        const auto root=base/"relocated",logs=root/"logs",moved=root/"moved",other=root/"other",project=root/"project",rules=root/"rules",state_dir=root/"state";
-        for(const auto& dir:{other,project,rules})fs::create_directories(dir);
-        write(logs/"a.jsonl",R"({"role":"user","content":"first"})" "\n");write(other/"b.jsonl",R"({"role":"user","content":"second"})" "\n");
-        {
-            RealGuiBackend gui(state_dir,{},AgentProbeRoots{});
-            check(gui.add_authorized_directory(logs.u8string()).ok&&gui.add_authorized_directory(other.u8string()).ok,"authorize two sources");
-            check(gui.add_rule_directory(rules.u8string(),RuleScope::project).ok,"authorize rule root");
-        }
-        fs::rename(logs,moved);fs::rename(rules,root/"rules-moved");
-        TestJunction link(logs,moved),rule_link(rules,root/"rules-moved");check(link.created&&rule_link.created,"leave links behind");
         RealGuiBackend gui(state_dir,{},AgentProbeRoots{});
-        check(gui.list_agents().front().session_count==2,"existing index opens");
-        const auto sources=gui.list_authorized_sources();
-        check(sources.size()==2&&sources[0].name.find(u8"已变为链接")!=std::string::npos&&sources[1].name=="other","unavailable source is marked");
-        gui.set_theme_mode("light");
-        check(gui.add_rule_directory(project.u8string(),RuleScope::project).ok,"settings remain writable");
-        check(!gui.add_rule_directory(moved.u8string(),RuleScope::project).ok||[&]{
-            const auto targets=gui.list_rule_targets();
-            return std::none_of(targets.begin(),targets.end(),[&](const auto& t){return t.editable&&agenttrace::path_within(fs::u8path(t.path),moved);});
-        }(),"new location of a protected source stays read-only");
-        const auto targets=gui.list_rule_targets();
-        const auto broken=std::find_if(targets.begin(),targets.end(),[&](const auto& t){return t.path==rules.u8string();});
-        check(broken!=targets.end()&&!broken->editable,"linked rule root is listed as unavailable");
-        const auto target=std::find_if(targets.begin(),targets.end(),[&](const auto& t){return fs::u8path(t.path).filename()=="AGENTS.md"&&agenttrace::path_within(fs::u8path(t.path),project);});
-        check(target!=targets.end()&&target->editable&&gui.set_rule_target_selected(target->id,true).ok,"other rule targets still work");
-        const auto plan=gui.preview_rule_sync({target->id},gui.list_rule_snippets());
-        check(plan.ok&&gui.apply_rule_sync(plan.plan_token).ok&&fs::exists(project/"AGENTS.md"),"sync works beside a linked source");
-        const auto rescan=gui.rebuild_index();
-        check(!rescan.ok&&rescan.errors==1&&rescan.imported>=1,"rescan reports only the linked source");
-        check(gui.remove_authorized_source(logs.u8string()).ok&&gui.list_authorized_sources().size()==1&&gui.rebuild_index().ok,"linked source can be removed");
-        check(read(moved/"a.jsonl").find("first")!=std::string::npos,"moved data untouched");
-        std::cout<<"PASS relocated directories: startup, settings, sync, rescan and removal with links left behind\n";
+        check(gui.add_authorized_directory(logs.u8string()).ok&&gui.add_authorized_directory(other.u8string()).ok,"authorize two sources");
+        check(gui.add_rule_directory(rules.u8string(),RuleScope::project).ok,"authorize rule root");
     }
+    fs::rename(logs,moved);fs::rename(rules,root/"rules-moved");
+    TestJunction link(logs,moved),rule_link(rules,root/"rules-moved");check(link.created&&rule_link.created,"leave links behind");
+    RealGuiBackend gui(state_dir,{},AgentProbeRoots{});
+    check(gui.list_agents().front().session_count==2,"existing index opens");
+    const auto sources=gui.list_authorized_sources();
+    check(sources.size()==2&&sources[0].name.find(u8"已变为链接")!=std::string::npos&&sources[1].name=="other","unavailable source is marked");
+    gui.set_theme_mode("light");
+    check(gui.add_rule_directory(project.u8string(),RuleScope::project).ok,"settings remain writable");
+    check(!gui.add_rule_directory(moved.u8string(),RuleScope::project).ok||[&]{
+        const auto targets=gui.list_rule_targets();
+        return std::none_of(targets.begin(),targets.end(),[&](const auto& t){return t.editable&&agenttrace::path_within(fs::u8path(t.path),moved);});
+    }(),"new location of a protected source stays read-only");
+    const auto targets=gui.list_rule_targets();
+    const auto broken=std::find_if(targets.begin(),targets.end(),[&](const auto& t){return t.path==rules.u8string();});
+    check(broken!=targets.end()&&!broken->editable,"linked rule root is listed as unavailable");
+    const auto target=std::find_if(targets.begin(),targets.end(),[&](const auto& t){return fs::u8path(t.path).filename()=="AGENTS.md"&&agenttrace::path_within(fs::u8path(t.path),project);});
+    check(target!=targets.end()&&target->editable&&gui.set_rule_target_selected(target->id,true).ok,"other rule targets still work");
+    const auto plan=gui.preview_rule_sync({target->id},gui.list_rule_snippets());
+    check(plan.ok&&gui.apply_rule_sync(plan.plan_token).ok&&fs::exists(project/"AGENTS.md"),"sync works beside a linked source");
+    const auto rescan=gui.rebuild_index();
+    check(!rescan.ok&&rescan.errors==1&&rescan.imported>=1,"rescan reports only the linked source");
+    check(gui.remove_authorized_source(logs.u8string()).ok&&gui.list_authorized_sources().size()==1&&gui.rebuild_index().ok,"linked source can be removed");
+    check(read(moved/"a.jsonl").find("first")!=std::string::npos,"moved data untouched");
+    std::cout<<"PASS relocated directories: startup, settings, sync, rescan and removal with links left behind\n";
+}
+void GuiBackendUnitTest::agent_probe() {
     // Only injected synthetic profiles are probed; never touch the real user profile.
     const auto probe_state=base/"probe-state",home=base/"synthetic-home",roaming=base/"synthetic-roaming";
     const auto claude=home/".claude/projects/course",codex=home/".codex/sessions/2026/01/01";
@@ -685,3 +738,6 @@ void test_gui_backend(){
     }
     std::cout<<"PASS real backend integration: explicit metadata-only Agent probe, selected-root scans, expanded rules and restart safety\n";
 }
+}
+
+void add_gui_backend_tests(agenttrace::testing::TestRunner& runner) {runner.add<GuiBackendUnitTest>();}

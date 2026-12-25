@@ -43,7 +43,7 @@ target_link_libraries(agenttrace_cli PRIVATE agenttrace_core)
 install(TARGETS agenttrace_cli RUNTIME DESTINATION .)
 install(FILES THIRD_PARTY_NOTICES.txt DESTINATION .)
 if(BUILD_TESTING)
-  add_executable(agenttrace_tests tests/main.cpp tests/test_core_engine.cpp tests/test_rules.cpp
+  add_executable(agenttrace_tests tests/main.cpp tests/test_basics.cpp tests/test_core_engine.cpp tests/test_rules.cpp
     tests/test_gui_backend.cpp apps/gui/real_backend.cpp)
   target_include_directories(agenttrace_tests SYSTEM PRIVATE third_party)
   target_include_directories(agenttrace_tests SYSTEM PRIVATE third_party/sqlite)
