@@ -109,7 +109,7 @@ public:
                 progress_.refreshing=true;
             }
             ScanView view;
-            view.sources=backend.list_sources();
+            view.sources=backend.list_authorized_sources();
             if (closing_) return;
             view.projects=backend.list_projects();
             view.agents=backend.list_agents();

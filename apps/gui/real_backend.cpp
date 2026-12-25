@@ -256,7 +256,8 @@ struct RealGuiBackend::Impl {
         return out;
     }
     ActionResult import_one(const fs::path& raw, bool scan, const GuiScanControl& control,
-                            std::size_t ordinal=1, std::size_t total=1, std::string label={}) {
+                            std::size_t ordinal=1, std::size_t total=1, std::string label={},
+                            const std::vector<fs::path>& separate_inputs={}) {
         ScanSummary summary;
         const auto cancelled=[&]() {summary.result.cancelled=true;return summary.finish();};
         if(scan_stopped(control.stop_flag))return cancelled();
@@ -283,7 +284,7 @@ struct RealGuiBackend::Impl {
         std::vector<SourceLocation> locations;
         std::vector<Diagnostic> discovery_diagnostics;
         if(scan_stopped(control.stop_flag))return cancelled();
-        if (directory) locations = discover_sources(path, options, &discovery_diagnostics);
+        if (directory) locations = discover_sources(path, options, &discovery_diagnostics, separate_inputs);
         else locations.push_back({path, "auto"});
         for(const auto& d:discovery_diagnostics)if(d.message!="SCAN_CANCELLED")summary.add(d);
         if(scan_stopped(control.stop_flag))return cancelled();
@@ -314,7 +315,11 @@ RealGuiBackend::RealGuiBackend(fs::path state, ProtectedRoots roots, std::option
         const auto j = J::parse(rr::read_state_document(impl_->state, "ui-settings.json"));
         if (j.at("schema") != 1) throw std::runtime_error("UI_SETTINGS_SCHEMA_MISMATCH");
         if(j.contains("theme")&&j["theme"].is_string()&&(j["theme"]=="dark"||j["theme"]=="light"))impl_->theme=j["theme"];
-        for (const auto& p : j.at("authorized")) { auto root = fs::u8path(p.get<std::string>()); validate_no_links(root, true); impl_->authorized.push_back(root); }
+        for (const auto& p : j.at("authorized")) {
+            auto root = fs::u8path(p.get<std::string>());validate_no_links(root,true);
+            if(std::none_of(impl_->authorized.begin(),impl_->authorized.end(),[&](const auto& r){return same_path(root,r);}))
+                impl_->authorized.push_back(root);
+        }
         if (j.contains("inputs")) for (const auto& p : j.at("inputs")) {
             auto input = fs::u8path(p.get<std::string>()); validate_no_links(input, true);
             if (std::none_of(impl_->authorized.begin(), impl_->authorized.end(), [&](const auto& root) { return path_within(input, root); }))
@@ -349,6 +354,37 @@ std::vector<AgentSourceInfo> RealGuiBackend::list_sources() {
         out.push_back({source_kind(source.kind), source.agent + (source.imported ? u8"（导入）" : ""), source.root, bytes});
     }
     return out;
+}
+std::vector<AgentSourceInfo> RealGuiBackend::list_authorized_sources() {
+    std::vector<AgentSourceInfo> out;
+    for(const auto& root:impl_->authorized) {
+        auto name=root.filename().u8string();
+        if(name.empty())name=root.root_path().u8string();
+        out.push_back({AgentSourceKind::manual_import,std::move(name),root.u8string(),0});
+    }
+    return out;
+}
+ActionResult RealGuiBackend::remove_authorized_source(std::string_view raw) {
+    try {
+        const auto root=fs::u8path(raw);
+        auto grants=impl_->authorized, inputs=impl_->rescan_paths;
+        const auto matches=[&](const auto& p){return same_path(p,root);};
+        grants.erase(std::remove_if(grants.begin(),grants.end(),matches),grants.end());
+        if(grants.size()==impl_->authorized.size())return {false,u8"未找到已授权来源"};
+        // File imports grant their parent, not every sibling. Keep independent
+        // child grants even if the directory no longer exists on disk.
+        inputs.erase(std::remove_if(inputs.begin(),inputs.end(),[&](const auto& input){
+            if(matches(input))return true;
+            if(!matches(input.parent_path()))return false;
+            return std::none_of(grants.begin(),grants.end(),[&](const auto& p){return same_path(input,p);});
+        }),inputs.end());
+        // Do not revoke Store protection or delete historical index records.
+        impl_->authorized.swap(grants);impl_->rescan_paths.swap(inputs);
+        try {impl_->persist();}
+        catch(...) {impl_->authorized.swap(grants);impl_->rescan_paths.swap(inputs);throw;}
+        impl_->invalidate();
+        return {true,u8"已从扫描列表移除（磁盘文件未改动）"};
+    } catch(const std::exception& e) {return {false,error_text(e)};}
 }
 std::vector<AgentGroup> RealGuiBackend::list_agents() {
     std::vector<AgentGroup> out;
@@ -426,7 +462,8 @@ std::vector<AgentDirectoryCandidate> RealGuiBackend::probe_agent_directories() {
         add("codex-archive","Codex CLI (archive)",roots.home/".codex","cli_jsonl","archived_sessions",true);
         add("codebuddy","CodeBuddy",roots.home/".codebuddy","cli_jsonl","projects");
         add("workbuddy","WorkBuddy",roots.home/".workbuddy","workbuddy_history / generic_json / cli_jsonl");
-        add("dsh","DeepSeek Harness",roots.home/".dsh","dsh_session","storages/session_projcache/sessions");
+        add("dsh","DeepSeek Harness",roots.home/".dsh","cli_jsonl","sessions");
+        add("dsh-summary","DeepSeek Harness (summary)",roots.home/".dsh","dsh_session","storages/session_projcache/sessions",true);
         add("qoder","Qoder",roots.home/".qoder","generic_json / cli_jsonl");
     }
     if(!roots.roaming_appdata.empty()) {
@@ -519,13 +556,22 @@ ActionResult RealGuiBackend::add_rule_directory(std::string_view raw, RuleScope 
 }
 ActionResult RealGuiBackend::rebuild_index(const GuiScanControl& control) {
     try {
-        const auto inputs = impl_->rescan_paths;
+        std::vector<fs::path> inputs;
+        for(const auto& path:impl_->rescan_paths) {
+            if(std::none_of(inputs.begin(),inputs.end(),[&](const auto& p){return same_path(path,p);}))
+                inputs.push_back(path);
+        }
         if(inputs.empty())return {true,u8"暂无授权来源；请先添加目录或导入文件"};
         ScanSummary summary;
         for(std::size_t i=0;i<inputs.size();++i) {
             if(scan_stopped(control.stop_flag)){summary.result.cancelled=true;break;}
             const auto name=agenttrace::redact(inputs[i].u8string());
-            try {summary.merge(impl_->import_one(inputs[i],false,control,i+1,inputs.size()),name);}
+            // Prune nested selections from the parent walk, not from the grants:
+            // each child retains its own validation, filters and scan budget.
+            std::vector<fs::path> nested;
+            for(std::size_t j=0;j<inputs.size();++j)
+                if(j!=i&&path_within(inputs[j],inputs[i]))nested.push_back(inputs[j]);
+            try {summary.merge(impl_->import_one(inputs[i],false,control,i+1,inputs.size(),{},nested),name);}
             catch(const std::exception& e){summary.add({name,error_text(e),0,true});}
         }
         return summary.finish();

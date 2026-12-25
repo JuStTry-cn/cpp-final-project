@@ -695,7 +695,7 @@ struct GuiPanels::Impl {
     void reload_all() {
         if (backend == nullptr) return;
         try {
-            sources = backend->list_sources();
+            sources = backend->list_authorized_sources();
             projects = backend->list_projects();
             agents = backend->list_agents();
             cached_bytes = backend->total_logical_bytes();
@@ -1308,6 +1308,9 @@ struct GuiPanels::Impl {
             selected_turn_id.clear();selected_session_id.clear();selected_file_key.clear();selected_file_turn_id.clear();
             trace_notice.clear();file_error.clear();
             select_first_result();
+        } else {
+            // Even a failed or cancelled first import may have persisted a grant.
+            sources=backend->list_authorized_sources();
         }
         toolbar_notice.show(std::move(action));
     }
@@ -1478,7 +1481,31 @@ struct GuiPanels::Impl {
         if(grouping==0)for(std::size_t i=0;i<agents.size();++i)draw_group_row(int(i),agents[i].name,agents[i].session_count,agents[i].bytes);
         else for(std::size_t i=0;i<projects.size();++i)draw_group_row(int(i),projects[i].name,projects[i].session_count,projects[i].bytes);
         ImGui::EndChild();ImGui::Separator();
-        if(disclosure(u8"已授权来源"))for(const auto& source:sources){theme::FontScope font(theme::fonts.small);wrapped_str(palette().sub,source.name);wrapped_str(palette().muted,source.root_path);}
+        if(disclosure(u8"已授权来源")) {
+            theme::FontScope font(theme::fonts.small);
+            if(sources.empty())text_color(palette().muted,u8"暂无授权来源");
+            std::string remove;
+            for(const auto& source:sources) {
+                ImGui::PushID(source.root_path.c_str());
+                const float start=ImGui::GetCursorPosX();
+                const float right=ImGui::GetContentRegionAvail().x-button_width(u8"移除",8*s);
+                ImGui::AlignTextToFramePadding();
+                text_color_str(palette().sub,fit_text(source.name,right-8*s));
+                ImGui::SameLine(start+right);
+                if(small_secondary_button(u8"移除"))remove=source.root_path;
+                if(ImGui::IsItemHovered())ImGui::SetTooltip(u8"仅从扫描列表中移除，不删除磁盘文件");
+                wrapped_str(palette().muted,source.root_path);
+                ImGui::Separator();ImGui::PopID();
+            }
+            if(!remove.empty()) {
+                auto result=backend->remove_authorized_source(remove);
+                if(result.ok) {
+                    sources=backend->list_authorized_sources();
+                    invalidate_sync_preview(false);invalidate_restore_preview();
+                }
+                toolbar_notice.show(std::move(result));
+            }
+        }
         {theme::FontScope font(theme::fonts.small);text_color_str(palette().muted,std::to_string(agents.size())+u8" 个 Agent  ·  "+std::to_string(projects.size())+u8" 个项目");}
         const auto bar=ImGui::GetCursorScreenPos();float x=bar.x,w=ImGui::GetContentRegionAvail().x;
         for(const auto& a:agents) {

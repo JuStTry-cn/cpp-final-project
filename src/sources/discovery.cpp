@@ -137,8 +137,9 @@ fs::path resolve_workspace_directory(const fs::path& directory) {
 
 bool is_zstd_jsonl(const fs::path& path) {
     const auto name=leaf(path);
-    constexpr std::string_view suffix=".jsonl.zst";
-    return name.size()>=suffix.size() && name.compare(name.size()-suffix.size(),suffix.size(),suffix)==0;
+    for (std::string_view suffix : {".jsonl.zst", ".jsonl.zstd"})
+        if (name.size() >= suffix.size() && name.compare(name.size()-suffix.size(), suffix.size(), suffix) == 0) return true;
+    return false;
 }
 bool is_orca_sessions(const fs::path& path) { return leaf(path) == "agy-sessions"; }
 
@@ -159,7 +160,8 @@ bool skip_agent_directory(const fs::path& path) {
         "service worker", "migration-backup", ".git", "__pycache__", "cacheddata", "cachedextensionvsixs",
         "cachedprofilesdata", "webstorage", "shared dictionary", "sharedstorage", "blob_storage", "dawncache",
         "grshadercache", "shadercache", "partitions", "videodecodestats", "dictionaries", "extensions",
-        "telemetry", "crashreports", "sentry", "backups", "temp", "tmp"};
+        "connectors-marketplace-sources", "file-tree-manifests", "binaries", "marketplaces", "marketplace",
+        "plugins", "skills", "connectors", "telemetry", "crashreports", "sentry", "backups", "temp", "tmp"};
     const auto name = leaf(path);
     // A missing or inaccessible transcript must not turn an incomplete brain
     // session into a recursive search of scratch files and internal step logs.
@@ -187,9 +189,11 @@ std::vector<AgentDirectory> discover_local_agents(const fs::path& container, std
         const auto add = [&](const char* title, const char* kind) { out.push_back({dir, title, kind}); return true; };
         if ((name == "sessions" || name == "archived_sessions") && (parent == "codex-home" || parent == ".codex"))
             return add(name == "sessions" ? "Codex CLI" : "Codex CLI (archive)", "cli_jsonl");
+        if (name == "sessions" && (parent == "dsh-home" || parent == ".dsh"))
+            return add("DeepSeek Harness", "cli_jsonl");
         if (name == "sessions" && parent == "session_projcache" && leaf(grand) == "storages" &&
             (leaf(grand.parent_path()) == "dsh-home" || leaf(grand.parent_path()) == ".dsh"))
-            return add("DeepSeek Harness", "dsh_session");
+            return add("DeepSeek Harness (summary)", "dsh_session");
         if (name == "workbuddy-home" || name == ".workbuddy") return add("WorkBuddy", "workbuddy_history / generic_json / cli_jsonl");
         if (name == "brain" && (parent == "antigravity" || leaf(grand) == "agy-sessions"))
             return add(parent == "antigravity" ? u8"Antigravity (本地 .gemini)" : "Antigravity (Orca)", "desktop_session");

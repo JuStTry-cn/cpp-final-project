@@ -43,8 +43,10 @@ private:
     std::vector<std::unique_ptr<ISourceAdapter>> adapters_;
 };
 struct SourceLocation { std::filesystem::path path; std::string kind; };
+// During a multi-root rescan, separately selected descendants own their own walk.
 std::vector<SourceLocation> discover_sources(const std::filesystem::path& root, const ReadOptions& options = {},
-                                           std::vector<Diagnostic>* diagnostics = nullptr);
+                                           std::vector<Diagnostic>* diagnostics = nullptr,
+                                           const std::vector<std::filesystem::path>& separate_inputs = {});
 // Synchronous, ordered callbacks on the caller thread. ReadOptions::progress
 // counts processed sources, not internal entries. Returns false on cancellation;
 // completion is published only for groups that have already committed.

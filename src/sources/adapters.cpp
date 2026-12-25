@@ -294,7 +294,7 @@ struct Parser {
     // Antigravity has no native call IDs: only contiguous GENERIC rows are
     // results, in planner order. A running/unsupported call still consumes a slot.
     void antigravity(const J& row,std::uint64_t offset,const std::string& type) {
-        if(b.source.kind=="cli_jsonl")b.source.agent="Antigravity";
+        if(b.source.kind=="cli_jsonl"&&b.source.agent!="DeepSeek Harness")b.source.agent="Antigravity";
         const auto content=text_content(row.value("content",J()));
         if(type=="GENERIC") {
             const auto status=str(row,"status");
@@ -474,6 +474,7 @@ void init(ImportBatch& b,const fs::path& file,std::string kind,const ReadOptions
         auto name=component.u8string();std::transform(name.begin(),name.end(),name.begin(),[](unsigned char c){return char(c>='A'&&c<='Z'?c+32:c);});
         if(name==".claude"||name=="claude-home")b.source.agent="Claude Code";
         else if(name==".codex"||name=="codex-home")b.source.agent="Codex CLI";
+        else if(name==".dsh"||name=="dsh-home"){b.source.agent="DeepSeek Harness";break;} // workspace slugs can be agent names
         else if(name==".codebuddy"||name=="codebuddy-home")b.source.agent="CodeBuddy";
         else if(name==".workbuddy"||name=="workbuddy-home"||name=="workbuddy")b.source.agent="WorkBuddy";
         else if(name==".qoder"||name=="qoder-home"||name=="qoder-cn"||name=="com.qodercn.app.stable")b.source.agent="Qoder";
@@ -755,7 +756,7 @@ public:
         if(!safe_regular(p) || p.extension()!=".json") return false;
         // sessionId/messages is common to many native agents and is not proof
         // of a VS Code export. Ambiguous legacy exports can be imported explicitly.
-        try { const auto j=read_json(p,options);return j.is_object()&&j.contains("requests"); }
+        try { const auto j=read_json(p,options);return j.is_object()&&j.contains("requests")&&j["requests"].is_array(); }
         catch(const ScanCancelled&){throw;}
         catch(const ParseLimit&){throw;}
         catch(...) {return false;}
@@ -930,7 +931,8 @@ std::vector<std::string> AdapterRegistry::kinds()const {
     std::vector<std::string> out;for(const auto& a:adapters_)out.push_back(a->kind());return out;
 }
 fs::path validate_source_path(const fs::path& path,const ReadOptions& options){return allowed(path,options);}
-std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptions& o,std::vector<Diagnostic>* diagnostics) try {
+std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptions& o,std::vector<Diagnostic>* diagnostics,
+                                             const std::vector<fs::path>& separate_inputs) try {
     check_scan_stop(o.stop_flag);
     const auto root=allowed(raw,o);std::vector<SourceLocation> out;
     const auto unsupported_compression = [&](const fs::path& path) {
@@ -950,26 +952,32 @@ std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptio
     const auto issue=[&](const fs::path& p,const char* code){
         if(diagnostics)diagnostics->push_back({p.u8string(),code,0,true});
     };
+    const auto separate=[&](const fs::path& path) {
+        return std::any_of(separate_inputs.begin(),separate_inputs.end(),[&](const auto& input){
+            return path_within(path,input)&&path_within(input,path);
+        });
+    };
     const auto desktop=[&](const fs::path& path){
         if(is_orca_sessions(path)||agent_only_child(path))return false;
-        try {return AdapterRegistry::instance().get("desktop_session").accepts(path);}
-        catch(const std::exception&){issue(path,"DESKTOP_TRANSCRIPT_UNAVAILABLE");return false;}
-    };
-    if(desktop(root)){out.push_back({root,"desktop_session"});return out;}
-    walk_directory(root,[&](const fs::path& raw_path,fs::file_status status,unsigned){
-        // The hash level is never enumerated (agent_only_child); exclude known
-        // runtime entries at the container level before checking any junction.
-        const bool orca_root_entry=is_orca_sessions(raw_path.parent_path());
-        if(orca_root_entry && skip_agent_directory(raw_path))return false;
-        if(fs::is_symlink(status)){issue(raw_path,"SCAN_LINK_OR_ACCESS_REFUSED");return false;}
         try {
+            if(!AdapterRegistry::instance().get("desktop_session").accepts(path))return false;
+            // A desktop session owns its entire subtree. An explicitly selected
+            // transcript is already scheduled even though discovery emits a directory.
+            if(separate_inputs.empty()||!separate(desktop_transcript(path)))out.push_back({path,"desktop_session"});
+            return true;
+        } catch(const std::exception&){issue(path,"DESKTOP_TRANSCRIPT_UNAVAILABLE");return false;}
+    };
+    if(desktop(root))return out;
+    walk_directory(root,[&](const fs::path& raw_path,fs::file_status status,unsigned){
+        // Reject noise by name before validating junctions or opening runtime trees.
+        const bool orca_root_entry=is_orca_sessions(raw_path.parent_path());
+        if((orca_root_entry||!fs::is_regular_file(status))&&skip_agent_directory(raw_path))return false;
+        try {
+            if(separate(raw_path))return false;
+            if(fs::is_symlink(status)){issue(raw_path,"SCAN_LINK_OR_ACCESS_REFUSED");return false;}
             const auto path=allowed(raw_path,o);
-            if(fs::is_directory(status)) {
-                if(!orca_root_entry&&skip_agent_directory(path))return false;
-                if(!desktop(path))return true;
-                out.push_back({path,"desktop_session"});
-                return false; // A session owns its entire subtree, including nested JSONL noise.
-            } else if(fs::is_regular_file(status)&&!orca_root_entry&&
+            if(fs::is_directory(status))return !desktop(path);
+            if(fs::is_regular_file(status)&&!orca_root_entry&&
                       path.filename()!="transcript.jsonl"&&!unsupported_compression(path)&&
                       (path.extension()==".jsonl"||path.extension()==".json"||is_zstd_jsonl(path))) {
                 ReadOnlyFile verify(path,o.allow_unc);
@@ -984,7 +992,7 @@ std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptio
         return false;
     },issue,o.stop_flag,o.progress,o.max_entries,agent_only_child);
     std::sort(out.begin(),out.end(),[](const auto& a,const auto& b){return a.path.u8string()<b.path.u8string();});
-    if(out.empty()&&diagnostics&&diagnostics->empty())diagnostics->push_back({root.u8string(),"NO_READABLE_CONVERSATION: no readable session files; unsupported or encrypted stores are skipped",0});
+    if(out.empty()&&separate_inputs.empty()&&diagnostics&&diagnostics->empty())diagnostics->push_back({root.u8string(),"NO_READABLE_CONVERSATION: no readable session files; unsupported or encrypted stores are skipped",0});
     return out;
 } catch(const ScanCancelled&) {
     if(diagnostics)diagnostics->push_back({raw.u8string(),"SCAN_CANCELLED",0});

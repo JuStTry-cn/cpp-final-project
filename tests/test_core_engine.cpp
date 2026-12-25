@@ -119,6 +119,40 @@ void regression_shallow_inventory() {
     REQUIRE(store.stats().logical_bytes==row.size()+32*6);
     std::cout<<"PASS 3500 deep files: visits="<<cold_visits<<" cold_ms="<<cold<<" unchanged_ms="<<warm<<" inventory_visits=0\n";
 }
+void regression_workbuddy_noise() {
+    Temp temp;
+    const auto home=temp.path/"workbuddy-home",outside=temp.path/"outside";
+    const auto versions=home/"binaries/python/versions",market=home/"connectors-marketplace-sources";
+    const std::string row=R"({"role":"user","content":"buddyneedle"})" "\n";
+    write(home/"chat.jsonl",row);write(outside/"never.jsonl",row);
+    fs::create_directories(versions);fs::create_directories(market);
+    TestJunction python(versions/"3.13",outside),binary(home/"binaries/PortableGit",outside);
+    REQUIRE(python.created&&binary.created);
+    const auto manifest=home/"file-tree-manifests/foo.json";
+    write(manifest,R"({"requests":{}})");write(home/"scalar.json",R"({"requests":"not an array"})");
+    const auto& copilot=AdapterRegistry::instance().get("copilot_export");
+    REQUIRE(!copilot.accepts(manifest)&&!copilot.accepts(home/"scalar.json")&&copilot.accepts(fixtures()/"copilot-export.json"));
+    for(const auto* name:{"marketplaces","marketplace","Plugins","skills","connectors"})write(home/name/"noise.jsonl",row);
+    auto deep=market/std::string(108,'a')/std::string(108,'b');
+#ifdef _WIN32
+    // Extended spelling for fixture creation/cleanup only. Scan via normal MAX_PATH APIs.
+    deep=fs::path(L"\\\\?\\"+deep.make_preferred().native());
+#endif
+    write(deep/"SKILL.md","fixture");write(deep/"noise.jsonl",row);
+    REQUIRE(deep.native().size()>260);
+    std::vector<Diagnostic> issues;
+    ReadOptions options;options.authorized_root=home;
+    options.progress=[&](std::size_t,std::string_view name){
+        const auto path=fs::u8path(name);
+        REQUIRE(!path_within(path.parent_path(),market)&&!path_within(path.parent_path(),home/"binaries"));
+    };
+    const auto sources=discover_sources(home,options,&issues);
+    REQUIRE(issues.empty()&&sources.size()==1&&sources.front().path==home/"chat.jsonl");
+    Store store(":memory:");REQUIRE(import_source(store,sources.front().path).diagnostics.empty());
+    REQUIRE(store.stats().sessions==1&&store.sessions().front().agent=="WorkBuddy"&&query(store,"buddyneedle").size()==1);
+    fs::remove(deep/"noise.jsonl");fs::remove(deep/"SKILL.md");fs::remove(deep);fs::remove(deep.parent_path());
+    std::cout<<"PASS WorkBuddy marketplace long paths, manifests, runtime links and Copilot array detection\n";
+}
 void regression_brain_only() {
     Temp temp;
     const auto root=temp.path/"agy-sessions", hash=root/"synthetic-hash";
@@ -415,6 +449,7 @@ void test_core_adapters() {
     regression_brain_only();
     regression_shallow_inventory();
     regression_workspace_alias();
+    regression_workbuddy_noise();
     regression_migrated_container();
     regression_partial_scan();
     regression_cancel_and_noise();
@@ -761,6 +796,10 @@ void regression_zstd() {
     std::atomic<bool> stop{false};progress=0;options.stop_flag=&stop;
     options.progress=[&](std::size_t,std::string_view){if(++progress==6)stop=true;};
     REQUIRE(import_source(s,bad,"cli",options).cancelled&&progress==6&&!s.checkpoint(bad.u8string()));
+    const auto dsh_archive=temp.path/".dsh/sessions/ws/session-2/session.v4.JSONL.ZSTD";
+    failure(dsh_archive,bomb,"ZSTD_DECOMPRESSED_LIMIT_EXCEEDED");
+    stop=false;progress=0;
+    REQUIRE(import_source(s,dsh_archive,"auto",options).cancelled&&progress==6&&!s.checkpoint(dsh_archive.u8string()));
     std::cout<<"PASS compressed JSONL: search, evidence, unchanged/rebuild, corrupt/truncated frames, 65 MiB cap and cancellation\n";
 }
 void regression_jsonl_large_rows() {
@@ -1029,12 +1068,14 @@ void regression_migrated_container() {
     const auto archive=codex/"archived_sessions", sessions=codex/"sessions";
     const auto summaries=dsh/"storages/session_projcache/sessions";
     const auto brain=root/"orca/agy-sessions/abc/brain";
-    const auto compressed=dsh/"sessions/ws/session.v4.jsonl.zstd";
+    const auto compressed=dsh/"sessions/workbuddy/session-1/session.v4.jsonl.zstd";
     const std::string user=R"({"role":"user","content":"synthetic scan"})" "\n";
     write(sessions/"2026/12/24/rollout-demo.jsonl",user);
     write(archive/"rollout-old.jsonl",user);
     write(summaries/"session-demo.json",R"({"record":{"identity":{"id":"dsh-moved"},"rows":{"goal":{"val":"summary"}}}})");
-    write(compressed,"not a readable transcript");
+    write(compressed,raw_frame(std::string(70000,' ')+R"({"session_id":"dsh-full","role":"user","content":"harnessneedle"})" "\n")+
+                     raw_frame(R"({"session_id":"dsh-full","role":"assistant","content":"harnessanswer"})" "\n"));
+    REQUIRE(is_zstd_jsonl("session.v4.JsOnL.ZsTd")&&is_zstd_jsonl("SESSION.JSONL.ZST")&&!is_zstd_jsonl("index.zstd"));
     write(buddy/"app/data/expert-history.json",R"({"sessions":{"work-demo":{"messages":[{"role":"user","content":"expert"}]}}})");
     write(brain/"moved/.system_generated/logs/transcript.jsonl",user);
     write(root/"program/resources/fake.json",R"({"messages":[{"role":"user","content":"noise"}]})");
@@ -1043,7 +1084,7 @@ void regression_migrated_container() {
             "Network","IndexedDB","Service Worker","migration-backup"})write(root/dir/"codex-home/sessions/noise.jsonl",user);
     write(root/"workbuddy/migration-backup/workbuddy-home/backup.jsonl",user);
     write(root/"Qoder/Qoder CN/examples/history.jsonl",user); // Application installation, not history.
-    std::set<fs::path> expected={sessions,archive,summaries,buddy,brain};
+    std::set<fs::path> expected={sessions,archive,summaries,dsh/"sessions",buddy,brain};
     for(const auto& name:{".claude/projects","codebuddy-home/projects","Code/User/globalStorage/saoudrizwan.claude-dev/tasks",".qoder"}) {
         fs::create_directories(root/name);expected.insert(root/name);
     }
@@ -1055,23 +1096,29 @@ void regression_migrated_container() {
     REQUIRE(expected.empty());
     std::vector<Diagnostic> diagnostics;
     const auto sources=discover_sources(root,{},&diagnostics);
-    REQUIRE(sources.size()==5);
-    REQUIRE(diagnostics.size()==1&&diagnostics.front().message=="COMPRESSED_ZSTD_UNSUPPORTED");
-    REQUIRE(fs::u8path(diagnostics.front().source_path)==compressed);
+    REQUIRE(sources.size()==6&&diagnostics.empty());
+    REQUIRE(std::any_of(sources.begin(),sources.end(),[&](const auto& source){return source.path==compressed&&source.kind=="cli_jsonl";}));
     REQUIRE(run_cli({"scan",root.u8string(),"--db",db.u8string()})==0);
     Store index(db);
-    REQUIRE(index.stats().sources==5&&index.stats().sessions==5);
+    REQUIRE(index.stats().sources==6&&index.stats().sessions==6);
     REQUIRE(native(index,"work-demo").agent=="WorkBuddy");
     REQUIRE(native(index,"dsh-moved").agent.find("DeepSeek")!=std::string::npos);
+    REQUIRE(native(index,"dsh-full").agent=="DeepSeek Harness");
+    REQUIRE(query(index,"harnessneedle").size()==1&&query(index,"harnessanswer").size()==1);
+    const auto groups=index.list_agents();
+    REQUIRE(std::any_of(groups.begin(),groups.end(),[](const auto& g){return g.agent_name=="DeepSeek Harness"&&g.session_count==2;}));
+    const auto cp=index.checkpoint(compressed.u8string());
+    REQUIRE(cp&&cp->boundary_fingerprint.rfind("zstd-v1:",0)==0&&import_source(index,compressed).unchanged);
+    REQUIRE(index.checkpoint(compressed.u8string())->revision==cp->revision);
     REQUIRE(query(index,"synthetic").size()==3);
     REQUIRE(source_snapshot(root)==before);
     const auto outside=temp.path/"outside";write(outside/"codex-home/sessions/denied.jsonl",user);
     TestJunction nested(root/"untrusted",outside);REQUIRE(nested.created);
     REQUIRE(discover_local_agents(root).size()==found.size());
-    REQUIRE(discover_sources(root).size()==5);
+    REQUIRE(discover_sources(root).size()==6);
     rejects([&]{discover_local_agents(nested.path);});
     rejects([&]{discover_local_agents(fs::u8path("//unapproved.invalid/share"));});
-    std::cout<<"PASS migrated container: 9 directories, CLI 5 sessions, noise excluded, COMPRESSED_ZSTD_UNSUPPORTED\n";
+    std::cout<<"PASS migrated container: 10 directories, CLI 6 sessions, DeepSeek full Zstd and summary, unchanged rescan\n";
 }
 void regression_adapter_boundaries() {
     using J=nlohmann::json;

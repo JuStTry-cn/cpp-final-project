@@ -305,6 +305,48 @@ void test_gui_backend(){
         check(backend.rule_sync_status().stage==RuleSyncStage::rolled_back&&read(warning_rules/"AGENTS.md")=="original warning fixture\n","actual restored bytes retained");
         fs::remove(config);fs::rename(held,config);
     }
+    {
+        const auto container=base/"container",work=container/"workbuddy-home",empty=container/".qoder";
+        const auto state=base/"overlap-state",log=work/"chat.jsonl",bad=work/"broken.jsonl.zstd";
+        const std::string event=R"({"role":"user","content":"workbuddy rescan"})" "\n";
+        write(log,event);fs::create_directories(empty);
+        {
+            RealGuiBackend backend(state);
+            check(backend.add_authorized_directory(work.u8string()).ok&&backend.add_authorized_directory(container.u8string()).ok&&
+                  backend.add_authorized_directory(empty.u8string()).ok,"nested grants including empty child");
+            check(backend.list_authorized_sources().size()==3,"one row per grant, even for empty directories");
+            write(bad,"invalid frame");
+            const auto refreshed=backend.rebuild_index();
+            check(refreshed.imported==1&&refreshed.errors==1&&std::count_if(refreshed.details.begin(),refreshed.details.end(),
+                  [](const auto& d){return d.code=="ZSTD_DECODE_FAILED";})==1,"one import and one error across overlapping scans");
+            check(!backend.remove_authorized_source(base.u8string()).ok,"reject unknown grant");
+            const auto removed=backend.remove_authorized_source(container.u8string());
+            check(removed.ok&&removed.message==u8"已从扫描列表移除（磁盘文件未改动）"&&backend.list_authorized_sources().size()==2,
+                  "remove only parent grant");
+            check(backend.remove_authorized_source(empty.u8string()).ok&&fs::is_directory(empty),"remove empty directory without deletion");
+            write(container/"unselected.jsonl",event);
+            const auto child_only=backend.rebuild_index();
+            check(child_only.imported==1&&child_only.errors==1&&read(log)==event&&read(bad)=="invalid frame","live rescan limited to child");
+            const auto saved=J::parse(read(state/"ui-settings.json"));
+            check(saved.at("authorized")==J::array({work.u8string()})&&saved.at("inputs")==saved.at("authorized"),"persist exact remaining grant");
+        }
+        {
+            RealGuiBackend backend(state);
+            check(backend.list_authorized_sources().size()==1&&backend.rebuild_index().imported==1,"reopened scan retains child only");
+            check(backend.remove_authorized_source(work.u8string()).ok&&backend.list_authorized_sources().empty()&&
+                  backend.rebuild_index().imported==0&&backend.search(SearchFilters{}).sessions.size()==1,"removal preserves indexed history");
+            check(!backend.add_rule_directory(work.u8string(),RuleScope::project).ok&&read(log)==event,"source remains protected");
+        }
+        RealGuiBackend reopened(state);
+        check(reopened.list_authorized_sources().empty()&&reopened.rebuild_index().imported==0,"no authorizations resurrected from Store");
+        check(reopened.import_path(log.u8string()).ok&&reopened.remove_authorized_source(work.u8string()).ok&&
+              reopened.rebuild_index().imported==0&&read(log)==event,"file-only inputs removed with parent grant");
+        const auto transcript=work/"desktop/transcript.jsonl";
+        write(transcript,event);
+        check(reopened.import_path(transcript.u8string()).ok&&reopened.add_authorized_directory(transcript.parent_path().u8string()).ok&&
+              reopened.rebuild_index().imported==1,"explicit transcript and desktop directory read only once");
+        std::cout<<"PASS overlapping rescan, selective persistent removal, empty and file-only grants, retained source protection\n";
+    }
     const auto empty=base/"gui-empty-source",empty_state=base/"gui-empty-state";fs::create_directory(empty);
     {
         RealGuiBackend backend(empty_state);check(backend.add_authorized_directory(empty.u8string()).ok,"authorize empty GUI source");
@@ -334,6 +376,8 @@ void test_gui_backend(){
         const std::string demo=R"({"role":"user","content":"migrated test"})" "\n";
         fs::create_directories(profile);write(log_path,demo);write(archive/"old.jsonl",demo);
         write(codex/"AGENTS.md","handwritten\n");write(dsh/"storages/session_projcache/sessions/session-demo.json",R"({"record":{"identity":{},"rows":{"goal":{"val":"summary"}}}})");
+        const auto env=std::getenv("AGENTTRACE_FIXTURES");
+        write(dsh/"sessions/ws/session-1/session.v4.JSONL.ZSTD",read(fs::u8path(env?env:AGENTTRACE_FIXTURE_DIR)/"zstd/rollout.frame"));
         write(work/"app/data/expert-history.json",R"({"sessions":{"test":{"messages":[{"role":"user","content":"expert"}]}}})");
         write(container/"runtime/bin/.codex/sessions/wrong.jsonl",demo);
         TestJunction alias(profile/".codex",codex),alias_dsh(profile/".dsh",dsh),alias_work(profile/".workbuddy",work);
@@ -341,13 +385,13 @@ void test_gui_backend(){
         RealGuiBackend gui(state_dir,{},AgentProbeRoots{profile,{},{}});
         auto list=gui.probe_agent_directories();
         const auto same=[](const fs::path& a,const fs::path& b){return agenttrace::path_within(a,b)&&agenttrace::path_within(b,a);};
-        for(const auto& [id,dir]:std::map<std::string,fs::path>{{"codex",live},{"codex-archive",archive},{"workbuddy",work},{"dsh",dsh/"storages/session_projcache/sessions"}}) {
+        for(const auto& [id,dir]:std::map<std::string,fs::path>{{"codex",live},{"codex-archive",archive},{"workbuddy",work},{"dsh",dsh/"sessions"},{"dsh-summary",dsh/"storages/session_projcache/sessions"}}) {
             const auto it=std::find_if(list.begin(),list.end(),[&](const auto& c){return c.id==id;});
             check(it!=list.end()&&!it->selected&&it->existence==DiskExistence::exists,"resolved candidate available and unchecked");
             check(same(fs::u8path(it->path),dir)&&it->diagnostic.find(u8"解析自联接目录")!=std::string::npos,"show resolved local path and provenance");
         }
         const auto custom=gui.probe_custom_directory(container.u8string());
-        check(custom.size()==4&&std::none_of(custom.begin(),custom.end(),[](const auto& c){return c.selected;}),"deduplicated custom real directories, all unchecked");
+        check(custom.size()==5&&std::none_of(custom.begin(),custom.end(),[](const auto& c){return c.selected;}),"deduplicated custom real directories, all unchecked");
         check(gui.list_sources().empty()&&agenttrace::Store::inspect_protected_roots(state_dir/"index.sqlite3").source_roots.empty(),"probes do not grant authorization");
         check(!gui.add_authorized_directory(alias.path.u8string()).ok,"direct junction scans still refused");
         auto scan=gui.scan_agent_candidates({"codex"});if(!scan.ok)throw std::runtime_error(scan.message);
@@ -376,9 +420,12 @@ void test_gui_backend(){
         check(refused,"alias path must never become a sync target");
         RealGuiBackend other(base/"custom-state",{},AgentProbeRoots{});
         const auto more=other.probe_custom_directory(container.u8string());
-        check(more.size()==4&&other.list_sources().empty(),"custom-only probe does not import");
+        check(more.size()==5&&other.list_sources().empty(),"custom-only probe does not import");
         std::vector<std::string> selected;for(const auto& item:more)selected.push_back(item.id);
-        check(other.scan_agent_candidates(selected).ok&&other.list_sources().size()==4,"authorize custom-only selection");
+        check(other.scan_agent_candidates(selected).ok&&other.list_sources().size()==5,"authorize custom-only selection");
+        const auto groups=other.list_agents();
+        check(std::any_of(groups.begin(),groups.end(),[](const auto& group){return group.name=="DeepSeek Harness"&&group.session_count==2;}),
+              "full and summary records grouped together");
         std::cout<<"PASS migrated profile: real junctions, explicit target authorization and RuleSync token\n";
     }
     // Only injected synthetic profiles are probed; never touch the real user profile.
@@ -433,7 +480,7 @@ void test_gui_backend(){
             check(it!=candidates.end(),"probe candidate present");return *it;
         };
         check(find("claude").existence==DiskExistence::exists&&find("codebuddy").existence==DiskExistence::missing,"candidate existence metadata");
-        check(find("dsh").adapter_kind=="dsh_session"&&find("orca").adapter_kind=="desktop_session","candidate adapter labels");
+        check(find("dsh").adapter_kind=="cli_jsonl"&&find("orca").adapter_kind=="desktop_session","candidate adapter labels");
         check(find("antigravity").name==u8"Antigravity (本地 .gemini)"&&find("antigravity").adapter_kind=="desktop_session"&&
               find("antigravity").existence==DiskExistence::exists&&find("orca").name=="Antigravity (Orca)","both Antigravity candidates");
         const auto probed_claude=fs::u8path(find("claude").path),expected_claude=home/".claude/projects";

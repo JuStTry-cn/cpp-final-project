@@ -449,6 +449,9 @@ public:
     virtual std::string theme_mode() { return "dark"; }
     virtual void set_theme_mode(std::string_view) {}
     virtual std::vector<AgentSourceInfo> list_sources() = 0;
+    // Scan grants are distinct from indexed records: even an empty root is removable.
+    virtual std::vector<AgentSourceInfo> list_authorized_sources() { return list_sources(); }
+    virtual ActionResult remove_authorized_source(std::string_view path_utf8) = 0;
     virtual std::vector<ProjectSummary> list_projects() = 0;
     virtual std::vector<AgentGroup> list_agents() = 0;
     virtual std::vector<std::string> list_workspace_roots() {return {};}
@@ -542,6 +545,12 @@ public:
     bool offline_mode() const override { return true; }
 
     std::vector<AgentSourceInfo> list_sources() override { return sources_; }
+    ActionResult remove_authorized_source(std::string_view path) override {
+        const auto old=sources_.size();
+        sources_.erase(std::remove_if(sources_.begin(),sources_.end(),[&](const auto& s){return s.root_path==path;}),sources_.end());
+        if(sources_.size()==old)return {false,u8"未找到已授权来源"};
+        return {true,u8"已从扫描列表移除（磁盘文件未改动）"};
+    }
     std::vector<ProjectSummary> list_projects() override { return projects_; }
     std::vector<AgentGroup> list_agents() override {
         std::vector<AgentGroup> groups;

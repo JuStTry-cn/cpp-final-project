@@ -20,6 +20,8 @@ public:
     std::string theme_mode() override;
     void set_theme_mode(std::string_view) override;
     std::vector<AgentSourceInfo> list_sources() override;
+    std::vector<AgentSourceInfo> list_authorized_sources() override;
+    ActionResult remove_authorized_source(std::string_view) override;
     std::vector<ProjectSummary> list_projects() override;
     std::vector<AgentGroup> list_agents() override;
     std::vector<std::string> list_workspace_roots() override;
