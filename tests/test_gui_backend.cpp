@@ -1,4 +1,17 @@
 #include "../apps/gui/scan_task.hpp"
+#include "../apps/gui/gui_panels.hpp"
+#include "../apps/gui/gui_theme.hpp"
+#include "../apps/gui/win_dialogs.hpp"
+#ifndef _WIN32
+// Headless panel tests never open a dialog or invoke the shell.
+namespace agenttrace::gui::win {
+DialogResult pick_folder(void*,const std::string&,const std::string&){throw std::logic_error("unexpected folder dialog");}
+DialogResult pick_open_json(void*,const std::string&,const std::string&){throw std::logic_error("unexpected open dialog");}
+DialogResult pick_save_markdown(void*,const std::string&,const std::string&,const std::string&){throw std::logic_error("unexpected save dialog");}
+DialogResult reveal_in_explorer(void*,const std::string&){throw std::logic_error("unexpected reveal");}
+DialogResult copy_text_to_clipboard(void*,const std::string&){throw std::logic_error("unexpected copy");}
+}
+#endif
 #include <future>
 #include "test_junction.hpp"
 #include "unit_test_framework.hpp"
@@ -43,6 +56,9 @@ protected:
         test("damaged archives do not hide good sessions",&GuiBackendUnitTest::archive_failures);
         test("background scan, progress and cancellation",&GuiBackendUnitTest::background_scan);
         test("one-click and automatic workspace access",&GuiBackendUnitTest::workspace_authorization);
+        test("10k files, 30k evidence, 321 sessions and bounded probes",&GuiBackendUnitTest::paged_files);
+        test("single-turn export never crosses conversation branches",&GuiBackendUnitTest::branch_export);
+        test("failed settings replacement rolls back all grants and drafts",&GuiBackendUnitTest::settings_rollback);
         test("theme is saved and restored",&GuiBackendUnitTest::saved_theme);
         test("search, evidence, export, rule sync and restart",&GuiBackendUnitTest::trace_export_and_rules);
         test("sessions are listed by latest activity",&GuiBackendUnitTest::session_order);
@@ -66,6 +82,9 @@ private:
     void background_scan();
     void workspace_authorization();
     void saved_theme();
+    void paged_files();
+    void branch_export();
+    void settings_rollback();
     void rule_directory_search();
     void rules_in_read_only_source();
     void trace_export_and_rules();
@@ -245,6 +264,8 @@ void GuiBackendUnitTest::workspace_authorization() {
         check(backend.rebuild_index().ok&&backend.list_workspace_roots().empty(),"no implicit grants on scan or rescan");
         const auto before=backend.load_file_evidence(key);
         check(before.ok&&!before.authorized&&before.existence==DiskExistence::unknown,"external metadata initially unknown");
+        REQUIRE(backend.set_file_tag(key,ManualTag::intermediate).ok);
+        REQUIRE(backend.load_turn(before.timeline.at(0).turn_id).intermediate_paths.empty());
         const auto suggestions=backend.suggest_external_workspace_roots();
         check(suggestions.size()==1&&!suggestions.front().checked&&suggestions.front().frequency==2&&backend.list_workspace_roots().empty(),
               "recommended existing external parent only, unchecked");
@@ -257,6 +278,8 @@ void GuiBackendUnitTest::workspace_authorization() {
         check(backend.load_file_evidence(key).existence==DiskExistence::exists&&
               backend.load_file_evidence(agenttrace::describe_file(missing.u8string()).key).existence==DiskExistence::missing,"immediate file states");
         const auto turn=before.timeline.at(0).turn_id;
+        REQUIRE(!backend.load_turn(turn).intermediate_paths.empty());
+        REQUIRE(backend.clear_file_tag(key).ok);
         const auto preview=backend.preview_markdown(turn);
         check(preview.ok&&!backend.export_markdown(preview.preview_id,(project/"out.md").u8string()).ok&&
               !fs::exists(project/"out.md")&&read(file)=="pixel","one click protects against exports");
@@ -312,6 +335,193 @@ void GuiBackendUnitTest::workspace_authorization() {
     check(demo.set_auto_authorize_workspaces(true).ok&&
           demo.suggest_external_workspace_roots().empty(),"demo grants stay in memory");
     std::cout<<"PASS opt-in workspace persistence, cancellation, one-click, rescan, write guards and revocation\n";
+}
+void GuiBackendUnitTest::paged_files() {
+    using Clock=std::chrono::steady_clock;
+    const auto source=base/"synthetic",state=base/"state";
+    const auto name=[](int n){return std::to_string(10000+n).substr(1);};
+    RealGuiBackend gui(state,{},AgentProbeRoots{});
+    {
+        agenttrace::Store db(state/"index.sqlite3");
+        agenttrace::ImportBatch batch;
+        batch.source={"src","cli_jsonl",source.u8string(),"Codex",false,"synthetic","test"};
+        batch.projects={{"p0","First",source.u8string()},{"p1","Rest",source.u8string()}};
+        for(int i=0;i<=320;++i) {
+            agenttrace::SessionRecord session;
+            session.id="s"+name(i);session.source_id="src";session.project_id=i?"p1":"p0";
+            session.agent=i?"Claude Code":"Codex CLI (archive)";batch.sessions.push_back(session);
+            agenttrace::TurnRecord turn;
+            turn.id="t"+name(i);turn.session_id=session.id;turn.user_text="synthetic";turn.ordinal=1;
+            turn.timestamp="2026-01-02T03:04:05Z";batch.turns.push_back(turn);
+        }
+        for(int i=0;i<10000;++i) {
+            const auto path=source/(i<100?"dir"+name(i):"z-file"+name(i)+".md");
+            if(i<100)for(int k=0;k<8;++k)write(path/("member"+name(k)),"x");
+            batch.files.push_back(agenttrace::describe_file(path.u8string()));
+            const int sid=i<800?0:1+(i-800)%320;
+            for(int k=0;k<3;++k) {
+                agenttrace::FileEvidence e;
+                e.id="e"+std::to_string(i*3+k);e.file_key=batch.files.back().key;
+                e.session_id=batch.sessions[sid].id;e.turn_id=batch.turns[sid].id;
+                e.state=k==0?agenttrace::EvidenceState::Read:agenttrace::EvidenceState::WriteSucceeded;
+                e.candidate_deliverable=true;batch.evidence.push_back(std::move(e));
+            }
+        }
+        const auto report=db.ingest(std::move(batch));
+        REQUIRE(report.files==10000&&report.evidence==30000&&report.sessions==321);
+    }
+    SearchFilters f;f.files_page=true;f.include_files=true;f.limit=50;
+    const auto run=[&](const char* label) {
+        const auto start=Clock::now();const auto before=agenttrace::probe_stats();
+        const auto result=gui.search(f);
+        const auto elapsed=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+        const auto after=agenttrace::probe_stats();
+        std::cout<<"    "<<label<<" ms="<<elapsed<<" probes="<<after.paths-before.paths
+                 <<" entries="<<after.directory_entries-before.directory_entries<<" total="<<result.total_count<<std::endl;
+        if(!result.ok)throw std::runtime_error(result.error);
+        REQUIRE(elapsed<500&&after.paths-before.paths==result.files.size()&&result.files.size()<=50);
+        REQUIRE(after.directory_entries==before.directory_entries);
+        return result;
+    };
+    const auto page1=run("file-page-1");
+    REQUIRE(page1.total_count==10000&&page1.has_more&&page1.files.size()==50&&page1.sessions.empty());
+    const auto& first=page1.files.front();
+    REQUIRE(first.display_name=="dir0000"&&first.event_count==3&&first.write_success==2&&first.read_only==1);
+    REQUIRE(first.directory&&first.existence==DiskExistence::exists&&first.agent_count==1&&first.sample_turn_id=="t0000");
+    f.offset=50;const auto page2=run("file-page-2");
+    REQUIRE(page2.files.at(0).display_name=="dir0050"&&page2.total_count==10000&&page2.has_more);
+    f.offset=9950;const auto last=run("file-last");
+    REQUIRE(last.files.size()==50&&!last.has_more&&last.files.back().display_name=="z-file9999.md");
+    REQUIRE(last.files.back().existence==DiskExistence::missing);
+    f.offset=10000;const auto past=run("file-past-end");
+    REQUIRE(past.total_count==10000&&!past.has_more&&past.files.empty());
+    f.offset=0;f.agent_name="Codex";REQUIRE(run("agent").total_count==800);
+    f.project_id="p1";REQUIRE(run("intersection").total_count==0);
+    f.agent_name.clear();REQUIRE(run("project").total_count==9200);
+    f.query=R"(\Ｚ-FILE９９９)";REQUIRE(run("path").total_count==10);
+    f.allow[agent_source_index(AgentSourceKind::cli)]=false;REQUIRE(run("source").total_count==0);
+    const auto chain=gui.load_file_evidence(first.file_key,first.sample_turn_id);
+    REQUIRE(chain.ok&&chain.timeline.size()==3&&chain.timeline.back().turn_id=="t0000");
+    const auto start=Clock::now();const auto before=agenttrace::probe_stats();
+    auto turn=gui.load_turn(first.sample_turn_id);
+    const auto elapsed=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+    const auto after=agenttrace::probe_stats();
+    std::cout<<"    load-turn-800 ms="<<elapsed<<" probes="<<after.paths-before.paths
+             <<" entries="<<after.directory_entries-before.directory_entries<<std::endl;
+    REQUIRE(turn.ok&&turn.files.size()==800&&elapsed<500);
+    REQUIRE(after.paths-before.paths<=50&&after.directory_entries-before.directory_entries<=64);
+    REQUIRE(turn.files.at(50).deferred&&turn.files.at(50).existence==DiskExistence::unknown);
+    gui.refresh_visible_file(turn.files.at(50));gui.refresh_visible_file(turn.files.back());
+    REQUIRE(turn.files.at(50).existence==DiskExistence::exists&&turn.files.at(50).directory);
+    REQUIRE(turn.files.back().existence==DiskExistence::missing&&!turn.files.back().deferred);
+    f=SearchFilters{};f.include_files=false;f.agent_name="Codex";
+    const auto probes=agenttrace::probe_stats();const auto cards=gui.search(f);
+    REQUIRE(cards.ok&&cards.sessions.size()==1&&cards.sessions[0].write_success==800&&cards.sessions[0].read_only==800);
+    REQUIRE(cards.sessions[0].artifact_count==800&&agenttrace::probe_stats().paths==probes.paths);
+    ImGui::CreateContext();
+    struct Shutdown {~Shutdown(){theme::fonts={};ImGui::DestroyContext();}} shutdown;
+    auto& io=ImGui::GetIO();io.IniFilename=nullptr;io.LogFilename=nullptr;io.DisplaySize={1280,800};
+    auto* face=io.Fonts->AddFontDefault();REQUIRE(io.Fonts->Build());
+    theme::fonts={face,face,face,face,face};theme::apply("light",1);
+    const auto rule=base/"rules/AGENTS.md";write(rule,"original\n");
+    REQUIRE(gui.add_rule_directory(rule.parent_path().u8string(),RuleScope::project).ok);
+    GuiPanels panels(&gui);
+    const auto frame=[&] {
+        ImGui::NewFrame();ImGui::SetNextWindowPos({0,0});ImGui::SetNextWindowSize(io.DisplaySize);
+        ImGui::Begin("AgentTrace",nullptr,ImGuiWindowFlags_NoDecoration);
+        panels.draw();ImGui::End();ImGui::Render();
+    };
+    const auto click=[&](float x,float y) {
+        REQUIRE(x>0&&y>0&&x<io.DisplaySize.x&&y<io.DisplaySize.y);
+        io.AddMousePosEvent(x,y);frame();io.AddMouseButtonEvent(0,true);frame();
+        io.AddMouseButtonEvent(0,false);frame();frame();
+        return panels.page_state();
+    };
+    REQUIRE(panels.show_demo_view("files"));frame();frame();
+    auto ui=panels.page_state();
+    REQUIRE(ui.total==10000&&ui.offset==0&&ui.first==first.file_key&&ui.selected.empty());
+    const auto page_probes=agenttrace::probe_stats();
+    ui=click(ui.next_x,ui.button_y);
+    REQUIRE(ui.offset==50&&ui.first==page2.files.at(0).file_key&&ui.selected.empty());
+    REQUIRE(agenttrace::probe_stats().paths-page_probes.paths==50);
+    ui=click(ui.row_x,ui.row_y);
+    REQUIRE(ui.selected==ui.first&&ui.events==3);
+    ui=click(ui.prev_x,ui.button_y);
+    REQUIRE(ui.total==10000&&ui.offset==0&&ui.first==first.file_key&&ui.selected.empty());
+    std::cout<<"    ImGui next -> evidence -> previous: PASS"<<std::endl;
+    REQUIRE(panels.show_demo_view("edited"));frame();frame();ui=panels.page_state();
+    REQUIRE(panels.has_unsaved_changes());
+    ui=click(ui.discard_x,ui.discard_y);REQUIRE(panels.has_unsaved_changes()&&ui.confirm_x>0);
+    io.AddKeyEvent(ImGuiKey_Escape,true);frame();io.AddKeyEvent(ImGuiKey_Escape,false);frame();frame();
+    REQUIRE(panels.has_unsaved_changes()&&read(rule)=="original\n");
+    ui=click(ui.discard_x,ui.discard_y);frame();ui=panels.page_state();
+    click(ui.confirm_x,ui.confirm_y);REQUIRE(!panels.has_unsaved_changes()&&read(rule)=="original\n");
+    std::cout<<"    ImGui draft -> Escape -> confirm discard: PASS"<<std::endl;
+}
+void GuiBackendUnitTest::branch_export() {
+    const auto state=base/"state",source=base/"logs";
+    fs::create_directory(source);
+    RealGuiBackend gui(state,{},AgentProbeRoots{});
+    agenttrace::Store db(state/"index.sqlite3");
+    agenttrace::ImportBatch batch;
+    batch.source={"src","cli_jsonl",source.u8string(),"Codex",false,"synthetic","test"};
+    batch.projects={{"p","synthetic",source.u8string()}};
+    agenttrace::SessionRecord s;s.id="s";s.project_id="p";s.source_id="src";batch.sessions.push_back(s);
+    for(const auto& branch:{"first-branch","other-branch"}) {
+        agenttrace::EventRecord event;event.id=event.text=event.branch=branch;
+        event.session_id=s.id;event.role="user";batch.events.push_back(event);
+    }
+    REQUIRE(db.ingest(std::move(batch)).turns==2);
+    const auto turns=db.turns("s");REQUIRE(turns.size()==2&&turns[0].ordinal==turns[1].ordinal);
+    std::size_t count=0;const auto card=db.list_session_turns("s",&count);
+    REQUIRE(card.size()==1&&count==2&&gui.search({}).sessions.at(0).turn_count==2);
+    for(const auto& turn:turns) {
+        const auto result=gui.preview_markdown(turn.id);
+        REQUIRE(result.ok&&result.markdown_text.find(turn.user_text)!=std::string::npos);
+        REQUIRE(result.markdown_text.find(turn.user_text=="first-branch"?"other-branch":"first-branch")==std::string::npos);
+    }
+    REQUIRE(!gui.preview_markdown("nonexistent").ok);
+}
+void GuiBackendUnitTest::settings_rollback() {
+    const auto state=base/"state",old=base/"old",added=base/"added",project=base/"rules";
+    write(old/"chat.jsonl","{\"role\":\"user\",\"content\":\"synthetic\"}\n");
+    write(added/"chat.jsonl","{\"role\":\"user\",\"content\":\"unapproved\"}\n");
+    write(project/"AGENTS.md","manual\n");
+    const auto config=state/"ui-settings.json",held=state/"held.json";
+    {
+        RealGuiBackend gui(state,{},AgentProbeRoots{});
+        REQUIRE(gui.add_authorized_directory(old.u8string()).ok);
+        const auto snippets=gui.list_rule_snippets();
+        fs::rename(config,held);fs::create_directory(config);
+        const auto failed=gui.add_authorized_directory(added.u8string());
+        REQUIRE(!failed.ok&&failed.message.find("ui-settings.json")!=std::string::npos);
+        REQUIRE(!gui.import_path((added/"chat.jsonl").u8string()).ok);
+        REQUIRE(!gui.remove_authorized_source(old.u8string()).ok);
+        REQUIRE(!gui.add_rule_directory(project.u8string(),RuleScope::project).ok);
+        REQUIRE(gui.list_rule_targets().empty()&&gui.list_authorized_sources().size()==1);
+        REQUIRE(gui.list_authorized_sources().front().root_path==old.u8string());
+        REQUIRE(!gui.set_auto_authorize_workspaces(true).ok&&!gui.auto_authorize_workspaces());
+        rejects([&]{gui.set_theme_mode("light");});REQUIRE(gui.theme_mode()=="dark");
+        auto snippet=snippets.at(0);snippet.body="edited";
+        REQUIRE(!gui.save_rule_snippet(snippet).ok&&!gui.delete_rule_snippet(snippet.id).ok);
+        REQUIRE(!gui.set_rule_snippet_enabled(snippet.id,false).ok);
+        snippet.id.clear();REQUIRE(!gui.save_rule_snippet(snippet).ok);
+        REQUIRE(gui.list_rule_snippets().size()==snippets.size()&&gui.list_rule_snippets()[0].body==snippets[0].body);
+        REQUIRE(gui.list_rule_snippets()[0].enabled==snippets[0].enabled);
+        fs::remove(config);fs::rename(held,config);
+        const auto roots=agenttrace::Store::inspect_protected_roots(state/"index.sqlite3");
+        REQUIRE(std::find(roots.rule_roots.begin(),roots.rule_roots.end(),project)==roots.rule_roots.end());
+        REQUIRE(std::find(roots.source_roots.begin(),roots.source_roots.end(),added)==roots.source_roots.end());
+        gui.set_theme_mode("light");REQUIRE(gui.rebuild_index().ok&&gui.search({}).sessions.size()==1);
+    }
+    RealGuiBackend fresh(state,{},AgentProbeRoots{});
+    REQUIRE(fresh.list_rule_targets().empty()&&fresh.list_authorized_sources().size()==1);
+    REQUIRE(fresh.rebuild_index().ok&&fresh.search({}).sessions.size()==1);
+    RealGuiBackend other(state,{},AgentProbeRoots{});
+    fresh.set_theme_mode("dark");
+    const auto stale=other.add_rule_directory(project.u8string(),RuleScope::project);
+    REQUIRE(!stale.ok&&other.list_rule_targets().empty());
+    REQUIRE(J::parse(read(config)).at("theme")=="dark");
 }
 void GuiBackendUnitTest::saved_theme() {
     const auto theme_state=base/"theme-state";
@@ -399,6 +609,10 @@ void GuiBackendUnitTest::trace_export_and_rules() {
         check(backend.save_rule_snippet(snippet).ok&&!backend.apply_rule_sync(plan.plan_token).ok,"snippet mutation invalidates plan");
         plan=backend.preview_rule_sync({target->id},backend.list_rule_snippets());check(plan.ok,"fresh rule preview");
         action=backend.apply_rule_sync(plan.plan_token);if(!action.ok)throw std::runtime_error(action.message);
+        const auto committed=backend.rule_sync_status().last_batch_id;
+        const auto unchanged=backend.preview_rule_sync({target->id},backend.list_rule_snippets());
+        REQUIRE(unchanged.ok&&!unchanged.changed_files&&backend.apply_rule_sync(unchanged.plan_token).ok);
+        REQUIRE(backend.rule_sync_status().can_rollback&&backend.rule_sync_status().last_batch_id==committed);
         check(read(rules/"CLAUDE.md")=="manual B\n","unselected rule must not be written");
         const auto applied=read(rules/"AGENTS.md");const auto batch=backend.rule_sync_status().last_batch_id;
         auto restore=backend.preview_restore_batch(batch);check(restore.ok,"reverse preview");
@@ -622,10 +836,32 @@ void GuiBackendUnitTest::rule_file_editing() {
     check(file.ok&&!file.editable&&file.text=="cursor\n"&&!backend.save_rule_file(file.id,"x",file.version).ok,"unsupported format is view only");
     check(!backend.load_rule_file(id("GEMINI.md")).ok&&!backend.load_rule_file(id("CODEBUDDY.md")).ok,"binary and oversized files are not shown");
 
+    // A giant sibling must not prevent a different file from opening or saving.
+    fs::resize_file(project/"CODEBUDDY.md",33*1024*1024);
+    REQUIRE(!backend.load_rule_file(id("CODEBUDDY.md")).ok);
+    REQUIRE(!backend.set_rule_target_selected(id("CODEBUDDY.md"),true).ok);
+    REQUIRE(backend.load_rule_file(agents).ok);
+    const auto second=base/"project-two";
+    write(project/".clinerules/one.md","one");write(second/".qoder/rules/two.md","two");
+    REQUIRE(backend.add_rule_directory(second.u8string(),RuleScope::project).ok);
+    std::size_t matches=0;
+    for(const auto& t:backend.list_rule_targets())if(t.display_name=="one.md"||t.display_name=="two.md") {
+        REQUIRE(t.editable&&fs::is_regular_file(fs::u8path(t.path)));++matches;
+    }
+    REQUIRE(matches==2);
+    const auto hard=second/"WORKBUDDY.md";
+    fs::create_hard_link(project/"AGENTS.md",hard);
+    const auto alias_id=agenttrace::stable_id("rule",hard.u8string());
+    REQUIRE(!backend.load_rule_file(alias_id).ok&&!backend.save_rule_file(alias_id,"no","missing").ok);
+    REQUIRE(!backend.load_rule_file(agents).ok&&read(project/"AGENTS.md")=="external\n");
+    fs::remove(hard);
     const auto copilot=id("copilot-instructions.md");file=backend.load_rule_file(copilot);
     check(file.ok&&!file.exists&&file.editable&&file.text.empty(),"missing file opens empty");
     check(backend.save_rule_file(copilot,"# New\n",file.version).ok&&read(project/".github/copilot-instructions.md")=="# New\n","saving creates the file");
     const auto status=backend.rule_sync_status();check(status.can_rollback,"a save can be undone");
+    const auto empty=backend.load_rule_file(copilot);
+    REQUIRE(backend.save_rule_file(copilot,empty.text,empty.version).ok);
+    REQUIRE(backend.rule_sync_status().last_batch_id==status.last_batch_id);
     const auto restore=backend.preview_restore_batch(status.last_batch_id);
     check(restore.ok&&backend.apply_restore_batch(status.last_batch_id,restore.restore_plan_token).ok&&!fs::exists(project/".github/copilot-instructions.md"),"undo removes what the save created");
 

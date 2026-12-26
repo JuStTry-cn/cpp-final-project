@@ -93,7 +93,7 @@ foreach ($suite in $suites) {
     & (Join-Path $root 'agenttrace_tests.exe') $suite
     if ($LASTEXITCODE -ne 0) { throw "Test suite $suite exited $LASTEXITCODE" }
 }
-Write-Output 'PASS all 11 Windows test suites'
+Write-Output "PASS all $($suites.Count) Windows test suites"
 Check-RulesCli $root
 Run-Checked (Join-Path $root 'AgentTrace.exe') '--smoke'
 Check-RealGui $root 'hardware'

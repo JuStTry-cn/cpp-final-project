@@ -323,7 +323,10 @@ FileRecord describe_file(std::string_view original,const fs::path& base) {
     file.key=stable_id("file",std::to_string(int(file.domain))+"\n"+normalized.key);
     return file; // Lexical only: log paths never grant filesystem permission.
 }
-void refresh_existence(FileRecord& file,const std::vector<fs::path>& workspaces,const std::vector<fs::path>& sources,[[maybe_unused]] bool known_directory_alias) {
+namespace { thread_local ProbeStats probes; }
+ProbeStats probe_stats() noexcept { return probes; }
+void refresh_existence(FileRecord& file,const std::vector<fs::path>& workspaces,const std::vector<fs::path>& sources,[[maybe_unused]] bool known_directory_alias,std::size_t* directory_budget) {
+    ++probes.paths;
     file.authorized=false;file.is_directory=false;file.directory_files=0;file.count_truncated=false;
     file.exists_now=false;file.existence_known=false;file.existence=DiskExistence::Unknown;
 #ifdef _WIN32
@@ -360,14 +363,20 @@ void refresh_existence(FileRecord& file,const std::vector<fs::path>& workspaces,
         if(error)return;
         if(fs::is_directory(status)) {
             file.is_directory=true;
-            // Shallow, bounded count only; never recurse into entries or follow links.
-            std::size_t seen=0;
-            for(fs::directory_iterator it(path,error),end;!error&&it!=end;it.increment(error)) {
-                if(++seen>1024){file.count_truncated=true;break;}
-                if(fs::is_regular_file(it->symlink_status(error)))++file.directory_files;
+            // A page shares one enumeration budget. The global list needs no counts.
+            std::size_t local=1024;
+            auto& remaining=directory_budget?*directory_budget:local;
+            if(!remaining)file.count_truncated=true;
+            else {
+                for(fs::directory_iterator it(path,error),end;!error&&it!=end;it.increment(error)) {
+                    if(!remaining){file.count_truncated=true;break;}
+                    --remaining;++probes.directory_entries;
+                    if(fs::is_regular_file(it->symlink_status(error)))++file.directory_files;
+                    if(error)break;
+                }
+                if(error)file.count_truncated=true;
+                validate_no_links(path);
             }
-            if(error)file.count_truncated=true;
-            validate_no_links(path);
         } else if(fs::is_regular_file(status)) {
             ReadOnlyFile input(path);file.logical_bytes=input.size();input.verify_unchanged();
         } else return;

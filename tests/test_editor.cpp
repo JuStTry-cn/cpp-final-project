@@ -34,6 +34,7 @@ protected:
         test("Markdown is split into colored runs", &EditorUnitTest::markdown);
         test("typing, new lines, undo and Escape", &EditorUnitTest::typing);
         test("caret, paging and scrolling in a long file", &EditorUnitTest::navigation);
+        test("UTF-8 selection, deletion, undo, reloading and a full buffer", &EditorUnitTest::utf8_boundaries);
         test("read-only text cannot be changed", &EditorUnitTest::read_only_text);
         test("a one megabyte file stays usable", &EditorUnitTest::large_file);
     }
@@ -136,6 +137,27 @@ private:
         REQUIRE(scroll.x > 0);
         press(ImGuiKey_Home);
         REQUIRE(scroll.x == 0);
+    }
+    void utf8_boundaries() {
+        click(200,40);
+        type(u8"甲乙丙");
+        press(ImGuiKey_LeftArrow,{ImGuiMod_Shift});
+        REQUIRE(state.caret==6&&state.anchor==9);
+        press(ImGuiKey_Backspace);REQUIRE(text==u8"甲乙"&&state.caret==6);
+        press(ImGuiKey_Z,{ImGuiMod_Ctrl});REQUIRE(text==u8"甲乙丙");
+        press(ImGuiKey_Y,{ImGuiMod_Ctrl});REQUIRE(text==u8"甲乙");
+        press(ImGuiKey_Enter);type(u8"末");press(ImGuiKey_Backspace);
+        REQUIRE(text==u8"甲乙\n"&&state.lines.size()==2);
+        press(ImGuiKey_Backspace);REQUIRE(text==u8"甲乙"&&state.caret==6);
+        press(ImGuiKey_A,{ImGuiMod_Ctrl});press(ImGuiKey_Delete);
+        REQUIRE(text.empty()&&state.caret==0&&state.lines.size()==1);
+        type("a\nb\nc");text.clear();frame();frame();
+        REQUIRE(text.empty()&&state.lines.size()==1);
+        text.assign(max_rule_file_bytes-1,'a');frame();frame();
+        press(ImGuiKey_End,{ImGuiMod_Ctrl});type(u8"字");
+        REQUIRE(text.size()==max_rule_file_bytes-1&&text.back()=='a'&&state.limit_reached);
+        type("x");REQUIRE(text.size()==max_rule_file_bytes&&text.back()=='x'&&!state.limit_reached);
+        REQUIRE(ImGui::GetDrawData()->TotalVtxCount<20000);
     }
     void read_only_text() {
         text = "fixed\n";

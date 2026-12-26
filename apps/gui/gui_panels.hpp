@@ -30,6 +30,15 @@ public:
     void draw(void* owner_hwnd = nullptr);
     bool prepare_diagnostic_smoke(int frame); // --smoke --demo only, before NewFrame()
     bool show_demo_view(std::string_view name); // --smoke --demo only, before the first draw()
+#ifdef AGENTTRACE_PANEL_TESTS
+    struct PageState {
+        float prev_x=0,next_x=0,button_y=0,row_x=0,row_y=0;
+        float discard_x=0,discard_y=0,confirm_x=0,confirm_y=0;
+        std::size_t offset=0,total=0,events=0;
+        std::string first,selected;
+    };
+    PageState page_state() const;
+#endif
     bool scanning() const noexcept;
     bool has_unsaved_changes() const;
     bool stop_for_close();

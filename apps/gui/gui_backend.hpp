@@ -259,7 +259,7 @@ struct FileProvenanceSummary {
     std::size_t read_only = 0;
     std::size_t mention_only = 0;
     ManualTag tag = ManualTag::none;
-    bool candidate=false, directory=false, authorized=false;
+    bool candidate=false, directory=false, authorized=false, deferred=false;
     std::string size_label{};
 };
 
@@ -280,6 +280,7 @@ struct SearchResults {
     std::vector<FileProvenanceSummary> files;
     std::string notice;
     bool has_more = false;
+    std::size_t total_count = 0; // Exact matching file count before LIMIT/OFFSET.
 };
 
 struct CandidateArtifact {
@@ -507,6 +508,7 @@ public:
 
     // Tab 1: session retrieval and artifact provenance.
     virtual TurnDetail load_turn(std::string_view turn_id) = 0;
+    virtual void refresh_visible_file(FileProvenanceSummary&) {}
 
     // file_key is the normalized path key; turn_id is the optional context turn.
     // existence is tri-state (Exists / Missing / Unknown).
@@ -688,7 +690,7 @@ public:
         }
         const std::string needle = lower_ascii(filters.query);
         const bool has_query = !needle.empty();
-        if (has_query && count_codepoints_ignoring_spaces(filters.query) == 1 &&
+        if (!filters.files_page && has_query && count_codepoints_ignoring_spaces(filters.query) == 1 &&
             filters.project_id.empty() && all_sources) {
             results.ok = false;
             results.error = u8"单字查询范围过大，请先选择具体项目或取消部分 Agent 来源筛选后再检索";
@@ -777,6 +779,13 @@ public:
                 if (!match) continue;
             }
             results.files.push_back(make_file_summary(file));
+        }
+        results.total_count=results.files.size();
+        if(filters.files_page) {
+            const auto begin=std::min(filters.offset,results.files.size());
+            results.files.erase(results.files.begin(),results.files.begin()+static_cast<std::ptrdiff_t>(begin));
+            results.has_more=results.files.size()>filters.limit;
+            if(results.has_more)results.files.resize(filters.limit);
         }
         const auto newer = [](const auto& a, const auto& b) { return a.timestamp > b.timestamp; };
         std::stable_sort(results.sessions.begin(), results.sessions.end(), newer);

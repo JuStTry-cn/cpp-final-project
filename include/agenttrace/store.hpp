@@ -6,6 +6,7 @@
 #include <exception>
 #include <optional>
 #include <map>
+#include <functional>
 
 namespace agenttrace {
 struct SearchQuery;
@@ -24,6 +25,33 @@ struct SessionFile {
     std::size_t writes = 0, failures = 0, reads = 0, mentions = 0, unknown = 0;
     bool candidate_deliverable = false;
     std::string tag;
+    bool deferred = false; // Metadata will be checked on first display.
+};
+struct FilePageQuery {
+    std::string project_id, agent_name, text;
+    std::size_t offset = 0, limit = 50;
+    std::optional<std::vector<std::string>> source_kinds;
+    std::vector<RecordId> related_sessions; // Combined conversation + path search only.
+};
+struct TraceRow {
+    RecordId turn_id, project_id;
+    std::string agent, kind, timestamp, tool_name, reason, source_path, json_pointer, call_id;
+    EvidenceState state = EvidenceState::Mentioned;
+    bool candidate = false;
+    std::uint64_t source_offset = 0;
+};
+struct FilePageRow : SessionFile {
+    RecordId project_id;
+    std::size_t event_count = 0, agent_count = 0;
+    std::string timestamp;
+};
+struct FilePage {
+    std::size_t total_count = 0;
+    std::vector<FilePageRow> rows;
+};
+struct SessionEvidenceCounts {
+    std::size_t files = 0, writes = 0, failures = 0, reads = 0, mentions = 0;
+    std::string preview;
 };
 // Lexical check for UI affordances; never touches the filesystem or grants access.
 bool eligible_workspace_path(std::string_view path);
@@ -45,8 +73,12 @@ public:
     std::vector<AgentSummary> list_agents() const;
     std::vector<SessionRecord> timeline(std::string_view project_id = {}, std::string_view agent_name = {}) const;
     std::vector<FileRecord> list_files(std::string_view project_id = {}, std::string_view agent_name = {}) const;
+    FilePage list_files_page(const FilePageQuery&) const;
+    SessionEvidenceCounts session_evidence_counts(std::string_view session_id) const;
+    std::uint64_t logical_bytes() const;
     std::vector<SessionFile> list_session_files(std::string_view session_id) const;
-    std::vector<TurnSummary> list_session_turns(std::string_view session_id) const;
+    // Passing a count requests only the prefix needed for a session card.
+    std::vector<TurnSummary> list_session_turns(std::string_view session_id, std::size_t* card_count = nullptr) const;
     void register_workspace_root(const std::filesystem::path& path);
     // For a user-selected evidence path only. Returns the verified directory.
     std::filesystem::path register_workspace_for_path(const std::filesystem::path& path);
@@ -54,7 +86,9 @@ public:
     std::vector<std::filesystem::path> list_workspace_roots() const;
     std::vector<WorkspaceSuggestion> suggest_external_workspace_roots(std::size_t limit = 64,
         const std::atomic<bool>* stop_flag = nullptr) const;
-    void register_authorized_source_root(const std::filesystem::path& path);
+    void register_authorized_source_root(const std::filesystem::path& path,
+                                         const std::function<void()>& save_settings = {});
+    void register_rule_root(const std::filesystem::path& path, const std::function<void()>& save_settings);
     std::optional<StreamCheckpoint> checkpoint(std::string_view source_path, std::string_view source_id = {},
                                                 std::string_view parser_version = source_parser_version) const;
     std::vector<SourceRecord> sources() const;
@@ -73,16 +107,20 @@ public:
     std::map<RecordId,Activity> last_activity() const;
     std::map<RecordId, std::vector<RecordId>> file_sessions() const;
     std::vector<FileEvidence> all_file_evidence() const;
+    std::vector<TraceRow> trace_details(std::string_view file_key) const;
     std::vector<FileEvidence> trace(std::string_view path_or_key) const;
     void tag(std::string_view file_key, std::string_view tag);
     void clear_file_tag(std::string_view file_key);
     std::optional<TurnDetail> get_turn_detail(std::string_view turn_id) const;
-    SessionSnapshot read_export_snapshot(std::string_view session_id) const;
+    SessionSnapshot read_export_snapshot(std::string_view session_id, std::string_view turn_id = {}) const;
     ProtectedRoots protected_roots() const;
     std::vector<UserTag> tags(std::string_view file_key = {}) const;
     std::vector<SearchHit> search(const SearchQuery& query) const;
     StoreStats stats() const;
 private:
+    std::vector<FileRecord> indexed_files(std::string_view session_id, std::string_view key) const;
+    void refresh_file(FileRecord&, const ProtectedRoots&, std::size_t& directory_budget) const;
+    void register_root(std::string_view kind, const std::filesystem::path&, const std::function<void()>&);
     ImportReport write_source(ImportBatch& batch,const std::atomic<bool>* stop_flag);
     struct Impl;
     std::unique_ptr<Impl> impl_;

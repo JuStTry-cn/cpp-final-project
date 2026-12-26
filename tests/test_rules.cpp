@@ -616,6 +616,8 @@ void RuleSyncUnitTest::direct_edit() {
     REQUIRE(restore.valid && restore.files.at(0).hunks.at(0).old_count == 3000);
     REQUIRE(engine.restore_batch(applied.batch_id, restore, confirmed()).success && read(target) == f.first);
 
+    rejects<DiffBudgetExceeded>([&]{make_edit_plan(options,std::string(100001,'\n'));});
+    REQUIRE(read(target)==f.first);
     const auto stale = make_edit_plan(options, "mine\n");
     write(target, "theirs\n");
     REQUIRE(!engine.apply(stale, confirmed()).success && read(target) == "theirs\n");

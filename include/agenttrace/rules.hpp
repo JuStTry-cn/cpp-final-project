@@ -14,7 +14,8 @@ namespace fs = std::filesystem;
 // no links and no writes in protected source trees.
 void ensure_private_state_directory(const fs::path& directory);
 void save_state_document(const fs::path& directory, std::string_view filename, std::string_view bytes,
-                         const std::vector<fs::path>& read_only_roots = {});
+                         const std::vector<fs::path>& read_only_roots = {},
+                         std::optional<std::string_view> expected_version = {});
 std::string read_state_document(const fs::path& directory, std::string_view filename);
 inline constexpr std::string_view begin_marker = "<!-- AGENTTRACE:BEGIN -->";
 inline constexpr std::string_view end_marker = "<!-- AGENTTRACE:END -->";
@@ -93,12 +94,17 @@ struct DiscoveryOptions {
     // Only absolute, discovered and format-whitelisted paths are accepted.
     std::optional<std::vector<fs::path>> selected_target_paths;
     DiffBudget diff_budget;
+    // GUI discovery can offer existing Markdown files in each root without
+    // inventing a matching filename in every other authorized directory.
+    bool edit_existing_markdown = false, metadata_only = false;
+    std::size_t max_file_bytes = 32 * 1024 * 1024;
 };
 struct RuleFile {
     fs::path path;
     bool exists = false, managed = false, writable = false;
     std::string current_sha256, bytes, diagnostic;
     DriftStatus status = DriftStatus::Missing;
+    bool too_large = false;
 };
 std::vector<RuleFile> discover_rules(const DiscoveryOptions& options,
                                     const std::vector<RuleFragment>& fragments);

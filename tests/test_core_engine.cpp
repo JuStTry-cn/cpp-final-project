@@ -1290,10 +1290,12 @@ namespace {
 fs::path cli_executable() {
 #ifdef _WIN32
     std::vector<wchar_t> path(32768);const auto n=GetModuleFileNameW(nullptr,path.data(),static_cast<DWORD>(path.size()));
-    if(!n||n>=path.size())throw std::runtime_error("Cannot locate CLI test executable");return fs::path(path.data()).parent_path()/"agenttrace_cli.exe";
+    if(!n||n>=path.size())throw std::runtime_error("Cannot locate CLI test executable");
+    return fs::path(path.data()).parent_path()/"agenttrace_cli.exe";
 #else
     std::vector<char> path(65536);const auto n=::readlink("/proc/self/exe",path.data(),path.size());
-    if(n<=0)throw std::runtime_error("Cannot locate CLI test executable");return fs::path(std::string(path.data(),static_cast<std::size_t>(n))).parent_path()/"agenttrace_cli";
+    if(n<=0)throw std::runtime_error("Cannot locate CLI test executable");
+    return fs::path(std::string(path.data(),static_cast<std::size_t>(n))).parent_path()/"agenttrace_cli";
 #endif
 }
 int run_cli(std::vector<std::string> args) {
@@ -1304,7 +1306,8 @@ int run_cli(std::vector<std::string> args) {
     SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE sink=CreateFileW(L"NUL",GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
     STARTUPINFOW startup{};startup.cb=sizeof(startup);startup.dwFlags=STARTF_USESTDHANDLES;startup.hStdInput=sink;startup.hStdOutput=sink;startup.hStdError=sink;PROCESS_INFORMATION process{};
     const auto executable=cli_executable();const bool created=CreateProcessW(executable.c_str(),writable.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&process)!=0;CloseHandle(sink);
-    if(!created)throw std::runtime_error("CLI process creation failed");const auto waited=WaitForSingleObject(process.hProcess,45000);if(waited!=WAIT_OBJECT_0)TerminateProcess(process.hProcess,99);
+    if(!created)throw std::runtime_error("CLI process creation failed");
+    const auto waited=WaitForSingleObject(process.hProcess,45000);if(waited!=WAIT_OBJECT_0)TerminateProcess(process.hProcess,99);
     DWORD code=99;GetExitCodeProcess(process.hProcess,&code);CloseHandle(process.hThread);CloseHandle(process.hProcess);return static_cast<int>(code);
 #else
     const auto pid=::fork();if(pid<0)throw std::runtime_error("fork failed");
@@ -1742,6 +1745,10 @@ void SearchUnitTest::paging_and_snippets() {
     for(int i=0;i<8000;++i)repeated+=u8"矩阵 𠀀𠀁 ＷＯＲＤ ";
     const auto dedup=tokenize(repeated+"last_token");
     REQUIRE(dedup==tokenize(u8"last_token WORD 矩阵 𠀀𠀁")&&dedup.size()==4);
+    std::string prefix;
+    for(int i=0;i<500;++i)prefix+=u8"中文Ａ　";
+    const auto sample=centered_snippet(prefix+u8"正常abc🙂"+std::string(500,'x'),u8"ＡＢＣ",31);
+    REQUIRE(sample.find(u8"正常abc🙂")!=std::string::npos&&to_utf8(to_utf16(sample))==sample);
     REQUIRE(centered_snippet(std::string(700,'a')+u8"ＡＢＣ"+std::string(700,'b'),"abc").find(u8"ＡＢＣ")!=std::string::npos);
     const auto detail=store.get_turn_detail(all.front().turn_id);REQUIRE(detail&&detail->turn.user_text.size()>4000&&detail->events.size()==1&&!detail->source_paths.empty());
 }

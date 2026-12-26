@@ -11,6 +11,8 @@
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
+#include "gui_backend.hpp"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -19,7 +21,8 @@ namespace agenttrace::gui::widgets {
 
 struct EditorState {
     int caret=0,anchor=0;      // Byte offsets; they differ while text is selected.
-    bool markdown=true,active=false;
+    bool markdown=true,active=false,limit_reached=false;
+    std::string measured_text;
     // Measured once per change of text or font.
     std::vector<int> lines;    // Offset of the first byte of every line.
     std::vector<bool> code;    // Line belongs to a ``` block.
@@ -43,6 +46,7 @@ inline bool code_fence(std::string_view line) {
     return at!=std::string_view::npos&&(line.substr(at,3)=="```"||line.substr(at,3)=="~~~");
 }
 inline void measure_editor(EditorState& state,const std::string& text) {
+    state.measured_text=text;
     state.lines.assign(1,0);
     for(std::size_t at=0;(at=text.find('\n',at))!=std::string::npos;)state.lines.push_back(static_cast<int>(++at));
     state.code.assign(state.lines.size(),false);
@@ -96,9 +100,21 @@ inline int editor_callback(ImGuiInputTextCallbackData* data) {
         return 0;
     }
     auto& state=*call.state;
+    // Refuse an oversized edit as a whole. Clipping a paste at an arbitrary
+    // byte could split a UTF-8 character or silently destroy selected content.
+    if(static_cast<std::size_t>(data->BufTextLen)>max_rule_file_bytes&&
+       call.text->size()<=max_rule_file_bytes) {
+        std::memcpy(data->Buf,call.text->c_str(),call.text->size()+1);
+        data->BufTextLen=static_cast<int>(call.text->size());data->BufDirty=true;
+        data->CursorPos=data->SelectionEnd=state.caret;data->SelectionStart=state.anchor;
+        state.limit_reached=true;
+        return 0;
+    }
     // The input is as tall as its text, so its own idea of a page is the whole file.
     const int page=(ImGui::IsKeyPressed(ImGuiKey_PageDown)?1:0)-(ImGui::IsKeyPressed(ImGuiKey_PageUp)?1:0);
-    if(page!=0&&!state.lines.empty()) {
+    // Key events and an edit can share one frame. Old offsets are valid only
+    // for the exact buffer that the line table describes.
+    if(page!=0&&!state.lines.empty()&&std::string_view(data->Buf,static_cast<std::size_t>(data->BufTextLen))==state.measured_text) {
         const std::string_view text(data->Buf,static_cast<std::size_t>(data->BufTextLen));
         const int from=state.line_of(state.caret),last=static_cast<int>(state.lines.size())-1;
         const int to=std::clamp(from+page*call.page_rows,0,last);
@@ -113,7 +129,8 @@ inline int editor_callback(ImGuiInputTextCallbackData* data) {
         data->SelectionEnd=data->CursorPos;
     }
     state.caret=data->CursorPos;
-    state.anchor=data->SelectionStart==data->SelectionEnd?data->CursorPos:data->SelectionStart;
+    state.anchor=data->SelectionStart==data->SelectionEnd?data->CursorPos:
+        (data->SelectionStart==data->CursorPos?data->SelectionEnd:data->SelectionStart);
     return 0;
 }
 
@@ -128,7 +145,9 @@ inline bool text_editor(const char* id,std::string& text,bool read_only,ImVec2 s
     const auto& p=theme::palette();
     theme::FontScope font(theme::fonts.mono);
     const float line_height=ImGui::GetFontSize();
-    if(state.lines.empty()||state.font_size!=line_height)measure_editor(state,text);
+    const bool replaced=!state.lines.empty()&&state.measured_text!=text;
+    if(replaced){state.caret=state.anchor=0;state.limit_reached=false;}
+    if(state.lines.empty()||replaced||state.font_size!=line_height)measure_editor(state,text);
     const auto a=ImGui::GetCursorScreenPos();const ImVec2 b{a.x+size.x,a.y+size.y};
     auto* frame=ImGui::GetWindowDrawList();
     const float rounding=ImGui::GetStyle().FrameRounding;
@@ -156,12 +175,14 @@ inline bool text_editor(const char* id,std::string& text,bool read_only,ImVec2 s
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize,0.f);
     for(const auto slot:{ImGuiCol_Text,ImGuiCol_FrameBg,ImGuiCol_NavCursor})ImGui::PushStyleColor(slot,IM_COL32_BLACK_TRANS);
     keep_text_on_escape("##text");
+    if(replaced&&ImGui::GetActiveID()==ImGui::GetID("##text"))
+        if(auto* input=ImGui::GetInputTextState(ImGui::GetID("##text")))input->ReloadUserBufAndMoveToEnd();
     const bool changed=ImGui::InputTextMultiline("##text",text.data(),text.capacity()+1,content,
         ImGuiInputTextFlags_CallbackResize|ImGuiInputTextFlags_CallbackAlways|ImGuiInputTextFlags_AllowTabInput|
         ImGuiInputTextFlags_NoHorizontalScroll|(read_only?ImGuiInputTextFlags_ReadOnly:0),editor_callback,&call);
     ImGui::PopStyleColor(3);ImGui::PopStyleVar(2);
     const bool active=state.active=ImGui::IsItemActive();
-    if(changed)measure_editor(state,text);
+    if(changed){state.limit_reached=false;measure_editor(state,text);}
     state.caret=std::clamp(state.caret,0,static_cast<int>(text.size()));
 
     // This list is painted below the input, whose own text and caret are transparent.
@@ -174,7 +195,22 @@ inline bool text_editor(const char* id,std::string& text,bool read_only,ImVec2 s
     const float caret_x=text_advance(std::string_view(text).substr(caret_begin,static_cast<std::size_t>(state.caret)-caret_begin));
     if(active)draw->AddRectFilled({inner.Min.x,line_top(caret_line)},{inner.Max.x,line_top(caret_line+1)},styled(p.hover));
     for(int i=first;i<=last;++i) {
-        const auto line=state.line(text,i);float x=origin.x+pad.x;
+        auto line=state.line(text,i);float x=origin.x+pad.x;
+        // ImDrawList reserves vertices for the entire string, even outside its
+        // clip rectangle. Crop very long lines at measured codepoint boundaries.
+        if(line.size()>4096) {
+            const auto span=[&](float width) {
+                const char* stop=line.data();
+                const auto measured=ImGui::GetFont()->CalcTextSizeA(line_height,width,0,line.data(),line.data()+line.size(),&stop);
+                const auto n=static_cast<std::size_t>(stop-line.data());
+                return std::make_pair(n,measured.x);
+            };
+            if(x<inner.Min.x) {
+                const auto skipped=span(inner.Min.x-x);
+                line.remove_prefix(skipped.first);x+=skipped.second;
+            }
+            if(!line.empty())line=line.substr(0,span(std::max(1.f,inner.Max.x-x+2*line_height)).first);
+        }
         const auto runs=state.markdown?markdown_runs(line,state.code[static_cast<std::size_t>(i)]):std::vector<TextRun>{{line,p.ink}};
         for(const auto& run:runs)if(!run.text.empty()) {
             draw->AddText({x,line_top(i)},styled(run.color),run.text.data(),run.text.data()+run.text.size());

@@ -59,13 +59,20 @@ std::vector<std::string> tokenize(std::string_view text) {
 }
 std::string centered_snippet(std::string_view text,std::string_view query,std::size_t max_bytes) {
     if(text.size()<=max_bytes)return std::string(text);
-    std::string normalized;std::vector<std::size_t> offsets;
-    for(std::size_t i=0;i<text.size();) {
-        const auto lead=static_cast<unsigned char>(text[i]);const std::size_t length=lead<0x80?1:(lead<0xe0?2:(lead<0xf0?3:4));
-        const auto part=normalize_search_text(text.substr(i,length));normalized+=part;
-        offsets.insert(offsets.end(),part.size(),i);i+=length;
+    // Normalization only folds width and ASCII case, it never changes the
+    // number of codepoints. Map the matched prefix without a per-byte vector.
+    const auto normalized=normalize_search_text(text);
+    const auto match=normalized.find(normalize_search_text(query));
+    std::size_t center=0;
+    if(match!=std::string::npos) {
+        if(text.size()==normalized.size())center=match;
+        else {
+            const auto continuation=[](unsigned char c){return (c&0xc0)==0x80;};
+            for(std::size_t i=0;i<match;++i)if(!continuation(normalized[i])) {
+                ++center;while(center<text.size()&&continuation(text[center]))++center;
+            }
+        }
     }
-    const auto match=normalized.find(normalize_search_text(query));const auto center=match==std::string::npos?0:offsets[match];
     std::size_t begin=center>max_bytes/2?center-max_bytes/2:0;
     while(begin<text.size()&&(static_cast<unsigned char>(text[begin])&0xc0)==0x80)++begin;
     auto end=std::min(text.size(),begin+max_bytes);

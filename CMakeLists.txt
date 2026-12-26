@@ -44,12 +44,16 @@ install(TARGETS agenttrace_cli RUNTIME DESTINATION .)
 install(FILES THIRD_PARTY_NOTICES.txt DESTINATION .)
 if(BUILD_TESTING)
   add_executable(agenttrace_tests tests/main.cpp tests/test_basics.cpp tests/test_core_engine.cpp tests/test_rules.cpp
-    tests/test_gui_backend.cpp tests/test_editor.cpp apps/gui/real_backend.cpp
+    tests/test_gui_backend.cpp tests/test_editor.cpp apps/gui/real_backend.cpp apps/gui/gui_panels.cpp
     third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp
     third_party/imgui/imgui_tables.cpp third_party/imgui/imgui_widgets.cpp)
+  add_dependencies(agenttrace_tests agenttrace_cli)
+  set_source_files_properties(tests/main.cpp tests/test_basics.cpp tests/test_core_engine.cpp
+    tests/test_rules.cpp tests/test_gui_backend.cpp tests/test_editor.cpp apps/gui/real_backend.cpp apps/gui/gui_panels.cpp
+    PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Wpedantic")
   target_include_directories(agenttrace_tests SYSTEM PRIVATE third_party third_party/imgui)
   target_include_directories(agenttrace_tests SYSTEM PRIVATE third_party/sqlite)
-  target_compile_definitions(agenttrace_tests PRIVATE AGENTTRACE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+  target_compile_definitions(agenttrace_tests PRIVATE AGENTTRACE_PANEL_TESTS AGENTTRACE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
   target_link_libraries(agenttrace_tests PRIVATE agenttrace_core)
   if(WIN32)
     target_sources(agenttrace_tests PRIVATE apps/gui/win_dialogs.cpp)

@@ -37,12 +37,27 @@ public:
     bool next(){auto r=sqlite3_step(s_);if(r==SQLITE_ROW)return true;if(r==SQLITE_DONE)return false;throw std::runtime_error(sqlite3_errmsg(db_));}
     void run(){if(next())throw std::runtime_error("Unexpected SQL result row");}
     void reset(){sqlite3_reset(s_);sqlite3_clear_bindings(s_);}
-    std::string text(int c)const{auto p=sqlite3_column_text(s_,c);return p?std::string(reinterpret_cast<const char*>(p),std::size_t(sqlite3_column_bytes(s_,c))):std::string();}
+    std::string_view view(int c)const{auto p=sqlite3_column_text(s_,c);return p?std::string_view(reinterpret_cast<const char*>(p),std::size_t(sqlite3_column_bytes(s_,c))):std::string_view();}
+    std::string text(int c)const{return std::string(view(c));}
     std::uint64_t number(int c)const{return std::uint64_t(sqlite3_column_int64(s_,c));}
 };
 void sql(sqlite3* db,const char* s) {
     char* error=nullptr;auto rc=sqlite3_exec(db,s,nullptr,nullptr,&error);
     if(rc!=SQLITE_OK){std::string msg=error?error:sqlite3_errmsg(db);sqlite3_free(error);throw std::runtime_error(msg);}
+}
+// Keep file predicates consistent with the conversation search and agent sidebar.
+template<std::string (*Transform)(std::string_view)>
+void sql_text(sqlite3_context* ctx,int,sqlite3_value** args) noexcept {
+    try {
+        const auto* value=reinterpret_cast<const char*>(sqlite3_value_text(args[0]));
+        if(!value){sqlite3_result_null(ctx);return;}
+        const auto result=Transform({value,static_cast<std::size_t>(sqlite3_value_bytes(args[0]))});
+        sqlite3_result_text64(ctx,result.data(),result.size(),SQLITE_TRANSIENT,SQLITE_UTF8);
+    } catch(const std::exception& e) {sqlite3_result_error(ctx,e.what(),-1);}
+}
+FileRecord file_row(const Stmt& q) {
+    FileRecord f;f.key=q.text(0);f.domain=PathDomain(q.number(1));f.original_path=q.text(2);
+    f.normalized_path=q.text(3);f.logical_bytes=q.number(4);return f;
 }
 SessionRecord session_row(const Stmt& q) {
     SessionRecord s;s.id=q.text(0);s.source_id=q.text(1);s.project_id=q.text(2);s.native_id=q.text(3);s.branch=q.text(4);
@@ -119,6 +134,9 @@ struct Store::Impl {
     // Hints, never grants: a verified junction can itself be the evidence
     // directory. Don't probe unrelated evidence leaves to discover aliases.
     std::map<std::string,fs::path> workspace_aliases;
+    mutable std::map<RecordId,Activity> activity;
+    mutable sqlite3_int64 activity_changes=-1;
+    mutable std::uint64_t activity_version=0;
     ~Impl(){if(db)sqlite3_close_v2(db);}
 };
 fs::path default_data_directory() {
@@ -237,6 +255,10 @@ Store::Store(const fs::path& requested,const ProtectedRoots& roots):impl_(std::m
     if(sqlite3_open_v2(impl_->path.u8string().c_str(),&impl_->db,SQLITE_OPEN_READWRITE|SQLITE_OPEN_FULLMUTEX|(memory?SQLITE_OPEN_CREATE:0),nullptr)!=SQLITE_OK)
         throw std::runtime_error("INDEX_OPEN_FAILED");
     if(!memory)validate_state_path(impl_->path,roots);
+    constexpr int flags=SQLITE_UTF8|SQLITE_DETERMINISTIC|SQLITE_DIRECTONLY;
+    if(sqlite3_create_function(impl_->db,"agent_group",1,flags,nullptr,sql_text<canonical_agent>,nullptr,nullptr)!=SQLITE_OK||
+       sqlite3_create_function(impl_->db,"path_search",1,flags,nullptr,sql_text<normalize_search_text>,nullptr,nullptr)!=SQLITE_OK)
+        throw std::runtime_error("INDEX_QUERY_FUNCTION_FAILED");
     sqlite3_busy_timeout(impl_->db,5000);
     sql(impl_->db,"PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;");
     sql(impl_->db,"BEGIN IMMEDIATE;");
@@ -254,7 +276,7 @@ ProtectedRoots Store::inspect_protected_roots(const fs::path& path,ProtectedRoot
 }
 Store::~Store()=default;
 const fs::path& Store::path()const noexcept{return impl_->path;}
-void Store::register_authorized_source_root(const fs::path& raw) {
+void Store::register_authorized_source_root(const fs::path& raw,const std::function<void()>& save_settings) {
     if(raw.empty()||raw.u8string().find('\0')!=std::string::npos)throw std::invalid_argument("EMPTY_OR_NUL_SOURCE_ROOT");
     auto text=raw.u8string();const auto root_size=raw.root_path().u8string().size();
     while(text.size()>std::max<std::size_t>(1,root_size)&&(text.back()=='/'||text.back()=='\\'))text.pop_back();
@@ -266,9 +288,32 @@ void Store::register_authorized_source_root(const fs::path& raw) {
     if(ec&&ec!=std::errc::no_such_file_or_directory)throw std::system_error(ec);
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
     auto roots=protected_roots();roots.source_roots.push_back(path);validate_state_path(impl_->path,roots);
-    Stmt existing(impl_->db,"SELECT 1 FROM safety_roots WHERE kind='source' AND root=?");
-    existing.values(path.u8string());if(existing.next())return;
-    Stmt insert(impl_->db,"INSERT OR IGNORE INTO safety_roots VALUES ('source',?)");insert.values(path.u8string());insert.run();
+    register_root("source",path,save_settings);
+}
+void Store::register_rule_root(const fs::path& raw,const std::function<void()>& save_settings) {
+    const auto path=fs::absolute(raw).lexically_normal();
+    validate_no_links(path);
+    if(!fs::is_directory(path))throw std::invalid_argument("RULE_ROOT_MUST_BE_DIRECTORY");
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    auto roots=protected_roots();roots.rule_roots.push_back(path);validate_state_path(impl_->path,roots);
+    register_root("rule",path,save_settings);
+}
+void Store::register_root(std::string_view kind,const fs::path& path,const std::function<void()>& save_settings) {
+    // Roll back only the insertion made here if atomic settings replacement fails.
+    // Existing historical protections must survive a failed reauthorization.
+    auto* db=impl_->db;
+    Stmt existing(db,"SELECT 1 FROM safety_roots WHERE kind=? AND root=?");
+    existing.values(kind,path.u8string());
+    if(existing.next()){if(save_settings)save_settings();return;}
+    if(save_settings)sql(db,"BEGIN IMMEDIATE");
+    try {
+        Stmt insert(db,"INSERT OR IGNORE INTO safety_roots VALUES (?,?)");
+        insert.values(kind,path.u8string());insert.run();
+        if(save_settings){save_settings();sql(db,"COMMIT");}
+    } catch(...) {
+        if(save_settings&&!sqlite3_get_autocommit(db))sql(db,"ROLLBACK");
+        throw;
+    }
 }
 namespace {
 #ifdef _WIN32
@@ -355,6 +400,7 @@ void Store::register_workspace_root(const fs::path& raw) {
 void Store::remove_workspace_root(const fs::path& raw) {
     const auto path=local_workspace(raw);
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    validate_state_path(impl_->path,protected_roots());
     const auto saved=list_workspace_roots();
     const auto revoke=[&](const fs::path& target){
         bool removed=false;
@@ -470,17 +516,135 @@ std::vector<FileRecord> Store::list_files(std::string_view pid,std::string_view 
         const auto& ids=memberships[f.key];return std::none_of(ids.begin(),ids.end(),[&](const auto& id){return included.count(id);});
     }),out.end());return out;
 }
-std::vector<TurnSummary> Store::list_session_turns(std::string_view id)const {
+FilePage Store::list_files_page(const FilePageQuery& filter)const {
+    if(!filter.limit||filter.limit>50||filter.offset>1000000)throw std::invalid_argument("INVALID_FILE_PAGE");
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    FilePage page;
+    if(filter.source_kinds&&filter.source_kinds->empty())return page;
+    std::vector<std::string> params;
+    const auto param=[&](std::string text) {
+        params.push_back(std::move(text));return "?"+std::to_string(params.size());
+    };
+    const auto list=[&](const auto& values) {
+        std::string text;
+        for(const auto& v:values){if(!text.empty())text+=',';text+=param(v);}
+        return "("+text+")";
+    };
+    std::string scope, restriction;
+    if(!filter.agent_name.empty()||!filter.project_id.empty()||filter.source_kinds) {
+        scope="WITH eligible AS MATERIALIZED (SELECT s.id FROM sessions s JOIN sources src ON src.id=s.source_id WHERE 1";
+        if(!filter.project_id.empty())scope+=" AND s.project_id="+param(filter.project_id);
+        if(!filter.agent_name.empty())scope+=" AND agent_group(s.agent)="+param(canonical_agent(filter.agent_name));
+        if(filter.source_kinds)scope+=" AND src.kind IN "+list(*filter.source_kinds);
+        scope+=") ";
+        restriction=" AND session_id IN eligible";
+    }
+    const auto scope_params=params.size();
+    // A tagged orphan remains protected in the DB but is not a session artifact.
+    std::string from=" FROM files f WHERE ";
+    if(scope.empty())from+="(EXISTS(SELECT 1 FROM evidence WHERE file_key=f.key) OR EXISTS(SELECT 1 FROM session_files WHERE file_key=f.key))";
+    else from+="f.key IN (SELECT file_key FROM evidence WHERE session_id IN eligible UNION ALL SELECT file_key FROM session_files WHERE session_id IN eligible)";
+    if(!filter.text.empty()) {
+        auto needle=normalize_search_text(filter.text);std::replace(needle.begin(),needle.end(),'\\','/');
+        from+=" AND (instr(path_search(f.normalized_path),"+param(needle)+")>0";
+        if(!filter.related_sessions.empty()) {
+            const auto ids=list(filter.related_sessions);
+            from+=" OR f.key IN (SELECT file_key FROM evidence WHERE session_id IN "+ids+
+                  " UNION ALL SELECT file_key FROM session_files WHERE session_id IN "+ids+")";
+        }
+        from+=")";
+    }
+    const auto bind=[&](Stmt& q,std::size_t count){for(std::size_t i=0;i<count;++i)q.bind(int(i+1),params[i]);};
+    auto* db=impl_->db;
+    // The active count statement pins one SQLite read snapshot until the page
+    // and all its aggregates have been obtained. Release it before disk probes.
+    {
+        Stmt count(db,scope+"SELECT count(*)"+from);
+        bind(count,params.size());count.next();page.total_count=count.number(0);
+        if(filter.offset>=page.total_count)return page;
+        Stmt rows(db,scope+R"(SELECT f.key,f.domain,f.original_path,f.normalized_path,f.logical_bytes,
+            (SELECT min(tag) FROM tags WHERE file_key=f.key AND tag IN ('final','intermediate')))"
+            +from+" ORDER BY f.normalized_path,f.key LIMIT ? OFFSET ?");
+        bind(rows,params.size());rows.bind(int(params.size()+1),filter.limit);rows.bind(int(params.size()+2),filter.offset);
+        std::string keys;
+        while(rows.next()) {
+            page.rows.emplace_back();auto& row=page.rows.back();row.file=file_row(rows);row.tag=rows.text(5);
+            if(!keys.empty())keys+=',';
+            keys+='?';
+        }
+        // A single MAX with a unique rowid selects the corresponding sample
+        // turn/project (prefer a turn-bearing event). Only page keys are grouped.
+        Stmt counts(db,scope+R"(SELECT e.file_key,count(*),sum(state='WriteSucceeded'),sum(state='WriteFailed'),
+            sum(state='Read'),sum(state='Mentioned'),sum(candidate),count(DISTINCT agent_group(s.agent)),
+            e.turn_id,s.project_id,max(CASE WHEN e.turn_id IS NULL THEN -e.rowid ELSE e.rowid END)
+            FROM evidence e INDEXED BY evidence_file JOIN sessions s ON s.id=e.session_id WHERE e.file_key IN ()"+keys+")"+restriction+" GROUP BY e.file_key");
+        bind(counts,scope_params);
+        std::map<RecordId,FilePageRow*> by_key;
+        int index=int(scope_params);
+        for(auto& row:page.rows){counts.bind(++index,row.file.key);by_key.emplace(row.file.key,&row);}
+        while(counts.next()) {
+            auto& row=*by_key.at(counts.text(0));
+            row.event_count=counts.number(1);row.writes=counts.number(2);row.failures=counts.number(3);
+            row.reads=counts.number(4);row.mentions=counts.number(5);row.candidate_deliverable=counts.number(6)!=0;
+            row.agent_count=counts.number(7);row.latest_turn_id=counts.text(8);row.project_id=counts.text(9);
+        }
+        Stmt inventory(db,scope+"SELECT s.project_id FROM session_files i JOIN sessions s ON s.id=i.session_id WHERE i.file_key=?"+
+                       restriction+" ORDER BY i.session_id LIMIT 1");
+        Stmt stamp(db,"SELECT timestamp FROM turns WHERE id=?");
+        for(auto& row:page.rows) {
+            if(!row.event_count) {
+                bind(inventory,scope_params);inventory.bind(int(scope_params+1),row.file.key);
+                if(inventory.next())row.project_id=inventory.text(0);
+                inventory.reset();
+            }
+            if(!row.latest_turn_id.empty()) {
+                stamp.values(row.latest_turn_id);
+                if(stamp.next())row.timestamp=stamp.text(0);
+                stamp.reset();
+            }
+        }
+    }
+    const auto roots=protected_roots();
+    std::size_t budget=0;
+    for(auto& row:page.rows)refresh_file(row.file,roots,budget);
+    return page;
+}
+SessionEvidenceCounts Store::session_evidence_counts(std::string_view id)const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    // Count a state once per file. Inventory-only files contribute to the total.
+    Stmt q(impl_->db,R"(WITH per_file AS (
+        SELECT file_key,max(state='WriteSucceeded') w,max(state='WriteFailed') f,
+               max(state='Read') r,max(state='Mentioned') m,
+               max(CASE WHEN candidate THEN rowid END) candidate_id,
+               max(CASE WHEN state='WriteSucceeded' THEN rowid END) write_id
+        FROM evidence WHERE session_id=?1 GROUP BY file_key
+    ), stats(n,sum_w,sum_f,sum_r,sum_m,preview_id) AS (
+        SELECT count(*),sum(w),sum(f),sum(r),sum(m),coalesce(max(candidate_id),max(write_id)) FROM per_file
+    ) SELECT (SELECT count(*) FROM (SELECT file_key FROM per_file UNION SELECT file_key FROM session_files WHERE session_id=?1)),
+        sum_w,sum_f,sum_r,sum_m,files.normalized_path
+        FROM stats LEFT JOIN evidence ON evidence.rowid=stats.preview_id LEFT JOIN files ON files.key=evidence.file_key)");
+    q.values(id);q.next();
+    return {q.number(0),q.number(1),q.number(2),q.number(3),q.number(4),q.text(5)};
+}
+std::vector<TurnSummary> Store::list_session_turns(std::string_view id,std::size_t* card_count)const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::vector<TurnSummary> out;
     Stmt q(impl_->db,"SELECT id,ordinal,timestamp,user_text FROM turns WHERE session_id=? ORDER BY ordinal");q.values(id);
-    while(q.next())out.push_back({q.text(0),q.number(1),q.text(2),extract_user_intent(q.text(3),80)});
+    if(card_count) {
+        Stmt count(impl_->db,"SELECT count(*) FROM turns WHERE session_id=?");count.values(id);count.next();
+        *card_count=count.number(0);
+    }
+    while(q.next()) {
+        out.push_back({q.text(0),q.number(1),q.text(2),extract_user_intent(q.view(3),80)});
+        const auto& summary=out.back().summary;
+        if(card_count&&!summary.empty()&&summary!=u8"[自动标题生成]"&&!is_file_reference(summary))break;
+    }
     return out;
 }
 std::vector<SessionFile> Store::list_session_files(std::string_view id)const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::vector<SessionFile> out;
     if(id.empty())return out;
     std::map<RecordId,std::size_t> offsets;
-    for(auto& f:files(id)){offsets.emplace(f.key,out.size());out.emplace_back();out.back().file=std::move(f);}
+    for(auto& f:indexed_files(id,{})){offsets.emplace(f.key,out.size());out.emplace_back();out.back().file=std::move(f);}
     Stmt q(impl_->db,R"(SELECT e.file_key,e.state,e.candidate,e.turn_id,t.ordinal FROM evidence e
         LEFT JOIN turns t ON t.id=e.turn_id WHERE e.session_id=? ORDER BY e.rowid)");q.values(id);
     while(q.next()) {
@@ -495,7 +659,31 @@ std::vector<SessionFile> Store::list_session_files(std::string_view id)const {
         case EvidenceState::UnknownResult:++f.unknown;break;
         }
     }
-    for(auto& tag:tags())if(offsets.count(tag.file_key)&&(tag.tag=="intermediate"||tag.tag=="final"))out[offsets[tag.file_key]].tag=tag.tag;
+    Stmt tag(impl_->db,"SELECT min(tag) FROM tags WHERE file_key=? AND tag IN ('final','intermediate')");
+    for(auto& row:out){tag.values(row.file.key);tag.next();row.tag=tag.text(0);tag.reset();}
+    // Match the display order before spending the synchronous probe budget.
+    const auto rank=[](const SessionFile& f) {
+        return f.tag=="final"?0:f.tag=="intermediate"?7:f.candidate_deliverable&&f.writes?1:
+               f.candidate_deliverable?2:f.writes?3:f.failures?4:f.reads?5:6;
+    };
+    std::stable_sort(out.begin(),out.end(),[&](const auto& a,const auto& b){return rank(a)<rank(b);});
+    const auto roots=protected_roots();std::size_t budget=64,remaining=50;
+    // Folder shortcuts are also visible before any scrolling. Reserve their
+    // checks within the same cap even if a session has hundreds of writes.
+    SessionFile *artifacts=nullptr,*scratch=nullptr,*intermediate=nullptr;
+    for(auto& row:out) {
+        row.deferred=true;
+        const auto& path=row.file.normalized_path;
+        const auto leaf=std::string_view(path).substr(path.rfind('/')+1);
+        if(!artifacts&&leaf=="artifacts")artifacts=&row;
+        if(!scratch&&leaf=="scratch")scratch=&row;
+        if(!intermediate&&row.tag=="intermediate")intermediate=&row;
+    }
+    const auto probe=[&](SessionFile& row) {
+        if(row.deferred&&remaining){refresh_file(row.file,roots,budget);row.deferred=false;--remaining;}
+    };
+    for(auto* row:{artifacts,scratch,intermediate})if(row)probe(*row);
+    for(auto& row:out){if(!remaining)break;probe(row);}
     return out;
 }
 std::vector<SourceRecord> Store::sources()const {
@@ -549,6 +737,9 @@ std::map<RecordId,std::string> Store::artifact_previews()const {
 }
 std::map<RecordId,Store::Activity> Store::last_activity()const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    Stmt version(impl_->db,"PRAGMA data_version");version.next();
+    const auto changes=sqlite3_total_changes64(impl_->db);
+    if(changes==impl_->activity_changes&&version.number(0)==impl_->activity_version)return impl_->activity;
     std::map<RecordId,Activity> out;
     Stmt q(impl_->db,"SELECT session_id,timestamp FROM events WHERE timestamp<>''");
     while(q.next()) {
@@ -556,9 +747,23 @@ std::map<RecordId,Store::Activity> Store::last_activity()const {
         auto& latest=out[q.text(0)];
         if(latest.timestamp.empty()||*time>latest.time)latest={*time,std::move(text)};
     }
+    impl_->activity=out;impl_->activity_changes=changes;impl_->activity_version=version.number(0);
     return out;
 }
+void Store::refresh_file(FileRecord& f,const ProtectedRoots& roots,std::size_t& budget)const {
+    const auto alias=impl_->workspace_aliases.find(f.normalized_path);
+    const bool known_directory=alias!=impl_->workspace_aliases.end()&&
+        std::find(roots.workspace_roots.begin(),roots.workspace_roots.end(),alias->second)!=roots.workspace_roots.end();
+    refresh_existence(f,roots.workspace_roots,roots.source_roots,known_directory,&budget);
+}
 std::vector<FileRecord> Store::files(std::string_view sid,std::string_view key)const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    auto out=indexed_files(sid,key);
+    const auto roots=protected_roots();std::size_t budget=key.empty()?128:0;
+    for(auto& f:out)refresh_file(f,roots,budget);
+    return out;
+}
+std::vector<FileRecord> Store::indexed_files(std::string_view sid,std::string_view key)const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::vector<FileRecord> out;
     std::string query="SELECT key,domain,original_path,normalized_path,logical_bytes FROM files WHERE 1";
     if(!sid.empty())query+=" AND key IN (SELECT file_key FROM evidence WHERE session_id=? UNION SELECT file_key FROM session_files WHERE session_id=?)";
@@ -566,15 +771,20 @@ std::vector<FileRecord> Store::files(std::string_view sid,std::string_view key)c
     Stmt q(impl_->db,query+" ORDER BY normalized_path");
     if(!sid.empty())q.values(sid,sid);
     if(!key.empty())q.bind(sid.empty()?1:3,key);
-    auto roots=protected_roots();auto& allowed=roots.source_roots;
-    std::sort(allowed.begin(),allowed.end());allowed.erase(std::unique(allowed.begin(),allowed.end()),allowed.end());
-    while(q.next()) {
-        FileRecord f;f.key=q.text(0);f.domain=PathDomain(q.number(1));f.original_path=q.text(2);f.normalized_path=q.text(3);f.logical_bytes=q.number(4);
-        const auto alias=impl_->workspace_aliases.find(f.normalized_path);
-        const bool known_directory=alias!=impl_->workspace_aliases.end()&&
-            std::find(roots.workspace_roots.begin(),roots.workspace_roots.end(),alias->second)!=roots.workspace_roots.end();
-        refresh_existence(f,roots.workspace_roots,allowed,known_directory);out.push_back(std::move(f));
-    }return out;
+    while(q.next())out.push_back(file_row(q));
+    return out;
+}
+std::vector<TraceRow> Store::trace_details(std::string_view key)const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    // Do not retrieve event bodies or issue two more SELECTs for every point.
+    Stmt q(impl_->db,R"(SELECT e.turn_id,s.project_id,s.agent,src.kind,v.timestamp,v.tool_name,e.reason,
+               e.source_path,e.json_pointer,e.call_id,e.state,e.candidate,e.source_offset
+           FROM evidence e JOIN sessions s ON s.id=e.session_id JOIN sources src ON src.id=s.source_id
+           LEFT JOIN events v ON v.id=e.event_id WHERE e.file_key=? ORDER BY e.rowid)");
+    q.values(key);std::vector<TraceRow> rows;
+    while(q.next())rows.push_back({q.text(0),q.text(1),canonical_agent(q.text(2)),q.text(3),q.text(4),q.text(5),
+        q.text(6),q.text(7),q.text(8),q.text(9),evidence_state(q.text(10)),q.number(11)!=0,q.number(12)});
+    return rows;
 }
 std::vector<FileEvidence> Store::trace(std::string_view path_or_key)const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::string key(path_or_key);
@@ -625,6 +835,10 @@ ProtectedRoots Store::protected_roots()const {
         auto* group=q.text(0)=="source"?&result.source_roots:(q.text(0)=="workspace"?&result.workspace_roots:(q.text(0)=="rule"?&result.rule_roots:&result.state_roots));
         group->push_back(fs::u8path(q.text(1)));
     }
+    for(auto* group:{&result.source_roots,&result.workspace_roots,&result.rule_roots,&result.state_roots}) {
+        std::sort(group->begin(),group->end());
+        group->erase(std::unique(group->begin(),group->end()),group->end());
+    }
     return result;
 }
 void Store::clear_file_tag(std::string_view key) {
@@ -644,10 +858,26 @@ std::optional<TurnDetail> Store::get_turn_detail(std::string_view id)const {
         std::sort(result.source_paths.begin(),result.source_paths.end());result.source_paths.erase(std::unique(result.source_paths.begin(),result.source_paths.end()),result.source_paths.end());sql(impl_->db,"COMMIT;");return result;
     }catch(...){sql(impl_->db,"ROLLBACK;");throw;}
 }
-SessionSnapshot Store::read_export_snapshot(std::string_view id)const {
+SessionSnapshot Store::read_export_snapshot(std::string_view id,std::string_view turn_id)const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);sql(impl_->db,"BEGIN;");
-    try{const auto s=session(id);if(!s)throw std::invalid_argument("SESSION_NOT_FOUND");SessionSnapshot result{*s,turns(id),events(id)};sql(impl_->db,"COMMIT;");return result;}
-    catch(...){sql(impl_->db,"ROLLBACK;");throw;}
+    try {
+        SessionSnapshot result;
+        if(turn_id.empty()) {
+            const auto s=session(id);if(!s)throw std::invalid_argument("SESSION_NOT_FOUND");
+            result={*s,turns(id),events(id)};
+        } else {
+            // Ordinals can repeat on different branches. Bind the selected ID,
+            // session and events in one snapshot without loading sibling turns.
+            Stmt q(impl_->db,"SELECT session_id,ordinal FROM turns WHERE id=?");q.values(turn_id);
+            if(!q.next()||(!id.empty()&&q.text(0)!=id))throw std::invalid_argument("EXPORT_TURN_NOT_FOUND");
+            const auto s=session(q.text(0));if(!s)throw std::invalid_argument("SESSION_NOT_FOUND");
+            result.session=*s;
+            TurnRecord t;t.id=turn_id;t.session_id=s->id;t.ordinal=q.number(1);result.turns.push_back(std::move(t));
+            Stmt rows(impl_->db,event_sql+" WHERE turn_id=? AND session_id=? ORDER BY rowid");rows.values(turn_id,s->id);
+            while(rows.next())result.events.push_back(event_row(rows));
+        }
+        sql(impl_->db,"COMMIT;");return result;
+    } catch(...) {sql(impl_->db,"ROLLBACK;");throw;}
 }
 void Store::tag(std::string_view key,std::string_view tag_value) {
     if(tag_value.empty()||tag_value.size()>128)throw std::invalid_argument("Tag must contain 1 to 128 bytes");
@@ -662,14 +892,21 @@ void Store::tag(std::string_view key,std::string_view tag_value) {
 }
 std::vector<UserTag> Store::tags(std::string_view key)const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);std::vector<UserTag> out;
-    Stmt q(impl_->db,"SELECT file_key,tag FROM tags WHERE (?='' OR file_key=?) ORDER BY file_key,tag");q.values(key,key);
+    Stmt q(impl_->db,key.empty()?"SELECT file_key,tag FROM tags ORDER BY file_key,tag":"SELECT file_key,tag FROM tags WHERE file_key=? ORDER BY tag");
+    if(!key.empty())q.values(key);
+
     while(q.next())out.push_back({q.text(0),q.text(1)});
     return out;
+}
+std::uint64_t Store::logical_bytes()const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    Stmt bytes(impl_->db,"SELECT COALESCE(SUM(bytes),0) FROM (SELECT asset_key,MAX(bytes) AS bytes FROM source_assets GROUP BY asset_key)");
+    bytes.next();return bytes.number(0);
 }
 StoreStats Store::stats()const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);StoreStats s;
     auto count=[&](const char* table){Stmt q(impl_->db,std::string("SELECT count(*) FROM ")+table);q.next();return q.number(0);};
-    s.sources=count("sources");s.sessions=count("sessions");s.turns=count("turns");s.events=count("events");s.files=count("files");s.postings=count("postings");Stmt bytes(impl_->db,"SELECT COALESCE(SUM(bytes),0) FROM (SELECT asset_key,MAX(bytes) AS bytes FROM source_assets GROUP BY asset_key)");bytes.next();s.logical_bytes=bytes.number(0);return s;
+    s.sources=count("sources");s.sessions=count("sessions");s.turns=count("turns");s.events=count("events");s.files=count("files");s.postings=count("postings");s.logical_bytes=logical_bytes();return s;
 }
 ImportReport Store::ingest(ImportBatch batch,const std::atomic<bool>* stop_flag) {
     std::vector<ImportBatch> batches;
@@ -869,14 +1106,13 @@ WHERE (?='' OR s.project_id=? OR s.project_id IN(SELECT id FROM projects WHERE n
         while(q.next())candidates.push_back(q.text(0));
     }
     std::vector<SearchHit> hits;
-    Stmt row(db,R"(SELECT t.id,t.session_id,s.project_id,src.kind,t.branch,t.ordinal,t.user_text,t.assistant_text,t.tool_text,t.user_norm,t.assistant_norm,t.tool_norm,s.agent,t.timestamp
+    Stmt row(db,R"(SELECT t.id,t.session_id,s.project_id,src.kind,t.branch,t.ordinal,t.user_norm,t.assistant_norm,t.tool_norm,s.agent,t.timestamp
 FROM turns t JOIN sessions s ON s.id=t.session_id JOIN sources src ON src.id=s.source_id WHERE t.id=?)");
     for(const auto& id:candidates) {
-        row.values(id);if(row.next()&&(input.agent_name.empty()||canonical_agent(row.text(12))==agent_group)) {
-            for(int field=0;field<(input.include_tools?3:2);++field)if(row.text(9+field).find(normalized)!=std::string::npos) {
-                auto snippet=centered_snippet(row.text(6+field),input.text);
-                hits.push_back({row.text(0),row.text(1),row.text(2),row.text(3),row.text(4),snippet,
-                               field==0?"user":(field==1?"assistant":"tool"),row.number(5),row.text(13),parse_timestamp(row.text(13)).value_or(0)});break;
+        row.values(id);if(row.next()&&(input.agent_name.empty()||canonical_agent(row.view(9))==agent_group)) {
+            for(int field=0;field<(input.include_tools?3:2);++field)if(row.view(6+field).find(normalized)!=std::string::npos) {
+                hits.push_back({row.text(0),row.text(1),row.text(2),row.text(3),row.text(4),{},
+                               field==0?"user":(field==1?"assistant":"tool"),row.number(5),row.text(10),parse_timestamp(row.view(10)).value_or(0)});break;
             }
         }row.reset();
     }
@@ -884,6 +1120,12 @@ FROM turns t JOIN sessions s ON s.id=t.session_id JOIN sources src ON src.id=s.s
     if(input.offset>=hits.size())return {};
     hits.erase(hits.begin(),hits.begin()+static_cast<std::ptrdiff_t>(input.offset));
     if(hits.size()>input.limit)hits.resize(input.limit);
+    Stmt body(db,"SELECT user_text,assistant_text,tool_text FROM turns WHERE id=?");
+    for(auto& hit:hits) {
+        body.values(hit.turn_id);
+        if(body.next())hit.snippet=centered_snippet(body.view(hit.matched_field=="user"?0:hit.matched_field=="assistant"?1:2),input.text);
+        body.reset();
+    }
     return hits;
 }
 }

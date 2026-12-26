@@ -837,11 +837,25 @@ struct GuiPanels::Impl {
         }
     }
 
+    void refresh_rule_targets() {
+        auto refreshed=backend->list_rule_targets();
+        // A deleted Markdown file, moved directory or revoked grant must not
+        // make a draft unreachable. It stays available for copying or discard.
+        for(const auto& [id,open]:open_files) {
+            if(!open.dirty||std::any_of(refreshed.begin(),refreshed.end(),[&](const auto& t){return t.id==id;}))continue;
+            RuleTarget draft;draft.id=id;draft.path=open.file.path;draft.display_name=open.file.name;
+            draft.editable=false;draft.drift=RuleDriftStatus::unsupported;
+            draft.format_label=u8"文件不可用，已保留编辑稿";
+            refreshed.push_back(std::move(draft));
+        }
+        targets=std::move(refreshed);
+    }
+
     void refresh_targets_and_status() {
         if (backend == nullptr) return;
         const auto focused = focused_target_id();
         try {
-            targets = backend->list_rule_targets();
+            refresh_rule_targets();
             sync_status = backend->rule_sync_status();
         } catch (const std::exception& error) {
             notify_rules(false, std::string(u8"刷新规则目标失败：") + error.what());
@@ -858,7 +872,7 @@ struct GuiPanels::Impl {
         const auto focused = reset_selection ? std::string() : focused_target_id();
         try {
             snippets = backend->list_rule_snippets();
-            targets = backend->list_rule_targets();
+            refresh_rule_targets();
             sync_status = backend->rule_sync_status();
         } catch (const std::exception& error) {
             notify_rules(false, std::string(u8"加载规则数据失败：") + error.what());
@@ -909,7 +923,10 @@ struct GuiPanels::Impl {
             RuleFileContent saved;
             try { saved = backend->load_rule_file(id); } catch (const std::exception&) {}
             if (saved.ok && saved.text == open->text) { open->file = std::move(saved); open->dirty = false; }
-            else { open_files.erase(id); shown_file.clear(); }
+            else {
+                notify_rules(false,u8"文件已写入，但无法核实最新内容。已保留编辑稿，请先复制修改再重新载入。");
+                invalidate_sync_preview(true);invalidate_restore_preview();refresh_targets_and_status();return;
+            }
             invalidate_sync_preview(true);
             invalidate_restore_preview();
             refresh_targets_and_status();
@@ -919,7 +936,7 @@ struct GuiPanels::Impl {
 
     // What must be saved before a sync may run; empty if nothing.
     std::string unsaved_before_sync() const {
-        if (snippet_dirty) return u8"当前片段有未保存的修改，保存后才能生成预览。";
+        if (snippet_dirty||!snippet_drafts.empty()) return u8"规则片段有未保存的修改，保存后才能生成预览。";
         for (const auto& target : targets) {
             const auto it = open_files.find(target.id);
             if (target.selected && it != open_files.end() && it->second.dirty)
@@ -1043,6 +1060,13 @@ struct GuiPanels::Impl {
                                                          : preview.message);
             return;
         }
+        for(const auto& target:preview.files) {
+            const auto it=open_files.find(target.target_id);
+            if(it!=open_files.end()&&it->second.dirty) {
+                invalidate_restore_preview();notify_rules(false,target.target_name+u8" 有未保存的修改，保存或放弃后才能回滚。");
+                return;
+            }
+        }
         restore_preview = std::move(preview);
         has_restore_preview = true;
         request_restore_confirm = true;
@@ -1050,6 +1074,7 @@ struct GuiPanels::Impl {
 
     void apply_sync_confirmed() {
         if (backend == nullptr) return;
+        if(const auto pending=unsaved_before_sync();!pending.empty()){notify_rules(false,pending);return;}
         if (!has_sync_preview || sync_preview.plan_token.empty()) {
             notify_rules(false, u8"没有可确认的同步预览计划，请重新生成预览");
             return;
@@ -1169,7 +1194,7 @@ struct GuiPanels::Impl {
                 // Best-effort refresh of the location card; evidence and tag already saved.
             }
         }
-        run_search();
+        run_search(false);
         notify_trace(true, result.message);
     }
 
@@ -1568,13 +1593,18 @@ struct GuiPanels::Impl {
         has_file=false;has_turn=false;selected_session_id.clear();selected_turn_id.clear();selected_file_key.clear();
         if(!results.ok)return;
         if(search_view==1&&!results.keyword_hits.empty())select_turn(results.keyword_hits.front().turn_id,true);
-        else if(search_view==2&&!results.files.empty()) {
-            const auto& file=results.files.front();
-            if(!file.sample_turn_id.empty())select_turn(file.sample_turn_id,true);
-            select_file(file.file_key,file.sample_turn_id);
+        else if(search_view==2) {
+            // Paging never opens an arbitrary (potentially huge) session or trace.
+            selected_file_turn_id.clear();file_evidence={};turn={};
         } else for(const auto& session:results.sessions)if(!session.preview_turn_id.empty()){select_turn(session.preview_turn_id,true);break;}
     }
-    void refresh_results(bool reset=true) {run_search(reset);select_first_result();}
+#ifdef AGENTTRACE_PANEL_TESTS
+    PageState page;
+#endif
+    bool reset_file_scroll=false;
+    void refresh_results(bool reset=true) {
+        run_search(reset);select_first_result();reset_file_scroll=true;
+    }
     void draw_group_row(int index,const std::string& title,std::size_t sessions,std::uintmax_t bytes) {
         const float s=ui_scale(),w=ImGui::GetContentRegionAvail().x,h=38*s;
         const bool active=grouping==0?(index<0?selected_agent.empty():selected_agent==title):selected_project==index;
@@ -1660,7 +1690,7 @@ struct GuiPanels::Impl {
             if(search_view!=2)search_view=search_query.empty()?0:path_query?2:1;
             refresh_results();
         }
-        if(has_query){ImGui::SameLine(0,8*s);if(secondary_button(u8"清空",true,Icon::close)){search_query.clear();search_view=0;refresh_results();}}
+        if(has_query){ImGui::SameLine(0,8*s);if(secondary_button(u8"清空",true,Icon::close)){search_query.clear();if(search_view!=2)search_view=0;refresh_results();}}
         ImGui::PopStyleVar();
         if(segmented_control("##search_views",{u8"全部会话",u8"搜索命中",u8"文件与产物"},search_view)) {
             if(search_view==0)search_query.clear();
@@ -1673,7 +1703,9 @@ struct GuiPanels::Impl {
         const float page_w=widgets::step_pair_width("##prev","##next",8*s,s);
         {theme::FontScope small(theme::fonts.small);
          const char* unit=search_view==0?u8" 个会话":search_view==1?u8" 个命中轮次":u8" 个文件";
-         const auto caption=paged&&count?u8"第 "+std::to_string(search_offset+1)+"-"+std::to_string(search_offset+count)+u8" 项":std::to_string(count)+unit;
+         auto caption=paged&&count?u8"第 "+std::to_string(search_offset+1)+"-"+std::to_string(search_offset+count)+u8" 项":std::to_string(count)+unit;
+         if(search_view==2&&paged)caption=std::to_string(count?search_offset+1:0)+"-"+std::to_string(search_offset+count)+
+             " / "+std::to_string(results.total_count)+unit;
          ImGui::GetWindowDrawList()->AddText({head.x+2*s,head.y+(row-ImGui::GetFontSize())*.5f},palette().sub,caption.c_str());
          if(!scope.empty()) {
              const float x=ImGui::CalcTextSize(caption.c_str()).x+14*s;
@@ -1689,6 +1721,9 @@ struct GuiPanels::Impl {
         if(paged) {
             ImGui::SetCursorScreenPos({head.x+w-page_w,head.y});
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{8*s,6*s});
+#ifdef AGENTTRACE_PANEL_TESTS
+            page.prev_x=head.x+w-.75f*page_w;page.next_x=head.x+w-.25f*page_w;page.button_y=head.y+row*.5f;
+#endif
             const int step=widgets::step_pair("##prev","##next",search_offset>0,results.has_more,s);
             ImGui::PopStyleVar();
             if(step<0)search_offset=search_offset>=50?search_offset-50:0;
@@ -1760,18 +1795,22 @@ struct GuiPanels::Impl {
         const float s=ui_scale();
         if(results.files.empty()){draw_empty_hint(u8"没有匹配的文件",u8"清空关键词，或切换左侧的项目与 Agent。");return;}
         std::size_t picked=results.files.size();
+        if(reset_file_scroll){ImGui::SetNextWindowScroll({0,0});reset_file_scroll=false;}
         ImGui::BeginChild("##file_rows",size);ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{0,0});
         const float h=82*s,pad=12*s;ImGuiListClipper clip;clip.Begin(int(results.files.size()),h);
         while(clip.Step())for(int i=clip.DisplayStart;i<clip.DisplayEnd;++i) {
             const auto& file=results.files[std::size_t(i)];const bool selected=has_file&&file.file_key==selected_file_key;
             const auto p=ImGui::GetCursorScreenPos();const float w=ImGui::GetContentRegionAvail().x;auto* draw=ImGui::GetWindowDrawList();
             ImGui::PushID(i);if(ImGui::InvisibleButton("##file",{w,h},ImGuiButtonFlags_EnableNav))picked=std::size_t(i);ImGui::PopID();
+#ifdef AGENTTRACE_PANEL_TESTS
+            if(!i){page.row_x=p.x+60*s;page.row_y=p.y+h*.5f;}
+#endif
             const bool hover=ImGui::IsItemHovered();
             if(selected||hover)draw->AddRectFilled(p,{p.x+w,p.y+h-s},selected?palette().selected:palette().hover,8*s);
             draw_file_icon(draw,{p.x+pad+14*s,p.y+28*s},file.path,file.directory);
             const float x=p.x+pad+40*s,right=p.x+w-pad;
             float date_width;
-            {theme::FontScope small(theme::fonts.small);const auto date=file.last_activity.substr(0,10);
+            {theme::FontScope small(theme::fonts.small);const auto date=parse_timestamp(file.last_activity)?file.last_activity.substr(0,10):std::string{};
              date_width=ImGui::CalcTextSize(date.c_str()).x;draw->AddText({right-date_width,p.y+13*s},palette().muted,date.c_str());}
             draw_text_elided(draw,{x,p.y+11*s},palette().ink,file.display_name,right-date_width-12*s-x);
             {theme::FontScope small(theme::fonts.small);
@@ -1788,7 +1827,8 @@ struct GuiPanels::Impl {
         ImGui::PopStyleVar();ImGui::EndChild();
         if(picked<results.files.size()) {
             const auto key=results.files[picked].file_key,sample=results.files[picked].sample_turn_id;
-            if(!sample.empty())select_turn(sample,false);else has_turn=false;
+            has_turn=false;selected_session_id.clear();selected_turn_id.clear();
+            if(!sample.empty())select_turn(sample,false);
             select_file(key,sample);
         }
     }
@@ -1925,7 +1965,7 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
         float x=head.x;
         {theme::FontScope bold(theme::fonts.bold);const auto title=u8"文件与产物  "+std::to_string(turn.files.size());
          outer->AddText({x,head.y+12*s},palette().ink,title.c_str());x+=ImGui::CalcTextSize(title.c_str()).x+14*s;}
-        const bool unknown=std::any_of(turn.files.begin(),turn.files.end(),[](const auto& f){return f.existence==DiskExistence::unknown&&!f.authorized;});
+        const bool unknown=std::any_of(turn.files.begin(),turn.files.end(),[](const auto& f){return !f.deferred&&f.existence==DiskExistence::unknown&&!f.authorized;});
         const float back=has_file?small_button_width(u8"返回对话",Icon::back):0.f;
         {theme::FontScope small(theme::fonts.small);
          const char* hint=turn.files.empty()?u8"本会话没有记录文件路径":has_file?"":unknown?u8"部分目录未授权，点「授权目录」可只读核验":u8"点击文件查看证据链";
@@ -1937,18 +1977,24 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
         std::string toggle_key,toggle_turn;
         ImGui::PushID(turn.session_id.c_str());ImGui::BeginChild("##related",{0,height});
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{4*s,0});
+        int remaining_probes=4; // Spread newly visible rows over frames, including fast scrolls.
         const float step=file_step*s;ImGuiListClipper clip;clip.Begin(int(turn.files.size()),step);
         while(clip.Step())for(int i=clip.DisplayStart;i<clip.DisplayEnd;++i) {
-            const auto& f=turn.files[std::size_t(i)];ImGui::PushID(i);
+            auto& f=turn.files[std::size_t(i)];ImGui::PushID(i);
+            if(f.deferred&&remaining_probes>0&&!scan.active()) {
+                --remaining_probes;
+                try {backend->refresh_visible_file(f);}
+                catch(const std::exception& e){notify_trace(false,e.what());}
+            }
             const auto p=ImGui::GetCursorScreenPos();auto* draw=ImGui::GetWindowDrawList();
-            const bool grant=f.existence==DiskExistence::unknown&&!f.authorized&&eligible_workspace_path(f.path);
+            const bool grant=!f.deferred&&f.existence==DiskExistence::unknown&&!f.authorized&&eligible_workspace_path(f.path);
             const auto w=ImGui::GetContentRegionAvail().x,open=small_button_width(grant?u8"授权目录":u8"打开位置");
             const auto status=f.write_success?EvidenceStatus::write_success:f.write_failed?EvidenceStatus::write_failed:
                 f.read_only?EvidenceStatus::read_only:f.mention_only?EvidenceStatus::mention_only:EvidenceStatus::unknown;
             const bool candidate=f.tag==ManualTag::none&&f.candidate&&!f.write_success;
             const char* label=f.tag!=ManualTag::none?manual_tag_label(f.tag):candidate?u8"候选产物":evidence_status_label(status);
             const auto label_color=f.tag!=ManualTag::none?tag_color(f.tag):candidate?palette().accent_ink:evidence_color(status);
-            const char* disk=f.existence==DiskExistence::unknown&&!f.authorized?u8"未授权":disk_existence_label(f.existence);
+            const char* disk=f.deferred?u8"待核验":f.existence==DiskExistence::unknown&&!f.authorized?u8"未授权":disk_existence_label(f.existence);
             const bool selected=has_file&&selected_file_key==f.file_key;
             if(ImGui::InvisibleButton("##row",{w-open-8*s,step},ImGuiButtonFlags_EnableNav)){toggle_key=f.file_key;toggle_turn=f.sample_turn_id;}
             const bool hover=ImGui::IsItemHovered();
@@ -1974,7 +2020,7 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
                  draw->AddText({tx+used,mid+3*s},palette().muted,fit_path(f.path.substr(0,f.path.find_last_of("/\\")),text_right-tx-used).c_str());
              }}
             ImGui::SetCursorScreenPos({p.x+w-open,mid-(theme::fonts.body->FontSize+12*s)*.5f});
-            file_location_action(f.path,f.existence,f.authorized);
+            if(!f.deferred)file_location_action(f.path,f.existence,f.authorized);
             draw->AddLine({p.x,p.y+step-s},{p.x+w,p.y+step-s},palette().border,s);
             ImGui::SetCursorScreenPos({p.x,p.y+step});ImGui::PopID();
         }
@@ -2366,6 +2412,9 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
         ImGui::SetCursorScreenPos({head.x+width-actions,head.y});
         rollback_button(gap);
         const bool reset=secondary_button(reload,open!=nullptr,Icon::refresh);
+#ifdef AGENTTRACE_PANEL_TESTS
+        page.discard_x=ImGui::GetItemRectMin().x+10;page.discard_y=ImGui::GetItemRectMin().y+10;
+#endif
         if(ImGui::IsItemHovered())widgets::tooltip("%s",dirty?u8"丢弃未保存的修改，重新读取磁盘上的文件":u8"重新读取磁盘上的文件");
         ImGui::SameLine(0,gap);
         bool save=primary_button(u8"保存",saves&&dirty,Icon::check);
@@ -2380,6 +2429,7 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
         const float after=theme::fonts.bold->CalcTextSizeA(theme::fonts.bold->FontSize,1e9f,0,name.c_str()).x+14*s;
         {theme::FontScope small(theme::fonts.small);const float y=row.y+2*s;
          std::string note=file.message;auto color=palette().amber;
+         if(open->editor.limit_reached)note=u8"输入超过 1 MB，本次修改未应用";
          if(note.empty()&&!file.exists){note=u8"文件还不存在，保存后会创建";color=palette().blue;}
          else if(note.empty()&&!open->editor.lines.empty()) {
              const auto& at=open->editor;const int line=at.line_of(at.caret);
@@ -2401,10 +2451,11 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
                                     {width,std::max(60*s,ImGui::GetContentRegionAvail().y)},open->editor,s))
                 open->dirty=open->text!=file.text;
             ImGui::PopID();
-            save|=dirty&&(open->editor.active||!ImGui::IsAnyItemActive())&&!ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel)&&
+            save|=open->dirty&&(open->editor.active||!ImGui::IsAnyItemActive())&&!ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel)&&
                   ImGui::IsKeyChordPressed(ImGuiMod_Ctrl|ImGuiKey_S);
         }
-        if(reset){open_files.erase(shown_file);shown_file.clear();}
+        if(reset&&open->dirty)pending_discard=shown_file;
+        else if(reset){open_files.erase(shown_file);shown_file.clear();}
         else if(save)save_rule_file();
     }
 
@@ -2793,7 +2844,29 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
         }
         ImGui::EndPopup();
     }
+    std::string pending_discard,discard_id;
+    void draw_discard_modal() {
+        const char* modal=u8"放弃未保存的修改##discard_rule";
+        if(!pending_discard.empty()) {
+            discard_id=std::move(pending_discard);pending_discard.clear();
+            ImGui::OpenPopup(modal);
+        }
+        if(!begin_modal(modal,520))return;
+        wrapped_text(palette().sub,u8"将丢弃这份编辑稿，重新读取磁盘上的文件。");
+        modal_cancel(u8"放弃修改");
+        const bool confirmed=danger_button(u8"放弃修改");
+#ifdef AGENTTRACE_PANEL_TESTS
+        page.confirm_x=ImGui::GetItemRectMin().x+10;page.confirm_y=ImGui::GetItemRectMin().y+10;
+#endif
+        if(confirmed) {
+            open_files.erase(discard_id);
+            if(shown_file==discard_id)shown_file.clear();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
     void draw_modals() {
+        draw_discard_modal();
         draw_workspace_modal();
         draw_notice_details();
         draw_agent_probe_modal();
@@ -2873,6 +2946,14 @@ GuiPanels::GuiPanels(IGuiBackend* backend) : impl_(std::make_unique<Impl>()) {
 }
 
 GuiPanels::~GuiPanels() = default;
+#ifdef AGENTTRACE_PANEL_TESTS
+GuiPanels::PageState GuiPanels::page_state() const {
+    auto page=impl_->page;page.offset=impl_->search_offset;page.total=impl_->results.total_count;
+    if(!impl_->results.files.empty())page.first=impl_->results.files.front().file_key;
+    if(impl_->has_file){page.selected=impl_->selected_file_key;page.events=impl_->file_evidence.timeline.size();}
+    return page;
+}
+#endif
 bool GuiPanels::scanning() const noexcept {return impl_->scan.active();}
 bool GuiPanels::has_unsaved_changes() const {return impl_->has_unsaved_changes();}
 bool GuiPanels::stop_for_close() {
@@ -2971,7 +3052,12 @@ bool GuiPanels::show_demo_view(std::string_view name) {
     if(name=="hits"){search(1,"SQLite");return true;}
     if(name=="files"){search(2,"");return true;}
     if(name=="projects"){ui.grouping=1;return true;}
-    if(name=="evidence"){search(2,"main.cpp");return ui.has_file;}
+    if(name=="evidence") {
+        search(2,"main.cpp");if(ui.results.files.empty())return false;
+        const auto& row=ui.results.files.front();
+        if(!row.sample_turn_id.empty())ui.select_turn(row.sample_turn_id,true);
+        ui.select_file(row.file_key,row.sample_turn_id);return ui.has_file;
+    }
     if(name=="rules"){ui.active_tab=1;ui.rule_view=1;return true;}
     if(name=="edit"){ui.active_tab=1;return ui.current_file()!=nullptr;}
     if(name=="edited") {

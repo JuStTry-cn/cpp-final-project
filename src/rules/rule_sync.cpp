@@ -64,6 +64,7 @@ fs::path absolute_path(const fs::path& p) {
     while (result != result.root_path() && result.filename().empty()) result = result.parent_path();
 #ifdef _WIN32
     const auto normalized = agenttrace::normalize_path(path_text(result));
+    if (GetDriveTypeW(result.root_path().c_str()) == DRIVE_REMOTE) throw Conflict("network drive refused");
     if (normalized.domain != agenttrace::PathDomain::windows_drive) throw Conflict("only native drive paths are allowed");
     for (const auto& part : result.relative_path()) {
         const auto s = part.native();
@@ -217,21 +218,26 @@ bool allowed_target(const fs::path& p) {
     return p.extension() == ".md" && (p.parent_path().filename() == ".clinerules" ||
         (p.parent_path().filename() == "rules" && p.parent_path().parent_path().filename() == ".qoder"));
 }
-std::string read_bytes(const fs::path& p) {
+constexpr std::size_t max_document_bytes=32*1024*1024;
+std::string read_bytes(const fs::path& p,std::size_t limit=max_document_bytes) {
     no_links(p);
-    if (fs::file_size(p) > 32 * 1024 * 1024) throw Conflict("rule/journal byte limit exceeded");
-    std::ifstream input(p, std::ios::binary);
-    if (!input) throw std::runtime_error("cannot read: " + path_text(p));
-    std::string bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-    if (input.bad()) throw std::runtime_error("read failed: " + path_text(p));
+    if(fs::hard_link_count(p)!=1)throw Conflict("multiple hard links refused: "+path_text(p));
+    const auto size=fs::file_size(p);
+    if(size>std::min(limit,max_document_bytes))throw Conflict("rule/journal byte limit exceeded");
+    std::ifstream input(p,std::ios::binary);
+    if(!input)throw std::runtime_error("cannot read: "+path_text(p));
+    // Never let an append after file_size turn the read into an unbounded copy.
+    std::string bytes(static_cast<std::size_t>(size),'\0');
+    if(!input.read(bytes.data(),static_cast<std::streamsize>(bytes.size()))||input.peek()!=std::char_traits<char>::eof()||input.bad())
+        throw Conflict("file changed or read failed: "+path_text(p));
     return bytes;
 }
 struct Snapshot { bool exists = false; std::string bytes, hash = agenttrace::sha256(""), id; };
-Snapshot snapshot(const fs::path& p) {
+Snapshot snapshot(const fs::path& p,std::size_t limit=max_document_bytes) {
     const auto id = identity(p);
     if (id.empty()) return {};
     if (!fs::is_regular_file(p)) throw Conflict("target is not a regular file: " + path_text(p));
-    Snapshot s; s.exists = true; s.id = id; s.bytes = read_bytes(p); s.hash = agenttrace::sha256(s.bytes);
+    Snapshot s; s.exists = true; s.id = id; s.bytes = read_bytes(p,limit); s.hash = agenttrace::sha256(s.bytes);
     if (identity(p) != id) throw Conflict("file identity changed while reading: " + path_text(p));
     return s;
 }
@@ -241,7 +247,7 @@ void verify(const fs::path& p, bool exists, const std::string& hash, const std::
         throw Conflict("preview SHA-256/identity conflict: " + path_text(p));
 }
 void require_writable(const fs::path& p) {
-    if (!snapshot(p).exists) return;
+    if (identity(p).empty()) return;
 #ifdef _WIN32
     const auto attrs = GetFileAttributesW(p.c_str());
     if (attrs == INVALID_FILE_ATTRIBUTES) os_error("GetFileAttributesW");
@@ -517,7 +523,14 @@ FileChange change(const fs::path& p, const Snapshot& before, bool after_exists,
     file.before_bytes = before.bytes; file.after_bytes = after;
     file.before_sha256 = before.hash; file.after_sha256 = agenttrace::sha256(after);
     try { file.hunks = myers_diff(before.bytes, after, 3, budget); }
-    catch (const DiffBudgetExceeded&) { if (!any_size) throw; file.hunks = whole_file_diff(before.bytes, after); }
+    catch (const DiffBudgetExceeded&) {
+        // Falling back to the full diff is safe for edit-distance exhaustion,
+        // never for millions of lines or an over-budget byte count.
+        if(!any_size||before.bytes.size()>budget.max_bytes||after.size()>budget.max_bytes-before.bytes.size()||
+           static_cast<std::size_t>(std::count(before.bytes.begin(),before.bytes.end(),'\n')+
+                                    std::count(after.begin(),after.end(),'\n'))>budget.max_lines)throw;
+        file.hunks=whole_file_diff(before.bytes,after);
+    }
     file.diff = unified_diff(file.hunks, before.exists ? "a/" + path_text(p) : "/dev/null",
                              after_exists ? "b/" + path_text(p) : "/dev/null");
     if (file.diff.empty() && before.exists != after_exists)
@@ -729,11 +742,14 @@ fs::path document_path(const fs::path& directory, std::string_view filename) {
 }
 }
 void save_state_document(const fs::path& directory, std::string_view filename, std::string_view bytes,
-                         const std::vector<fs::path>& roots) {
+                         const std::vector<fs::path>& roots,std::optional<std::string_view> expected_version) {
+    if(bytes.size()>max_document_bytes)throw Conflict("state document byte limit exceeded");
     const auto path = document_path(directory, filename); protect(path, roots);
     ensure_private_state_directory(directory);
-    const auto before = snapshot(path); if (before.exists) require_private(path);
     StateLock lock(directory);
+    const auto before = snapshot(path); if (before.exists) require_private(path);
+    if(expected_version&&*expected_version!=(before.exists?before.hash:"missing"))
+        throw Conflict(u8"设置已被其他窗口修改，请重新打开程序后再试");
     const auto temp = write_temp(path.parent_path() / ("state-" + unique_id() + ".tmp"), bytes);
     try {
         protect(path, roots); verify(path, before.exists, before.hash, before.id);
@@ -759,7 +775,15 @@ const char* to_string(DriftStatus status) noexcept {
 std::vector<RuleFile> discover_rules(const DiscoveryOptions& options, const std::vector<RuleFragment>& fragments) {
     const auto canonical = compose_rules(fragments);
     auto roots = combined_roots(options.global_roots, options.project_roots);
-    std::vector<RuleFile> result; std::vector<fs::path> seen;
+    std::vector<RuleFile> result;
+    const auto less=[](const fs::path& a,const fs::path& b) {
+#ifdef _WIN32
+        return CompareStringOrdinal(a.c_str(),-1,b.c_str(),-1,TRUE)==CSTR_LESS_THAN;
+#else
+        return a<b;
+#endif
+    };
+    std::set<fs::path,decltype(less)> seen(less);
     for (const auto& raw_root : roots) {
         const auto root = absolute_path(raw_root); no_links(root); (void)resolved_path(root);
         std::vector<std::pair<fs::path, bool>> candidates;
@@ -795,7 +819,7 @@ std::vector<RuleFile> discover_rules(const DiscoveryOptions& options, const std:
                 return false;
             }, require_complete_walk);
             std::sort(extra.begin(), extra.end());
-            for (const auto& rel : extra) if (!selected_cline.count(rel)) candidates.emplace_back(rel, false);
+            for (const auto& rel : extra) if (!selected_cline.count(rel)) candidates.emplace_back(rel, options.edit_existing_markdown);
         }
         std::set<fs::path> selected_qoder;
         for (const auto& rel : options.selected_qoder_rules) {
@@ -816,15 +840,32 @@ std::vector<RuleFile> discover_rules(const DiscoveryOptions& options, const std:
                 return false;
             }, require_complete_walk);
             std::sort(extra.begin(), extra.end());
-            for (const auto& rel : extra) if (!selected_qoder.count(rel)) candidates.emplace_back(rel, false);
+            for (const auto& rel : extra) if (!selected_qoder.count(rel)) candidates.emplace_back(rel, options.edit_existing_markdown);
         }
         for (const auto& candidate : candidates) {
             const auto path = absolute_path(root / candidate.first);
             if (options.selected_target_paths && !authorized(path, *options.selected_target_paths)) continue;
-            if (authorized(path, seen)) continue;
-            seen.push_back(path);
+            if(!seen.insert(fs::path(path).make_preferred()).second)continue;
             RuleFile file; file.path = path; file.writable = candidate.second;
-            const auto s = snapshot(path); file.exists = s.exists; file.bytes = s.bytes; file.current_sha256 = s.hash;
+            Snapshot s;
+            try {
+                no_links(path);
+                if(options.max_file_bytes<max_document_bytes && fs::is_regular_file(path) && fs::file_size(path)>options.max_file_bytes) {
+                    file.exists=true;file.writable=false;file.too_large=true;file.status=DriftStatus::ReadOnlyDiscovered;
+                    file.diagnostic=u8"文件超过 1 MB，请用其他编辑器打开";
+                    result.push_back(std::move(file));continue;
+                }
+                s=snapshot(path,options.max_file_bytes);
+            }
+            catch(const std::exception& e) {
+                if(!options.metadata_only)throw;
+                file.writable=false;file.status=DriftStatus::ReadOnlyDiscovered;file.diagnostic=e.what();
+                result.push_back(std::move(file));continue;
+            }
+            file.exists=s.exists;file.current_sha256=s.hash;
+            if(s.exists&&file.writable) {
+                try {require_writable(path);}catch(const Conflict&) {file.writable=false;}
+            }
             const auto block = inspect_managed_block(s.bytes); file.managed = block.state == MarkerState::Valid;
             // A new file there needs an existing directory: nothing else may be created in a read-only tree.
             if (in_read_only_root(path, options.read_only_roots))
@@ -839,6 +880,7 @@ std::vector<RuleFile> discover_rules(const DiscoveryOptions& options, const std:
                 const auto update = update_managed_block(s.bytes, canonical);
                 file.status = update.bytes == s.bytes ? DriftStatus::InSync : DriftStatus::Drifted; file.diagnostic = update.diagnostic;
             }
+            if(!options.metadata_only)file.bytes=std::move(s.bytes);
             if (relocated.count(path)) file.diagnostic = u8"解析自联接目录：" + path_text(relocated.at(path)) + " | " + file.diagnostic;
             result.push_back(std::move(file));
         }
@@ -848,6 +890,7 @@ std::vector<RuleFile> discover_rules(const DiscoveryOptions& options, const std:
 namespace {
 // Records the selected targets in the plan and rejects any that may not be written.
 std::vector<RuleFile> authorize_targets(SyncPlan& plan, const DiscoveryOptions& options, const std::vector<RuleFragment>& fragments) {
+    if(options.metadata_only)throw Conflict("metadata-only discovery cannot authorize writes");
     plan.read_only_roots = options.read_only_roots;
     if (!options.selected_target_paths) {
         plan.valid = false; plan.diagnostics.push_back("explicit selected_target_paths are required; no targets are authorized");
@@ -874,7 +917,10 @@ SyncPlan make_edit_plan(const DiscoveryOptions& options, const std::string& afte
     const auto discovered = authorize_targets(plan, options, {});
     if (plan.valid && plan.authorized_target_paths.size() != 1) { plan.valid = false; plan.diagnostics.push_back("an edit needs exactly one target"); }
     if (plan.valid) {
-        const auto before = snapshot(plan.authorized_target_paths.front());
+        if(after_bytes.size()>options.max_file_bytes)throw Conflict("rule byte limit exceeded");
+        const auto before=snapshot(plan.authorized_target_paths.front(),options.max_file_bytes);
+        if(before.exists!=discovered.front().exists||before.hash!=discovered.front().current_sha256)
+            throw Conflict("target changed during edit");
         if (!before.exists || before.bytes != after_bytes)
             plan.files.push_back(change(plan.authorized_target_paths.front(), before, true, after_bytes, "direct edit", options.diff_budget, true));
     }
@@ -893,6 +939,7 @@ SyncPlan make_sync_plan(const DiscoveryOptions& options, const std::vector<RuleF
         try {
             const auto update = update_managed_block(f.bytes, canonical);
             if (!update.writable) throw Conflict(update.diagnostic);
+            if(update.bytes.size()>options.max_file_bytes)throw Conflict("rule byte limit exceeded");
             const auto before = snapshot(f.path);
             if (before.exists != f.exists || before.hash != f.current_sha256) throw Conflict("target changed during preview");
             plan.files.push_back(change(f.path, before, true, update.bytes, update.diagnostic, options.diff_budget));

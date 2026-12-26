@@ -4,6 +4,7 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <functional>
+#include <map>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -124,7 +125,7 @@ std::string redact(std::string_view input,std::size_t* replacements) {
     return output;
 }
 RedactionPreview export_markdown(const Store& store,const ExportOptions& options) {
-    const auto snapshot=store.read_export_snapshot(options.session_id);
+    const auto snapshot=store.read_export_snapshot(options.session_id,options.turn_id);
     const auto& session=snapshot.session;const auto& turns=snapshot.turns;const auto& events=snapshot.events;
     std::set<std::uint64_t> selected(options.turns.begin(),options.turns.end());
     for(auto ordinal:selected)if(std::none_of(turns.begin(),turns.end(),[&](const auto& turn){return turn.ordinal==ordinal;}))throw std::invalid_argument("EXPORT_TURN_NOT_FOUND");
@@ -134,10 +135,13 @@ RedactionPreview export_markdown(const Store& store,const ExportOptions& options
     out<<"# AgentTrace export\n\nAgent: "<<safe(session.agent)<<"\n\nSession: "<<safe(session.id)<<"\n\nNative ID: "<<safe(session.native_id)
        <<"\n\nBranch: "<<safe(session.branch)<<"\n\nOrigin: "<<(session.imported?"Imported export; native storage location is not asserted":"Read-only source")
        <<"\n\nSource file: "<<safe(session.source_path)<<"\n";
+    std::map<RecordId,std::vector<const EventRecord*>> grouped;
+    for(const auto& e:events)grouped[e.turn_id].push_back(&e);
     for(const auto& turn:turns) {
         if(!selected.empty()&&!selected.count(turn.ordinal))continue;
         out<<"\n## Turn "<<turn.ordinal<<"\n\nTurn ID: "<<safe(turn.id)<<"\n";
-        for(const auto& event:events)if(event.turn_id==turn.id) {
+        for(const auto* item:grouped[turn.id]) {
+            const auto& event=*item;
             out<<"\n### "<<safe(event.role);if(!event.tool_name.empty())out<<" / "<<safe(event.tool_name);
             out<<"\n\nAgent: "<<safe(session.agent)<<"; Session: "<<safe(session.id)<<"; Turn: "<<turn.ordinal
                <<"; Source: "<<safe(event.source_path)<<"; Byte offset: "<<event.source_offset<<"; JSON pointer: "<<safe(event.json_pointer)
@@ -148,7 +152,9 @@ RedactionPreview export_markdown(const Store& store,const ExportOptions& options
             out<<fence<<"text\n"<<text<<"\n"<<fence<<"\n";
         }
     }
-    RedactionPreview preview;preview.markdown=out.str();preview.redactions=total;preview.snapshot_sha256=sha256(preview.markdown);return preview;
+    RedactionPreview preview;
+    if(!options.turn_id.empty())preview.turn_ordinal=turns.front().ordinal;
+    preview.markdown=out.str();preview.redactions=total;preview.snapshot_sha256=sha256(preview.markdown);return preview;
 }
 void save_export(const ExportPreview& preview,const std::string& target_path,const ProtectedRoots& roots) {
     if(preview.snapshot_sha256.empty()||preview.snapshot_sha256!=sha256(preview.markdown))throw std::invalid_argument("EXPORT_PREVIEW_CHANGED");

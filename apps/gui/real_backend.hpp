@@ -41,6 +41,7 @@ public:
     ActionResult rebuild_index(const GuiScanControl& = {}) override;
     SearchResults search(const SearchFilters&) override;
     TurnDetail load_turn(std::string_view) override;
+    void refresh_visible_file(FileProvenanceSummary&) override;
     FileEvidence load_file_evidence(std::string_view, std::string_view = {}) override;
     ActionResult set_file_tag(std::string_view, ManualTag) override;
     ActionResult clear_file_tag(std::string_view) override;
