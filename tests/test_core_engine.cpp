@@ -201,12 +201,14 @@ public:
     std::string suite() const override {return "core_persistence";}
 protected:
     void run() override {
+        test("large index bounded startup and damage rejection",&PersistenceUnitTest::large_index_startup);
         test("recovery after an interrupted checkpoint",&PersistenceUnitTest::interrupted_checkpoint);
         test("foreign databases and unsafe locations are refused",&PersistenceUnitTest::foreign_databases);
         test("protected roots and index migration",&PersistenceUnitTest::protected_roots_and_indexes);
         test("a reopened index keeps its data",&PersistenceUnitTest::reopened_index);
     }
 private:
+    void large_index_startup();
     void interrupted_checkpoint();
     void foreign_databases();
     void protected_roots_and_indexes();
@@ -1975,6 +1977,53 @@ void EvidenceUnitTest::result_status() {
             throw std::runtime_error(std::string("Result status ")+c.name+": "+(rows.empty()?"none":to_string(rows.front().state)));
     }
     std::cout<<"PASS result status: read-only view, failure fields outrank completed, explicit success outranks quoted errors\n";
+}
+void PersistenceUnitTest::large_index_startup() {
+    using Clock=std::chrono::steady_clock;
+    const auto good=workspace/"large/index.sqlite3",damaged=workspace/"damage/index.sqlite3";
+    {Store fresh(good);}
+    sqlite3* db=nullptr;REQUIRE(sqlite3_open(good.u8string().c_str(),&db)==SQLITE_OK);
+    struct Close {sqlite3* db;~Close(){sqlite3_close(db);}} close{db};
+    const auto exec=[&](const char* text){REQUIRE(sqlite3_exec(db,text,nullptr,nullptr,nullptr)==SQLITE_OK);};
+    exec("INSERT INTO sources VALUES('src','cli_jsonl','synthetic-source','Codex',0,'','test');"
+         "INSERT INTO projects VALUES('p','Synthetic','');"
+         "INSERT INTO sessions VALUES('s','src','p','','','Synthetic','Codex','',0,0,'');"
+         "INSERT INTO turns VALUES('t','s','',1,hex(zeroblob(3*1024*1024)),'','','','','','');"
+         "PRAGMA wal_checkpoint(TRUNCATE);");
+    const auto size=fs::file_size(good);REQUIRE(size>4*1024*1024);
+    const auto start=Clock::now();{Store opened(good);REQUIRE(opened.stats().sessions==1);}
+    const auto ms=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+    REQUIRE(ms<500);
+    std::cout<<"    large-index bytes="<<size<<" open_ms="<<ms<<std::endl;
+    fs::create_directories(damaged.parent_path());
+    const auto original=read(good);
+    const auto copy=[&]{write(damaged,original);};
+    const auto refused=[&](const char* label){
+        const auto begin=Clock::now();bool rejected=false;
+        try{Store invalid(damaged);}catch(const std::runtime_error& e){rejected=std::string(e.what())=="INDEX_NOT_VALID_AGENTTRACE_V2";}
+        REQUIRE(rejected);
+        std::cout<<"    large-index reject="<<label<<" ms="<<std::chrono::duration<double,std::milli>(Clock::now()-begin).count()<<std::endl;
+    };
+    for(const auto bytes:{size-4096,size/2,size-1}){copy();fs::resize_file(damaged,bytes);refused("truncation");}
+    const auto patch=[&](std::streamoff at,const std::string& bytes){
+        std::fstream stream(damaged,std::ios::binary|std::ios::in|std::ios::out);stream.seekp(at);stream.write(bytes.data(),std::streamsize(bytes.size()));
+    };
+    copy();patch(68,std::string(4,'\0'));refused("application_id");
+    copy();patch(60,std::string("\0\0\0\3",4));refused("user_version");
+    copy();
+    sqlite3* altered=nullptr;REQUIRE(sqlite3_open(damaged.u8string().c_str(),&altered)==SQLITE_OK);
+    const auto rc=sqlite3_exec(altered,"DROP INDEX evidence_turn",nullptr,nullptr,nullptr);sqlite3_close(altered);REQUIRE(rc==SQLITE_OK);
+    refused("sqlite_master");
+    // Both read and write transactions prove current schemas do not need a
+    // migration, root INSERT, or blocking checkpoint during a normal open.
+    for(const auto* transaction:{"BEGIN; SELECT 1 FROM sessions;","BEGIN IMMEDIATE;"}) {
+        exec(transaction);const auto begin=Clock::now();
+        {Store concurrent(good);REQUIRE(concurrent.stats().sessions==1);}
+        const auto elapsed=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
+        exec("ROLLBACK;");REQUIRE(elapsed<500);
+        std::cout<<"    large-index concurrent="<<transaction<<" open_ms="<<elapsed<<std::endl;
+    }
+    std::cout<<"PASS large-index O(1) startup, aligned/half/partial truncation, header/schema damage and lock-free opens\n";
 }
 void PersistenceUnitTest::interrupted_checkpoint() {
     const auto live=workspace/"live/index.sqlite3",torn=workspace/"torn/index.sqlite3";

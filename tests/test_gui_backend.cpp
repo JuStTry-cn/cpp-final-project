@@ -1,3 +1,4 @@
+#include "imgui_internal.h"
 #include "../apps/gui/scan_task.hpp"
 #include "../apps/gui/gui_panels.hpp"
 #include "../apps/gui/gui_theme.hpp"
@@ -337,6 +338,18 @@ void GuiBackendUnitTest::workspace_authorization() {
     std::cout<<"PASS opt-in workspace persistence, cancellation, one-click, rescan, write guards and revocation\n";
 }
 void GuiBackendUnitTest::paged_files() {
+    MockGuiBackend mock;
+    for(int view=0;view<3;++view) {
+        SearchFilters request;request.files_page=view==2;request.include_files=view==2;
+        if(view==1)request.query="SQLite";
+        request.limit=200;const auto full=mock.search(request);
+        const auto count=[&](const auto& rows){return view==2?rows.files.size():view==1?rows.keyword_hits.size():rows.sessions.size();};
+        REQUIRE(full.ok&&full.total_count==count(full)&&!full.has_more&&full.total_count>0);
+        request.limit=1;const auto first=mock.search(request);
+        REQUIRE(first.total_count==full.total_count&&count(first)==1&&first.has_more==(full.total_count>1));
+        request.offset=full.total_count;const auto empty=mock.search(request);
+        REQUIRE(empty.total_count==full.total_count&&count(empty)==0&&!empty.has_more);
+    }
     using Clock=std::chrono::steady_clock;
     const auto source=base/"synthetic",state=base/"state";
     const auto name=[](int n){return std::to_string(10000+n).substr(1);};
@@ -437,18 +450,97 @@ void GuiBackendUnitTest::paged_files() {
         io.AddMouseButtonEvent(0,false);frame();frame();
         return panels.page_state();
     };
-    REQUIRE(panels.show_demo_view("files"));frame();frame();
+    const auto wheel_bottom=[&](const char* label) {
+        const auto previous=panels.page_state();
+        // Release ImGui's wheel lock on the previously selected child view.
+        io.AddMousePosEvent(1,1);frame();io.AddMousePosEvent(previous.list_x,previous.list_y);frame();
+        const auto started=Clock::now();const auto before_probes=agenttrace::probe_stats();
+        io.AddMouseWheelEvent(0,-10000);frame();frame();frame();
+        const auto next=panels.page_state();const auto after_probes=agenttrace::probe_stats();
+        const auto ms=std::chrono::duration<double,std::milli>(Clock::now()-started).count();
+        std::cout<<"    ImGui "<<label<<" "<<previous.loaded<<" -> "<<next.loaded<<" ms="<<ms
+                 <<" probes="<<after_probes.paths-before_probes.paths<<" entries="<<after_probes.directory_entries-before_probes.directory_entries
+                 <<" scroll="<<next.scroll_y<<" rendered="<<next.rendered_rows<<std::endl;
+        REQUIRE(next.loaded==previous.loaded+50&&next.scroll_y>0&&next.rendered_rows<20);
+        REQUIRE(std::equal(previous.keys.begin(),previous.keys.end(),next.keys.begin()));
+        REQUIRE(next.selected_session==previous.selected_session&&next.selected_turn==previous.selected_turn&&next.selected==previous.selected);
+        REQUIRE(after_probes.paths-before_probes.paths<=(std::string(label)=="files"?50u:0u));
+        REQUIRE(after_probes.directory_entries==before_probes.directory_entries&&ms<500);
+        return next;
+    };
+    REQUIRE(panels.show_demo_view("sessions"));frame();frame();
     auto ui=panels.page_state();
-    REQUIRE(ui.total==10000&&ui.offset==0&&ui.first==first.file_key&&ui.selected.empty());
-    const auto page_probes=agenttrace::probe_stats();
-    ui=click(ui.next_x,ui.button_y);
-    REQUIRE(ui.offset==50&&ui.first==page2.files.at(0).file_key&&ui.selected.empty());
-    REQUIRE(agenttrace::probe_stats().paths-page_probes.paths==50);
-    ui=click(ui.row_x,ui.row_y);
-    REQUIRE(ui.selected==ui.first&&ui.events==3);
-    ui=click(ui.prev_x,ui.button_y);
-    REQUIRE(ui.total==10000&&ui.offset==0&&ui.first==first.file_key&&ui.selected.empty());
-    std::cout<<"    ImGui next -> evidence -> previous: PASS"<<std::endl;
+    REQUIRE(ui.total==321&&ui.loaded==50&&ui.has_more&&!ui.selected_session.empty()&&ui.scroll_y==0);
+    wheel_bottom("sessions");wheel_bottom("sessions");
+    while(panels.page_state().loaded<300)wheel_bottom("sessions");
+    ui=panels.page_state();io.AddMousePosEvent(ui.list_x,ui.list_y);io.AddMouseWheelEvent(0,-10000);frame();frame();frame();
+    REQUIRE(panels.page_state().loaded==321&&!panels.page_state().has_more);
+    REQUIRE(panels.show_demo_view("synthetic-hits"));frame();frame();ui=panels.page_state();
+    REQUIRE(ui.total==321&&ui.loaded==50&&ui.has_more&&ui.scroll_y==0);
+    wheel_bottom("hits");wheel_bottom("hits");
+    REQUIRE(panels.show_demo_view("files"));frame();frame();ui=panels.page_state();
+    REQUIRE(ui.total==10000&&ui.loaded==50&&ui.first==first.file_key&&ui.selected.empty()&&ui.scroll_y==0);
+    wheel_bottom("files");
+    ImGuiWindow* files_window=nullptr;
+    for(auto* window:ImGui::GetCurrentContext()->Windows)if(std::string(window->Name).find("##file_rows")!=std::string::npos)files_window=window;
+    REQUIRE(files_window);
+    ImGui::SetScrollY(files_window,72*82*(face->FontSize/17.5f));frame();frame();ui=panels.page_state();
+    REQUIRE(ui.item75_x>0&&ui.item75_y>0);
+    ui=click(ui.item75_x,ui.item75_y);
+    REQUIRE(ui.selected==ui.item75&&ui.events==3&&ui.loaded==100);
+    const auto selected75=ui.selected;const auto scroll75=ui.scroll_y;
+    ui=click(ui.tag_x,ui.tag_y);
+    REQUIRE(ui.loaded==100&&ui.selected==selected75&&ui.tag==ManualTag::intermediate&&std::abs(ui.scroll_y-scroll75)<1);
+    ui=click(ui.final_x,ui.final_y);
+    REQUIRE(ui.loaded==100&&ui.selected==selected75&&ui.tag==ManualTag::final_deliverable&&std::abs(ui.scroll_y-scroll75)<1);
+    ui=click(ui.clear_x,ui.clear_y);
+    REQUIRE(ui.loaded==100&&ui.selected==selected75&&ui.tag==ManualTag::none&&std::abs(ui.scroll_y-scroll75)<1);
+    std::cout<<"    ImGui item 75 -> intermediate/final/clear tags: PASS loaded="<<ui.loaded<<" scroll="<<ui.scroll_y<<std::endl;
+    wheel_bottom("files");
+    while(panels.page_state().loaded<1000)wheel_bottom("files");
+    std::vector<double> frame_ms;
+    for(int i=0;i<120;++i){const auto begin=Clock::now();frame();frame_ms.push_back(std::chrono::duration<double,std::milli>(Clock::now()-begin).count());REQUIRE(panels.page_state().rendered_rows<20);}
+    std::sort(frame_ms.begin(),frame_ms.end());
+    std::cout<<"    ImGui 1000 loaded steady-frame p95_ms="<<frame_ms[114]<<" visible_rows="<<panels.page_state().rendered_rows<<std::endl;
+    ui=panels.page_state();ui=click(ui.top_x,ui.top_y);
+    REQUIRE(ui.loaded==1000&&ui.scroll_y==0&&ui.selected==selected75);
+    REQUIRE(panels.show_demo_view("sessions"));frame();frame();ui=panels.page_state();
+    REQUIRE(ui.total==321&&ui.loaded==50&&ui.scroll_y==0);
+    std::cout<<"    ImGui view switch resets the range and scroll: PASS"<<std::endl;
+    // A tall window has no scroll bar on its first page: the footer remains usable.
+    io.DisplaySize={1280,6000};REQUIRE(panels.show_demo_view("files"));frame();frame();ui=panels.page_state();
+    REQUIRE(ui.loaded==50&&ui.scroll_max==0);ui=click(ui.more_x,ui.more_y);
+    REQUIRE(ui.loaded==100&&ui.first==first.file_key&&ui.scroll_y==0);
+    io.DisplaySize={1280,800};frame();frame();
+    // A separate synthetic source references external workspace files. Exercise
+    // the actual asynchronous one-click grant at item 75 in a loaded 100-row list.
+    const auto external=base/"grant-workspace";
+    RealGuiBackend grant_gui(base/"grant-state",{},AgentProbeRoots{});
+    {
+        agenttrace::Store db(base/"grant-state/index.sqlite3");agenttrace::ImportBatch batch;
+        batch.source={"grant-src","cli_jsonl",(base/"grant-logs").u8string(),"Codex",false,"synthetic","test"};
+        batch.projects={{"grant-p","External",external.u8string()}};
+        agenttrace::SessionRecord session;session.id="grant-s";session.source_id="grant-src";session.project_id="grant-p";session.agent="Codex";batch.sessions.push_back(session);
+        agenttrace::TurnRecord turn;turn.id="grant-t";turn.session_id=session.id;turn.ordinal=1;turn.user_text="synthetic";batch.turns.push_back(turn);
+        for(int i=0;i<120;++i) {
+            const auto path=external/(name(i)+".md");write(path,"synthetic");batch.files.push_back(agenttrace::describe_file(path.u8string()));
+            agenttrace::FileEvidence evidence;evidence.id="grant-e"+name(i);evidence.file_key=batch.files.back().key;evidence.session_id=session.id;evidence.turn_id=turn.id;batch.evidence.push_back(evidence);
+        }
+        REQUIRE(db.ingest(std::move(batch)).files==120);
+    }
+    panels.set_backend(&grant_gui);REQUIRE(panels.show_demo_view("files"));frame();frame();wheel_bottom("files");
+    files_window=nullptr;
+    for(auto* window:ImGui::GetCurrentContext()->Windows)if(std::string(window->Name).find("##file_rows")!=std::string::npos)files_window=window;
+    REQUIRE(files_window);ImGui::SetScrollY(files_window,72*82*(face->FontSize/17.5f));frame();frame();ui=panels.page_state();
+    ui=click(ui.item75_x,ui.item75_y);const auto granted75=ui.selected;const auto grant_scroll=ui.scroll_y;
+    REQUIRE(ui.loaded==100&&ui.selected==ui.item75&&ui.grant_x>0);
+    click(ui.grant_x,ui.grant_y);
+    for(int i=0;i<2000&&panels.scanning();++i){frame();std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+    frame();frame();ui=panels.page_state();
+    REQUIRE(!panels.scanning()&&ui.loaded==100&&ui.selected==granted75&&std::abs(ui.scroll_y-grant_scroll)<1);
+    REQUIRE(grant_gui.load_file_evidence(granted75).existence==DiskExistence::exists);
+    std::cout<<"    ImGui item 75 -> asynchronous authorize: PASS loaded="<<ui.loaded<<" scroll="<<ui.scroll_y<<std::endl;
+    panels.set_backend(&gui);frame();frame();
     REQUIRE(panels.show_demo_view("edited"));frame();frame();ui=panels.page_state();
     REQUIRE(panels.has_unsaved_changes());
     ui=click(ui.discard_x,ui.discard_y);REQUIRE(panels.has_unsaved_changes()&&ui.confirm_x>0);

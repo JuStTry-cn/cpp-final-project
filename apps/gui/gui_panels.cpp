@@ -559,7 +559,7 @@ const char* ui_extra_glyphs() noexcept {
         u8"职联聚能脚脱自至致色节英范草获落行补表被装要覆规视览角解言警计认讨议记许论设访证评识诊词译试话询该详误说请诺读"
         u8"调责败贴资赖走起跑跨路跳车转轮软载辑输边达过运近返这进连述追退适选逐通逻遵部配采重量钥钮链销锁错键长闭问间队附"
         u8"限除随隐雅零需静非靠面页顶项顺须预题验骤骨黑默鼠（），：；？"
-        u8"推每涉立荐";
+        u8"推每涉立荐“”丢之了份你供又应弃滑然瞬经继若见超还途遍那里";
 }
 
 struct GuiPanels::Impl {
@@ -735,6 +735,61 @@ struct GuiPanels::Impl {
     }
 
     std::size_t search_offset = 0;
+    bool reset_list_scroll=true,load_more_requested=false,back_to_top=false;
+    float list_scroll_y=0;
+    int appended_frame=-2;
+    std::size_t loaded_count() const {
+        return search_view==2?results.files.size():search_view==1?results.keyword_hits.size():results.sessions.size();
+    }
+    void append_results() {
+        if(!backend||scan.active()||!results.ok||!results.has_more)return;
+        const auto before=loaded_count();auto filters=capture_filters();filters.offset=before;filters.limit=50;
+        try {
+            auto next=backend->search(filters);
+            if(!next.ok){results.has_more=false;notify_trace(false,next.error);return;}
+            const auto append=[](auto& rows,auto& batch,auto key) {
+                std::unordered_set<std::string> keys;
+                for(const auto& row:rows)keys.insert(key(row));
+                for(auto& row:batch)if(keys.insert(key(row)).second)rows.push_back(std::move(row));
+            };
+            if(search_view==2)append(results.files,next.files,[](const auto& row){return row.file_key;});
+            else if(search_view==1)append(results.keyword_hits,next.keyword_hits,[](const auto& row){
+                return std::to_string(row.session_id.size())+":"+row.session_id+row.turn_id;
+            });
+            else append(results.sessions,next.sessions,[](const auto& row){return row.id;});
+            results.total_count=next.total_count;
+            results.has_more=next.has_more&&loaded_count()>before;
+            appended_frame=ImGui::GetFrameCount();
+        } catch(const std::exception& error){results.has_more=false;notify_trace(false,error.what());}
+        catch(...){results.has_more=false;notify_trace(false,"LOAD_MORE_FAILED");}
+    }
+    void prepare_list_scroll() {
+        if(reset_list_scroll||back_to_top) {
+            ImGui::SetNextWindowScroll({0,0});reset_list_scroll=false;back_to_top=false;
+        }
+    }
+    void draw_list_footer() {
+        const auto s=ui_scale();const auto count=loaded_count();
+        list_scroll_y=ImGui::GetScrollY();
+        if(results.has_more) {
+            theme::FontScope small(theme::fonts.small);
+            text_color_str(palette().muted,u8"下滑继续加载 · 已显示 "+std::to_string(count)+" / "+std::to_string(results.total_count)+u8" 项");
+            if(small_secondary_button(u8"加载更多"))load_more_requested=true;
+#ifdef AGENTTRACE_PANEL_TESTS
+            {const auto p=ImGui::GetItemRectMin(),q=ImGui::GetItemRectMax();page.more_x=(p.x+q.x)*.5f;page.more_y=(p.y+q.y)*.5f;}
+#endif
+            // ImGui publishes the new content extent at EndChild. Let one
+            // layout frame settle after an append before testing its new end.
+            if(ImGui::GetFrameCount()>appended_frame+1&&ImGui::GetScrollMaxY()>0&&
+               ImGui::GetScrollY()>=ImGui::GetScrollMaxY()-180*s&&!scan.active())
+                load_more_requested=true;
+        } else if(count>50)text_color_str(palette().muted,u8"已显示全部 "+std::to_string(count)+u8" 项");
+#ifdef AGENTTRACE_PANEL_TESTS
+        page.scroll_y=list_scroll_y;page.scroll_max=ImGui::GetScrollMaxY();
+        const auto pos=ImGui::GetWindowPos(),size=ImGui::GetWindowSize();
+        page.list_x=pos.x+size.x*.5f;page.list_y=pos.y+size.y*.5f;
+#endif
+    }
     SearchFilters capture_filters() const {
         SearchFilters filters;
         filters.offset = search_offset;
@@ -752,7 +807,7 @@ struct GuiPanels::Impl {
     }
     void run_search(bool reset_page = true) {
         if (backend == nullptr || scan.active()) return;
-        if (reset_page) search_offset = 0;
+        if (reset_page) {search_offset=0;reset_list_scroll=true;list_scroll_y=0;}
         const auto filters=capture_filters();
         try {
             results = backend->search(filters);
@@ -1194,7 +1249,7 @@ struct GuiPanels::Impl {
                 // Best-effort refresh of the location card; evidence and tag already saved.
             }
         }
-        run_search(false);
+        for(auto& file:results.files)if(file.file_key==file_key)file.tag=tag;
         notify_trace(true, result.message);
     }
 
@@ -1434,9 +1489,10 @@ struct GuiPanels::Impl {
         if (completed.view) {
             auto& view=*completed.view;
             sources=std::move(view.sources);projects=std::move(view.projects);agents=std::move(view.agents);
-            cached_bytes=view.logical_bytes;results=std::move(view.results);
+            cached_bytes=view.logical_bytes;
+            results=std::move(view.results);
+            if(!workspace_refresh(completed.kind)){search_offset=0;reset_list_scroll=true;list_scroll_y=0;}
             selected_project=-1;
-            if(!workspace_refresh(completed.kind))search_offset=0;
             for(std::size_t i=0;i<projects.size();++i)if(projects[i].id==view.project_id)selected_project=static_cast<int>(i);
             // Never leave stale details from a replaced source in the right pane.
             has_turn=false;has_file=false;turn={};file_evidence={};turn_content_buf.clear();
@@ -1601,9 +1657,8 @@ struct GuiPanels::Impl {
 #ifdef AGENTTRACE_PANEL_TESTS
     PageState page;
 #endif
-    bool reset_file_scroll=false;
     void refresh_results(bool reset=true) {
-        run_search(reset);select_first_result();reset_file_scroll=true;
+        run_search(reset);select_first_result();
     }
     void draw_group_row(int index,const std::string& title,std::size_t sessions,std::uintmax_t bytes) {
         const float s=ui_scale(),w=ImGui::GetContentRegionAvail().x,h=38*s;
@@ -1698,18 +1753,16 @@ struct GuiPanels::Impl {
         }
         const auto scope=selected_project>=0?projects[static_cast<std::size_t>(selected_project)].name:selected_agent;
         const auto count=search_view==0?results.sessions.size():search_view==1?results.keyword_hits.size():results.files.size();
-        const bool paged=results.has_more||search_offset;
         const auto head=ImGui::GetCursorScreenPos();const float row=30*s;
-        const float page_w=widgets::step_pair_width("##prev","##next",8*s,s);
+        const bool show_top=list_scroll_y>300*s;
+        const float top_w=show_top?small_button_width(u8"回到顶部")+10*s:0;
         {theme::FontScope small(theme::fonts.small);
          const char* unit=search_view==0?u8" 个会话":search_view==1?u8" 个命中轮次":u8" 个文件";
-         auto caption=paged&&count?u8"第 "+std::to_string(search_offset+1)+"-"+std::to_string(search_offset+count)+u8" 项":std::to_string(count)+unit;
-         if(search_view==2&&paged)caption=std::to_string(count?search_offset+1:0)+"-"+std::to_string(search_offset+count)+
-             " / "+std::to_string(results.total_count)+unit;
+         const auto caption=(results.has_more?u8"已显示 "+std::to_string(count)+" / "+std::to_string(results.total_count):u8"共 "+std::to_string(count))+unit;
          ImGui::GetWindowDrawList()->AddText({head.x+2*s,head.y+(row-ImGui::GetFontSize())*.5f},palette().sub,caption.c_str());
          if(!scope.empty()) {
              const float x=ImGui::CalcTextSize(caption.c_str()).x+14*s;
-             const auto label=fit_text(scope,w-x-(paged?page_w+10*s:0)-42*s)+"##scope_chip";
+             const auto label=fit_text(scope,w-x-top_w-42*s)+"##scope_chip";
              ImGui::SetCursorScreenPos({head.x+x,head.y+3*s});
              ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{8*s,4*s});
              widgets::ButtonOptions chip;chip.kind=Kind::selected;chip.icon=Icon::close;chip.trailing=true;
@@ -1718,17 +1771,12 @@ struct GuiPanels::Impl {
              if(ImGui::IsItemHovered())widgets::tooltip("%s",u8"清除筛选");
              if(clear){selected_agent.clear();selected_project=-1;refresh_results();}
          }}
-        if(paged) {
-            ImGui::SetCursorScreenPos({head.x+w-page_w,head.y});
-            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{8*s,6*s});
+        if(show_top) {
+            ImGui::SetCursorScreenPos({head.x+w-top_w,head.y});
+            if(small_secondary_button(u8"回到顶部"))back_to_top=true;
 #ifdef AGENTTRACE_PANEL_TESTS
-            page.prev_x=head.x+w-.75f*page_w;page.next_x=head.x+w-.25f*page_w;page.button_y=head.y+row*.5f;
+            {const auto p=ImGui::GetItemRectMin(),q=ImGui::GetItemRectMax();page.top_x=(p.x+q.x)*.5f;page.top_y=(p.y+q.y)*.5f;}
 #endif
-            const int step=widgets::step_pair("##prev","##next",search_offset>0,results.has_more,s);
-            ImGui::PopStyleVar();
-            if(step<0)search_offset=search_offset>=50?search_offset-50:0;
-            if(step>0)search_offset+=50;
-            if(step)refresh_results(false);
         }
         ImGui::SetCursorScreenPos({head.x,head.y+row+4*s});
         if(!results.ok){wrapped_str(palette().red,results.error);return;}
@@ -1770,32 +1818,46 @@ struct GuiPanels::Impl {
             if(primary_button(u8"探测本机 Agent"))pending_scan=ScanRequest{ScanKind::probe};
             ImGui::Unindent(8*s);return;
         }
+        prepare_list_scroll();
         ImGui::BeginChild("##timeline_cards",size);ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,ImVec2(8*s,8*s));
-        for(const auto& session:results.sessions) {
+        ImGuiListClipper clip;clip.Begin(int(results.sessions.size()),100*s);
+        while(clip.Step())for(int i=clip.DisplayStart;i<clip.DisplayEnd;++i) {
+            const auto& session=results.sessions[std::size_t(i)];
+#ifdef AGENTTRACE_PANEL_TESTS
+            ++page.rendered_rows;
+#endif
             auto meta=evidence_segments(session.write_success,session.write_failed,0,session.mention_only);
             meta.insert(meta.begin(),{{session.agent_name,palette().sub},{std::to_string(session.turn_count)+u8" 轮",palette().muted}});
             draw_result_card(session.preview_turn_id,session.title,session.preview,meta,
                 agent_color(session.agent_name),session.id==selected_session_id,search_query,session.id,session.timestamp);
         }
-        ImGui::PopStyleVar();ImGui::EndChild();
+        draw_list_footer();ImGui::PopStyleVar();ImGui::EndChild();
     }
     void draw_keyword_table(const ImVec2& size) {
         const float s=ui_scale();
         if(search_query.empty()){draw_empty_hint(u8"输入关键词后回车",u8"支持两个字以上的中文词，或英文单词。");return;}
         if(results.keyword_hits.empty()){draw_empty_hint(u8"没有命中的轮次",u8"换一个关键词，或清除左侧筛选后再试。");return;}
+        prepare_list_scroll();
         ImGui::BeginChild("##keyword_cards",size);ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,ImVec2(8*s,8*s));
-        for(const auto& hit:results.keyword_hits)draw_result_card(hit.turn_id,hit.session_title,hit.snippet,
+        ImGuiListClipper clip;clip.Begin(int(results.keyword_hits.size()),100*s);
+        while(clip.Step())for(int i=clip.DisplayStart;i<clip.DisplayEnd;++i) {
+            const auto& hit=results.keyword_hits[std::size_t(i)];
+#ifdef AGENTTRACE_PANEL_TESTS
+            ++page.rendered_rows;
+#endif
+            draw_result_card(hit.turn_id,hit.session_title,hit.snippet,
             {{hit.agent_name,palette().sub},{u8"第 "+std::to_string(hit.turn_index)+u8" 轮",palette().muted},
              {u8"命中 "+std::to_string(hit.match_count),palette().accent_ink},{hit.project_name,palette().muted}},
             agent_color(hit.agent_name),hit.turn_id==selected_turn_id,search_query,hit.turn_id,hit.timestamp);
-        ImGui::PopStyleVar();ImGui::EndChild();
+        }
+        draw_list_footer();ImGui::PopStyleVar();ImGui::EndChild();
     }
 
     void draw_file_table(const ImVec2& size) {
         const float s=ui_scale();
         if(results.files.empty()){draw_empty_hint(u8"没有匹配的文件",u8"清空关键词，或切换左侧的项目与 Agent。");return;}
         std::size_t picked=results.files.size();
-        if(reset_file_scroll){ImGui::SetNextWindowScroll({0,0});reset_file_scroll=false;}
+        prepare_list_scroll();
         ImGui::BeginChild("##file_rows",size);ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{0,0});
         const float h=82*s,pad=12*s;ImGuiListClipper clip;clip.Begin(int(results.files.size()),h);
         while(clip.Step())for(int i=clip.DisplayStart;i<clip.DisplayEnd;++i) {
@@ -1803,7 +1865,9 @@ struct GuiPanels::Impl {
             const auto p=ImGui::GetCursorScreenPos();const float w=ImGui::GetContentRegionAvail().x;auto* draw=ImGui::GetWindowDrawList();
             ImGui::PushID(i);if(ImGui::InvisibleButton("##file",{w,h},ImGuiButtonFlags_EnableNav))picked=std::size_t(i);ImGui::PopID();
 #ifdef AGENTTRACE_PANEL_TESTS
-            if(!i){page.row_x=p.x+60*s;page.row_y=p.y+h*.5f;}
+            ++page.rendered_rows;
+            if(ImGui::IsItemVisible()){page.row_index=std::size_t(i);page.row_x=p.x+60*s;page.row_y=p.y+h*.5f;}
+            if(i==74){page.item75_x=p.x+60*s;page.item75_y=p.y+h*.5f;}
 #endif
             const bool hover=ImGui::IsItemHovered();
             if(selected||hover)draw->AddRectFilled(p,{p.x+w,p.y+h-s},selected?palette().selected:palette().hover,8*s);
@@ -1824,7 +1888,7 @@ struct GuiPanels::Impl {
             draw->AddLine({p.x,p.y+h-s},{p.x+w,p.y+h-s},palette().border,s);
             if(hover)widgets::tooltip("%s",file.path.c_str());
         }
-        ImGui::PopStyleVar();ImGui::EndChild();
+        draw_list_footer();ImGui::PopStyleVar();ImGui::EndChild();
         if(picked<results.files.size()) {
             const auto key=results.files[picked].file_key,sample=results.files[picked].sample_turn_id;
             has_turn=false;selected_session_id.clear();selected_turn_id.clear();
@@ -2048,13 +2112,27 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{8*s,6*s});
         for(const auto option:{ManualTag::intermediate,ManualTag::final_deliverable}) {
             if(chip_button(manual_tag_label(option),file_evidence.tag==option,tag_color(option)))tag=option;
+#ifdef AGENTTRACE_PANEL_TESTS
+            {const auto p=ImGui::GetItemRectMin(),q=ImGui::GetItemRectMax();
+             if(option==ManualTag::intermediate){page.tag_x=(p.x+q.x)*.5f;page.tag_y=(p.y+q.y)*.5f;}
+             else {page.final_x=(p.x+q.x)*.5f;page.final_y=(p.y+q.y)*.5f;}}
+#endif
             ImGui::SameLine(0,6*s);
         }
-        if(file_evidence.tag!=ManualTag::none){if(chip_button(u8"清除标记",false,palette().sub))tag=ManualTag::none;ImGui::SameLine(0,6*s);}
+        if(file_evidence.tag!=ManualTag::none){
+            if(chip_button(u8"清除标记",false,palette().sub))tag=ManualTag::none;
+#ifdef AGENTTRACE_PANEL_TESTS
+            {const auto p=ImGui::GetItemRectMin(),q=ImGui::GetItemRectMax();page.clear_x=(p.x+q.x)*.5f;page.clear_y=(p.y+q.y)*.5f;}
+#endif
+            ImGui::SameLine(0,6*s);
+        }
         ImGui::PopStyleVar();
         const bool grant=file_evidence.existence==DiskExistence::unknown&&!file_evidence.authorized&&eligible_workspace_path(file_evidence.path);
         ImGui::SetCursorScreenPos({std::max(ImGui::GetCursorScreenPos().x,row.x+width-small_button_width(grant?u8"授权目录":u8"打开位置")),row.y});
         file_location_action(file_evidence.path,file_evidence.existence,file_evidence.authorized);
+#ifdef AGENTTRACE_PANEL_TESTS
+        if(grant){const auto p=ImGui::GetItemRectMin(),q=ImGui::GetItemRectMax();page.grant_x=(p.x+q.x)*.5f;page.grant_y=(p.y+q.y)*.5f;}
+#endif
 
         ImGui::Spacing();
         {theme::FontScope bold(theme::fonts.bold);
@@ -2907,6 +2985,10 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
             return;
         }
         ensure_loaded();
+        load_more_requested=false;
+#ifdef AGENTTRACE_PANEL_TESTS
+        page.rendered_rows=0;page.item75_x=page.item75_y=page.grant_x=page.grant_y=0;
+#endif
         if(auto completed=scan.poll())finish_scan(std::move(*completed));
         const bool busy=scan.active();
         ImGui::BeginDisabled(busy);
@@ -2926,12 +3008,14 @@ const bool held=hover&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
         if(!busy)draw_modals();
         if(!pending_turn.empty()){const auto id=std::move(pending_turn);pending_turn.clear();select_turn(id,true);}
         draw_toast();
+        if(load_more_requested&&!pending_scan)append_results();
         // Transfer exclusive backend access only after all widgets have finished
         // reading this frame. Captures contain owned strings, never ImGui buffers.
         if(pending_scan && !busy) {
             auto request=std::move(*pending_scan);pending_scan.reset();
             auto filters=capture_filters();
             if(workspace_refresh(request.kind)) {
+                request.loaded_count=loaded_count();
                 if(has_turn)request.turn_id=selected_turn_id;
                 if(has_file){request.file_key=selected_file_key;request.file_turn_id=selected_file_turn_id;}
             } else filters.offset=0;
@@ -2949,6 +3033,15 @@ GuiPanels::~GuiPanels() = default;
 #ifdef AGENTTRACE_PANEL_TESTS
 GuiPanels::PageState GuiPanels::page_state() const {
     auto page=impl_->page;page.offset=impl_->search_offset;page.total=impl_->results.total_count;
+    page.loaded=impl_->loaded_count();page.has_more=impl_->results.has_more;
+    if(impl_->search_view==2)for(const auto& row:impl_->results.files)page.keys.push_back(row.file_key);
+    else if(impl_->search_view==1)for(const auto& row:impl_->results.keyword_hits)page.keys.push_back(row.turn_id);
+    else for(const auto& row:impl_->results.sessions)page.keys.push_back(row.id);
+    page.selected_session=impl_->selected_session_id;page.selected_turn=impl_->selected_turn_id;
+    if(!impl_->results.sessions.empty())page.first_session=impl_->results.sessions.front().id;
+    if(!impl_->results.keyword_hits.empty())page.first_hit=impl_->results.keyword_hits.front().turn_id;
+    if(impl_->results.files.size()>74)page.item75=impl_->results.files[74].file_key;
+    if(impl_->has_file)page.tag=impl_->file_evidence.tag;
     if(!impl_->results.files.empty())page.first=impl_->results.files.front().file_key;
     if(impl_->has_file){page.selected=impl_->selected_file_key;page.events=impl_->file_evidence.timeline.size();}
     return page;
@@ -3047,7 +3140,9 @@ bool GuiPanels::show_demo_view(std::string_view name) {
     const auto search=[&](int view,const char* query) {
         ui.search_view=view;ui.search_query=query;ui.refresh_results();
     };
-    if(name=="sessions"||name=="dpi")return true;
+    if(name=="sessions"){search(0,"");return true;}
+    if(name=="synthetic-hits"){search(1,"synthetic");return true;}
+    if(name=="dpi")return true;
     if(name=="empty"){search(0,"zzz-no-match");return true;}
     if(name=="hits"){search(1,"SQLite");return true;}
     if(name=="files"){search(2,"");return true;}

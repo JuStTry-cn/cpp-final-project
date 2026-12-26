@@ -15,6 +15,7 @@ struct ScanRequest {
     std::vector<std::string> ids{}, removed{};
     bool enable_auto=false;
     std::string turn_id{},file_key{},file_turn_id{};
+    std::size_t loaded_count=0;
 };
 struct ScanSnapshot {
     std::size_t current = 1, total = 1, processed = 0, sessions = 0;
@@ -142,7 +143,23 @@ public:
             if (std::none_of(view.projects.begin(),view.projects.end(),[&](const auto& project){return project.id==filters.project_id;}))
                 filters.project_id.clear();
             view.project_id=filters.project_id;
+            filters.offset=0;
             view.results=backend.search(filters);
+            if(workspace_refresh(request.kind)) {
+                // Keep the contiguous loaded range without increasing the path
+                // probe budget of an individual SQL page request.
+                auto count=[&](){return filters.files_page?view.results.files.size():
+                    filters.query.empty()?view.results.sessions.size():view.results.keyword_hits.size();};
+                while(view.results.ok&&view.results.has_more&&count()<request.loaded_count&&!closing_) {
+                    filters.offset=count();auto next=backend.search(filters);
+                    if(!next.ok){view.results.ok=false;view.results.error=next.error;break;}
+                    const auto before=count();
+                    if(filters.files_page)view.results.files.insert(view.results.files.end(),std::make_move_iterator(next.files.begin()),std::make_move_iterator(next.files.end()));
+                    else if(filters.query.empty())view.results.sessions.insert(view.results.sessions.end(),std::make_move_iterator(next.sessions.begin()),std::make_move_iterator(next.sessions.end()));
+                    else view.results.keyword_hits.insert(view.results.keyword_hits.end(),std::make_move_iterator(next.keyword_hits.begin()),std::make_move_iterator(next.keyword_hits.end()));
+                    view.results.has_more=next.has_more&&count()>before;view.results.total_count=next.total_count;
+                }
+            }
             if(!closing_&&!request.turn_id.empty())view.turn=backend.load_turn(request.turn_id);
             if(!closing_&&!request.file_key.empty())view.evidence=backend.load_file_evidence(request.file_key,request.file_turn_id);
             output.view=std::move(view);

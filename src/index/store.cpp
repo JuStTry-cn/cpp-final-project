@@ -166,40 +166,66 @@ std::string readonly_uri(const fs::path& path) {
     }
     return result+"?mode=ro&immutable=1";
 }
-std::string schema_problem(sqlite3* db,const std::string& current,const std::string& legacy) {
+std::string schema_problem(sqlite3* db,const std::string& current,const std::string& legacy,
+                           std::uintmax_t actual_size,bool& matched_legacy_schema) {
     {Stmt version(db,"PRAGMA user_version");version.next();if(version.number(0)!=2)return "INDEX_SCHEMA_VERSION_MISMATCH";}
     const auto signature=schema_signature(db);if(signature!=current&&signature!=legacy)return "INDEX_SCHEMA_MISMATCH";
-    Stmt integrity(db,"PRAGMA quick_check");
-    return integrity.next()&&integrity.text(0)=="ok"?"":"INDEX_INTEGRITY_FAILED";
+    matched_legacy_schema=signature==legacy;
+    // Touch only core B-tree roots on large archives. Full integrity checks walk
+    // every database page and must never run on the synchronous startup path.
+    for(const auto* probe:{"SELECT 1 FROM sessions LIMIT 1","SELECT 1 FROM files LIMIT 1",
+                          "SELECT 1 FROM turns LIMIT 1","SELECT 1 FROM checkpoints LIMIT 1"}) {
+        Stmt readable(db,probe);(void)readable.next();
+    }
+    if(actual_size<=4*1024*1024) {
+        Stmt integrity(db,"PRAGMA quick_check(1)");
+        if(!integrity.next()||integrity.text(0)!="ok")return "INDEX_INTEGRITY_FAILED";
+    }
+    return {};
 }
-void validate_database_once(const fs::path& path,ProtectedRoots& roots) {
+bool validate_database_once(const fs::path& path,ProtectedRoots& roots) {
     sqlite3 *readonly=nullptr,*expected=nullptr;
     try {
         // The header alone identifies our file. SQLite itself refuses to read even
         // this much when an interrupted checkpoint wrote page 1 but not the rest.
+        std::uint64_t page_size=0,header_pages=0;
         {
             std::string header(100,'\0');std::ifstream input(path,std::ios::binary);
             if(!input.read(header.data(),std::streamsize(header.size()))||header.compare(0,16,std::string("SQLite format 3\0",16))!=0)throw std::runtime_error("INDEX_NOT_AGENTTRACE");
             std::uint32_t id=0;for(int k=68;k<72;++k)id=id<<8|static_cast<unsigned char>(header[std::size_t(k)]);
             if(id!=std::uint32_t(agenttrace_application_id))throw std::runtime_error("INDEX_APPLICATION_ID_MISMATCH");
+            page_size=static_cast<unsigned char>(header[16])*256u+static_cast<unsigned char>(header[17]);
+            if(page_size==1)page_size=65536;
+            if(page_size<512||page_size>65536||(page_size&(page_size-1)))throw std::runtime_error("INDEX_PAGE_SIZE_INVALID");
+            for(int k=28;k<32;++k)header_pages=header_pages<<8|static_cast<unsigned char>(header[std::size_t(k)]);
         }
-        if(sqlite3_open(":memory:",&expected)!=SQLITE_OK)throw std::runtime_error("SCHEMA_VALIDATION_FAILED");
-        sql(expected,schema_sql);
-        const auto current_schema=schema_signature(expected);
-        sql(expected,"DROP INDEX events_turn; DROP INDEX evidence_turn; DROP INDEX evidence_event; DROP INDEX session_files_key;");
-        const auto legacy_schema=schema_signature(expected);
         const auto wal=fs::u8path(path.u8string()+"-wal"),shm=fs::u8path(path.u8string()+"-shm");
         // During a checkpoint, or after one was interrupted, the main file alone is
         // torn. Only a connection that reads the WAL sees the committed state.
         // Without a WAL, immutable probing guarantees that no sidecar is created.
         const bool pending=fs::exists(fs::symlink_status(wal))&&fs::file_size(wal)>0;
         if(pending&&!fs::exists(fs::symlink_status(shm)))throw std::runtime_error("INDEX_PENDING_WAL_REQUIRES_CHECKPOINT");
+        const auto actual_size=fs::file_size(path);
+        if(!pending&&(actual_size<page_size||actual_size%page_size||actual_size<header_pages*page_size))
+            throw std::runtime_error("INDEX_FILE_TRUNCATED");
+        if(sqlite3_open(":memory:",&expected)!=SQLITE_OK)throw std::runtime_error("SCHEMA_VALIDATION_FAILED");
+        sql(expected,schema_sql);
+        const auto current_schema=schema_signature(expected);
+        sql(expected,"DROP INDEX events_turn; DROP INDEX evidence_turn; DROP INDEX evidence_event; DROP INDEX session_files_key;");
+        const auto legacy_schema=schema_signature(expected);
         auto uri=readonly_uri(path);if(pending)uri.erase(uri.find("&immutable=1"));
         if(sqlite3_open_v2(uri.c_str(),&readonly,SQLITE_OPEN_READONLY|SQLITE_OPEN_URI,nullptr)!=SQLITE_OK)throw std::runtime_error("INDEX_READONLY_OPEN_FAILED");
         sqlite3_busy_timeout(readonly,5000);
         sql(readonly,"BEGIN;");
         {Stmt id(readonly,"PRAGMA application_id");id.next();if(id.number(0)!=agenttrace_application_id)throw std::runtime_error("INDEX_WAL_APPLICATION_ID_MISMATCH");}
-        if(const auto problem=schema_problem(readonly,current_schema,legacy_schema);!problem.empty())throw std::runtime_error(problem);
+        if(!pending) {
+            Stmt count(readonly,"PRAGMA page_count"),size(readonly,"PRAGMA page_size");
+            count.next();size.next();
+            if(size.number(0)!=page_size||count.number(0)>actual_size/page_size)
+                throw std::runtime_error("INDEX_FILE_TRUNCATED");
+        }
+        bool matched_legacy_schema=false;
+        if(const auto problem=schema_problem(readonly,current_schema,legacy_schema,actual_size,matched_legacy_schema);!problem.empty())throw std::runtime_error(problem);
         auto found=roots;
         {Stmt source(readonly,"SELECT DISTINCT root FROM sources");while(source.next())found.source_roots.push_back(fs::u8path(source.text(0)));}
         {Stmt saved(readonly,"SELECT kind,root FROM safety_roots");while(saved.next()) {
@@ -208,15 +234,16 @@ void validate_database_once(const fs::path& path,ProtectedRoots& roots) {
         }}
         validate_state_path(path,found);sql(readonly,"COMMIT;");
         sqlite3_close(readonly);readonly=nullptr;sqlite3_close(expected);expected=nullptr;roots=std::move(found);
+        return matched_legacy_schema;
     } catch(...) {if(readonly)sqlite3_close(readonly);if(expected)sqlite3_close(expected);throw;}
 }
-void validate_existing_database(const fs::path& path,ProtectedRoots& roots) {
+bool validate_existing_database(const fs::path& path,ProtectedRoots& roots) {
     // Another process may start or finish a checkpoint between the WAL test and
     // the reads, so a failure only counts once it repeats without a live WAL.
     const auto wal=fs::u8path(path.u8string()+"-wal");
     for(int attempt=0;;++attempt) {
         std::error_code ec;const bool before=fs::exists(fs::symlink_status(wal,ec));
-        try {validate_database_once(path,roots);return;}
+        try {return validate_database_once(path,roots);}
         catch(...) {
             if(attempt==2||(!before&&!fs::exists(fs::symlink_status(wal,ec))))throw std::runtime_error("INDEX_NOT_VALID_AGENTTRACE_V2");
         }
@@ -238,11 +265,12 @@ void exclusive_database(const fs::path& path) {
 Store::Store(const fs::path& requested,const ProtectedRoots& roots):impl_(std::make_unique<Impl>()) {
     impl_->path=requested.empty()?default_data_directory()/"index.sqlite3":requested;
     ProtectedRoots effective_roots=roots;impl_->roots=roots;const bool memory=impl_->path==fs::path(":memory:");
+    bool exists=false,needs_schema_upgrade=false;
     if(!memory) {
         impl_->path=fs::absolute(impl_->path).lexically_normal();
         validate_state_path(impl_->path,roots);
-        const bool exists=fs::exists(fs::symlink_status(impl_->path));
-        if(exists){validate_existing_database(impl_->path,effective_roots);validate_state_path(impl_->path,effective_roots);impl_->roots=effective_roots;}
+        exists=fs::exists(fs::symlink_status(impl_->path));
+        if(exists){needs_schema_upgrade=validate_existing_database(impl_->path,effective_roots);validate_state_path(impl_->path,effective_roots);impl_->roots=effective_roots;}
         else {
             for(const auto* suffix:{"-wal","-shm","-journal"})if(fs::exists(fs::symlink_status(fs::u8path(impl_->path.u8string()+suffix))))throw std::runtime_error("INDEX_ORPHAN_SIDECAR_REFUSED");
             fs::create_directories(impl_->path.parent_path());validate_no_links(impl_->path.parent_path());exclusive_database(impl_->path);
@@ -261,13 +289,21 @@ Store::Store(const fs::path& requested,const ProtectedRoots& roots):impl_(std::m
         throw std::runtime_error("INDEX_QUERY_FUNCTION_FAILED");
     sqlite3_busy_timeout(impl_->db,5000);
     sql(impl_->db,"PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;");
-    sql(impl_->db,"BEGIN IMMEDIATE;");
-    try {sql(impl_->db,schema_sql);sql(impl_->db,"COMMIT;");}catch(...){sql(impl_->db,"ROLLBACK;");throw;}
+    if(memory||!exists||needs_schema_upgrade) {
+        sql(impl_->db,"BEGIN IMMEDIATE;");
+        try {sql(impl_->db,schema_sql);sql(impl_->db,"COMMIT;");}catch(...){sql(impl_->db,"ROLLBACK;");throw;}
+    }
     sql(impl_->db,"PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-32768; PRAGMA temp_store=MEMORY;");
-    if(!memory)sql(impl_->db,"PRAGMA wal_checkpoint(TRUNCATE);");
-    Stmt root(impl_->db,"INSERT OR IGNORE INTO safety_roots VALUES (?,?)");
+    if(!memory) {
+        const auto wal=fs::u8path(impl_->path.u8string()+"-wal");
+        std::error_code ec;
+        if(needs_schema_upgrade||(fs::exists(wal,ec)&&fs::file_size(wal,ec)>0&&!ec)) {
+            const auto rc=sqlite3_wal_checkpoint_v2(impl_->db,nullptr,SQLITE_CHECKPOINT_PASSIVE,nullptr,nullptr);
+            if(rc!=SQLITE_OK&&rc!=SQLITE_BUSY&&rc!=SQLITE_LOCKED)throw std::runtime_error(sqlite3_errmsg(impl_->db));
+        }
+    }
     for(const auto& entry:std::vector<std::pair<std::string,const std::vector<fs::path>*>>{{"workspace",&roots.workspace_roots},{"rule",&roots.rule_roots},{"state",&impl_->roots.state_roots}})
-        for(const auto& path:*entry.second){root.values(entry.first,fs::absolute(path).lexically_normal().u8string());root.run();root.reset();}
+        for(const auto& path:*entry.second)register_root(entry.first,fs::absolute(path).lexically_normal(),{});
     for(const auto& path:roots.source_roots)register_authorized_source_root(path);
 }
 ProtectedRoots Store::inspect_protected_roots(const fs::path& path,ProtectedRoots roots) {
@@ -1075,7 +1111,8 @@ ImportReport Store::write_source(ImportBatch& b,const std::atomic<bool>* stop_fl
     check_scan_stop(stop_flag);
     report.sessions=b.sessions.size();report.turns=b.turns.size();report.events=b.events.size();report.files=b.files.size();report.evidence=b.evidence.size();return report;
 }
-std::vector<SearchHit> Store::search(const SearchQuery& input)const {
+std::vector<SearchHit> Store::search(const SearchQuery& input,std::size_t* total_count)const {
+    if(total_count)*total_count=0;
     if(input.text.empty()||input.limit==0)return {};
     const auto normalized=normalize_search_text(input.text);auto terms=tokenize(input.text);
     const auto agent_group=canonical_agent(input.agent_name);
@@ -1116,6 +1153,7 @@ FROM turns t JOIN sessions s ON s.id=t.session_id JOIN sources src ON src.id=s.s
             }
         }row.reset();
     }
+    if(total_count)*total_count=hits.size();
     std::sort(hits.begin(),hits.end(),newer_hit);
     if(input.offset>=hits.size())return {};
     hits.erase(hits.begin(),hits.begin()+static_cast<std::ptrdiff_t>(input.offset));

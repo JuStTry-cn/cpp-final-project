@@ -280,7 +280,7 @@ struct SearchResults {
     std::vector<FileProvenanceSummary> files;
     std::string notice;
     bool has_more = false;
-    std::size_t total_count = 0; // Exact matching file count before LIMIT/OFFSET.
+    std::size_t total_count = 0; // Exact active-view count before LIMIT/OFFSET.
 };
 
 struct CandidateArtifact {
@@ -780,16 +780,20 @@ public:
             }
             results.files.push_back(make_file_summary(file));
         }
-        results.total_count=results.files.size();
-        if(filters.files_page) {
-            const auto begin=std::min(filters.offset,results.files.size());
-            results.files.erase(results.files.begin(),results.files.begin()+static_cast<std::ptrdiff_t>(begin));
-            results.has_more=results.files.size()>filters.limit;
-            if(results.has_more)results.files.resize(filters.limit);
-        }
         const auto newer = [](const auto& a, const auto& b) { return a.timestamp > b.timestamp; };
         std::stable_sort(results.sessions.begin(), results.sessions.end(), newer);
         std::stable_sort(results.keyword_hits.begin(), results.keyword_hits.end(), newer);
+        const auto page=[&](auto& rows) {
+            results.total_count=rows.size();
+            const auto begin=std::min(filters.offset,rows.size());
+            rows.erase(rows.begin(),rows.begin()+static_cast<std::ptrdiff_t>(begin));
+            results.has_more=rows.size()>filters.limit;
+            if(results.has_more)rows.resize(filters.limit);
+        };
+        if(filters.files_page){page(results.files);results.sessions.clear();results.keyword_hits.clear();}
+        else if(has_query)page(results.keyword_hits);
+        else page(results.sessions);
+        if(!filters.include_files&&!filters.files_page)results.files.clear();
 
         if (has_query) {
             results.notice = u8"关键词「" + filters.query + u8"」命中 " +

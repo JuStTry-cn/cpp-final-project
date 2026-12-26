@@ -32,10 +32,16 @@ public:
     bool show_demo_view(std::string_view name); // --smoke --demo only, before the first draw()
 #ifdef AGENTTRACE_PANEL_TESTS
     struct PageState {
-        float prev_x=0,next_x=0,button_y=0,row_x=0,row_y=0;
+        float row_x=0,row_y=0,more_x=0,more_y=0,top_x=0,top_y=0,grant_x=0,grant_y=0;
+        float final_x=0,final_y=0,clear_x=0,clear_y=0;
         float discard_x=0,discard_y=0,confirm_x=0,confirm_y=0;
         std::size_t offset=0,total=0,events=0;
-        std::string first,selected;
+        std::string first,selected,selected_session,selected_turn,first_session,first_hit,item75;
+        std::size_t loaded=0,rendered_rows=0,row_index=0;
+        float scroll_y=0,scroll_max=0,list_x=0,list_y=0,item75_x=0,item75_y=0,tag_x=0,tag_y=0;
+        bool has_more=false;
+        ManualTag tag=ManualTag::none;
+        std::vector<std::string> keys;
     };
     PageState page_state() const;
 #endif

@@ -115,7 +115,7 @@ public:
     SessionSnapshot read_export_snapshot(std::string_view session_id, std::string_view turn_id = {}) const;
     ProtectedRoots protected_roots() const;
     std::vector<UserTag> tags(std::string_view file_key = {}) const;
-    std::vector<SearchHit> search(const SearchQuery& query) const;
+    std::vector<SearchHit> search(const SearchQuery& query, std::size_t* total_count = nullptr) const;
     StoreStats stats() const;
 private:
     std::vector<FileRecord> indexed_files(std::string_view session_id, std::string_view key) const;

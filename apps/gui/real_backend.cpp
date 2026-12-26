@@ -732,19 +732,20 @@ SearchResults RealGuiBackend::search(const SearchFilters& filters) {
             agenttrace::SearchQuery query; query.text = filters.query; query.project_id = filters.project_id; query.agent_name=filters.agent_name;
             query.limit = filters.limit + 1; query.offset = filters.offset;
             std::vector<SearchHit> hits;
-            if (all) hits = impl_->store->search(query);
+            if (all) hits = impl_->store->search(query,&out.total_count);
             else {
                 query.offset = 0; query.limit = filters.offset + filters.limit + 1;
                 for (const auto& kind : AdapterRegistry::instance().kinds()) {
                     if (!filters.allow[agent_source_index(source_kind(kind))]) continue;
-                    query.source = kind; auto page = impl_->store->search(query);
+                    query.source = kind; std::size_t count=0; auto page = impl_->store->search(query,&count);
+                    out.total_count+=count;
                     hits.insert(hits.end(), page.begin(), page.end());
                 }
                 std::sort(hits.begin(), hits.end(), agenttrace::newer_hit);
                 if (filters.offset >= hits.size()) hits.clear();
                 else hits.erase(hits.begin(), hits.begin() + static_cast<std::ptrdiff_t>(filters.offset));
             }
-            out.has_more = hits.size() > filters.limit;
+            out.has_more = filters.offset+std::min(hits.size(),filters.limit)<out.total_count;
             if (hits.size() > filters.limit) hits.resize(filters.limit);
             std::map<std::string,std::string> titles;
             for (const auto& hit : hits) {
@@ -770,6 +771,7 @@ SearchResults RealGuiBackend::search(const SearchFilters& filters) {
                 listed.emplace_back(latest==snapshot.last_activity.end()?0:latest->second.time,&s);
             }
             std::stable_sort(listed.begin(),listed.end(),[](const auto& a,const auto& b){return a.first>b.first;});
+            out.total_count=listed.size();
             for (std::size_t i=filters.offset;i<listed.size();++i) {
                 if (out.sessions.size()>=filters.limit) { out.has_more=true; break; }
                 const auto& s=*listed[i].second;
@@ -788,7 +790,7 @@ SearchResults RealGuiBackend::search(const SearchFilters& filters) {
                 request.source_kinds.emplace(kinds.begin(),kinds.end());
             }
             const auto page=impl_->store->list_files_page(request);
-            out.total_count=page.total_count;
+            if(filters.files_page)out.total_count=page.total_count;
             if(filters.files_page)out.has_more=request.offset+page.rows.size()<page.total_count;
             for(const auto& item:page.rows) {
                 const auto& file=item.file;
