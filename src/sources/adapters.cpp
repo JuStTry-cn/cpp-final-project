@@ -35,14 +35,14 @@ using J = nlohmann::json;
 constexpr std::size_t max_document_bytes=16*1024*1024, max_json_depth=64, max_json_nodes=200000;
 constexpr std::size_t max_document_string_bytes=1024*1024, max_metadata_bytes=4096;
 constexpr std::size_t max_jsonl_record_bytes=4*1024*1024;
-constexpr std::size_t max_source_events=200000, max_source_decoded_bytes=64*1024*1024;
-constexpr std::size_t max_zstd_decompressed_bytes=max_source_decoded_bytes;
+constexpr std::size_t max_source_events=200000, max_source_decoded_bytes=256*1024*1024;
+constexpr std::size_t max_zstd_decompressed_bytes=64*1024*1024;
 class ParseLimit:public std::runtime_error {public:using std::runtime_error::runtime_error;};
 class SourceLimit final:public ParseLimit {public:using ParseLimit::ParseLimit;};
 struct ParseBudget {
-    std::size_t events=0, decoded=0;
+    std::size_t events=0, decoded=0, limit=max_source_decoded_bytes;
     void account(std::size_t bytes) {
-        if(bytes>max_source_decoded_bytes-decoded)throw SourceLimit("SOURCE_DECODED_BUDGET_EXCEEDED");
+        if(decoded>limit||bytes>limit-decoded)throw SourceLimit("SOURCE_DECODED_BUDGET_EXCEEDED");
         decoded+=bytes;
     }
     void event() {
@@ -53,7 +53,7 @@ struct ParseBudget {
 bool metadata_key(std::string_view key) {
     for(const auto* name:{"cwd","workingDirectory","sessionId","session_id","title","aiTitle","customTitle",
         "branch","gitBranch","agent","provider","project_path","project","id","call_id","tool_call_id","tool_use_id","name","tool_name",
-        "timestamp","time","created_at","createdAt"})
+        "timestamp","time","created_at","createdAt","callId","toolCallId"})
         if(key==name)return true;
     return false;
 }
@@ -160,9 +160,9 @@ bool resume_budget(const ReadOnlyFile& file,const StreamCheckpoint& cp,ParseBudg
         const auto result=std::from_chars(value.data()+begin,value.data()+end,target);
         return result.ec==std::errc()&&result.ptr==value.data()+end;
     };
-    ParseBudget restored;
+    ParseBudget restored;restored.limit=budget.limit;
     if(!parse(prefix.size(),first,restored.events)||!parse(first+1,second,restored.decoded)||
-       restored.events>max_source_events||restored.decoded>max_source_decoded_bytes||budget_fingerprint(file,cp.committed_offset,restored)!=value)return false;
+       restored.events>max_source_events||restored.decoded>restored.limit||budget_fingerprint(file,cp.committed_offset,restored)!=value)return false;
     budget=restored;return true;
 }
 std::string text_content(const J& v) {
@@ -171,7 +171,7 @@ std::string text_content(const J& v) {
         std::string out;
         for(const auto& x:v) {
             const auto type=str(x,"type");
-            if(type=="tool_use" || type=="tool_result" || type=="thinking" || type=="redacted_thinking") continue;
+            if(type=="tool_use" || type=="tool_result" || type=="thinking" || type=="redacted_thinking" || type=="reasoning" || type=="tool-call") continue;
             // CodeBuddy and Responses both use input_text/output_text blocks.
             auto s=x.is_string()?x.get<std::string>():str(x,"text",str(x,"value",str(x,"content",(type=="input_text"||type=="output_text")?str(x,type.c_str()):"")));
             if(!s.empty()) { if(!out.empty()) out+='\n'; out+=s; }
@@ -185,12 +185,12 @@ std::string tool_output(const J& value){return value.is_object()?value.dump():te
 std::string explicit_status(const J& value) {
     // "completed" only says the call ended, so any failure field outranks it.
     const auto is=[&](const char* key,bool wanted){return value.contains(key)&&value[key].is_boolean()&&value[key].get<bool>()==wanted;};
-    if(is("is_error",true)||is("success",false)||is("ok",false))return "error";
+    if(is("is_error",true)||is("isError",true)||is("success",false)||is("ok",false))return "error";
     for(const auto* key:{"exit_code","exitCode"})if(value.contains(key)&&value[key].is_number_integer()&&value[key].get<int>()!=0)return "error";
     if(value.contains("error")&&!value["error"].is_null()&&value["error"]!=false&&value["error"]!="")return "error";
     auto status=str(value,"status");if(!status.empty())return status;
     for(const auto* key:{"exit_code","exitCode"})if(value.contains(key)&&value[key].is_number_integer())return "success";
-    return is("is_error",false)||is("success",true)||is("ok",true)?"success":"";
+    return is("is_error",false)||is("isError",false)||is("success",true)||is("ok",true)?"success":"";
 }
 std::string timestamp(const J& j) {
     for(const auto* key:{"timestamp","time","created_at","createdAt"})if(j.contains(key)) {
@@ -210,6 +210,14 @@ std::string timestamp(const J& j) {
     }
     return {};
 }
+std::size_t retained_bytes(const SessionRecord& s) {
+    return s.id.size()+s.source_id.size()+s.project_id.size()+s.native_id.size()+s.branch.size()+s.title.size()+
+        s.agent.size()+s.source_path.size()+s.cwd.size();
+}
+std::size_t retained_bytes(const EventRecord& e) {
+    return e.id.size()+e.session_id.size()+e.turn_id.size()+e.branch.size()+e.role.size()+e.timestamp.size()+e.call_id.size()+
+        e.tool_name.size()+e.status.size()+e.text.size()+e.arguments.size()+e.source_path.size()+e.json_pointer.size()+e.cwd.size();
+}
 struct Parser {
     ImportBatch& b;
     fs::path file;
@@ -220,11 +228,19 @@ struct Parser {
     std::set<std::string> project_ids, prior_project_ids;
     struct PendingXml { std::string tool, path, call_id; };
     std::vector<PendingXml> xml_calls;
+    std::map<std::string,std::size_t> dsh_calls;
+    std::vector<std::pair<std::size_t,EventRecord>> saved_calls;
+    std::vector<std::string> added_calls;
     std::deque<std::string> planner_calls;
     // All emissions from one JSONL row share a single session. Snapshot its
     // pre-existing value on first write, not the entire session table per row.
     std::optional<SessionRecord> saved_session;
     Parser(ImportBatch& batch,fs::path p,const ReadOptions& opts):b(batch),file(std::move(p)),o(opts) {
+        budget.limit=std::min(o.max_source_decoded_bytes,max_source_decoded_bytes);
+        // Whole-document DOMs retain the original amplification protection.
+        if(b.source.kind=="generic_json"||b.source.kind=="cline_task"||b.source.kind=="dsh_session"||
+           b.source.kind=="workbuddy_history"||b.source.kind=="copilot_export")
+            budget.limit=std::min(budget.limit,std::size_t{64*1024*1024});
         current.native_id=file.parent_path().filename().u8string();current.cwd=file.parent_path().u8string();
         if(file.parent_path().filename()=="logs"&&file.parent_path().parent_path().filename()==".system_generated") {
             const auto conversation=file.parent_path().parent_path().parent_path();
@@ -245,6 +261,12 @@ struct Parser {
         session_indices.clear();project_ids.clear();
         for(std::size_t i=0;i<b.sessions.size();++i)session_indices[b.sessions[i].id]=i;
         for(const auto& p:b.projects)project_ids.insert(p.id);
+        dsh_calls.clear();
+        for(std::size_t i=0;i<b.events.size();++i) {
+            const auto& e=b.events[i];
+            if(e.role=="tool_call"&&(e.status=="dsh:call"||e.status=="dsh:fallback")&&!e.call_id.empty())
+                dsh_calls[e.session_id+"\n"+e.call_id]=i;
+        }
     }
     SessionRecord& session(const J& meta) {
         const auto native=context_string(meta,"session_id",context_string(meta,"sessionId",current.native_id));
@@ -263,10 +285,11 @@ struct Parser {
             // Resuming restores a cumulative source budget. Count a session and
             // its project once, not once per append to the same stream.
             if(std::none_of(o.prior_sessions.begin(),o.prior_sessions.end(),[&](const auto& prior){return prior.id==sid;}))
-                budget.account(next.native_id.size()+next.branch.size()+next.agent.size()+next.title.size()+next.cwd.size());
+                budget.account(retained_bytes(next));
             session_indices[sid]=b.sessions.size();b.sessions.push_back(std::move(next));found=session_indices.find(sid);
         }
         auto& next=b.sessions[found->second];
+        const auto previous_bytes=retained_bytes(next);
         if(!saved_session&&(b.source.kind=="cli_jsonl"||b.source.kind=="desktop_session"))saved_session=next;
         next.agent=b.source.agent==b.source.kind?context_string(meta,"agent",context_string(meta,"provider",next.agent.empty()?b.source.agent:next.agent)):b.source.agent;
         next.title=context_string(meta,"title",context_string(meta,"aiTitle",next.title));
@@ -274,25 +297,108 @@ struct Parser {
         if(next.cwd.empty())next.cwd=file.parent_path().u8string();
         next.project_id=stable_id("project",next.cwd);
         if(project_ids.insert(next.project_id).second){
-            if(!prior_project_ids.count(next.project_id))budget.account(next.cwd.size());
-            b.projects.push_back({next.project_id,fs::u8path(next.cwd).filename().u8string(),next.cwd});}
+            const auto name=fs::u8path(next.cwd).filename().u8string();
+            if(!prior_project_ids.count(next.project_id))budget.account(next.project_id.size()+name.size()+next.cwd.size());
+            b.projects.push_back({next.project_id,name,next.cwd});}
+        const auto next_bytes=retained_bytes(next);
+        if(next_bytes>=previous_bytes)budget.account(next_bytes-previous_bytes);else budget.decoded-=previous_bytes-next_bytes;
         current=next;return next;
     }
     void emit(const J& meta,std::uint64_t offset,const std::string& pointer,std::string role,
               std::string text={},std::string call={},std::string tool={},std::string arguments={},std::string status={}) {
         budget.event();
         auto& s=session(meta);
-        // Charge repeated context copies as well as input decoding. A short
-        // message cannot amplify a 4 KiB cwd into an unbounded event vector.
-        budget.account(text.size()+call.size()+tool.size()+arguments.size()+status.size()+role.size()+s.cwd.size()+s.branch.size()+pointer.size());
+        // Include every retained string, including generated IDs and repeated
+        // context. The temporary line DOM has its own bounded lifetime.
         EventRecord e;
         e.session_id=s.id; e.branch=s.branch; e.role=std::move(role); e.text=std::move(text);
         e.call_id=std::move(call); e.tool_name=std::move(tool); e.arguments=std::move(arguments); e.status=std::move(status);
         e.cwd=s.cwd; e.timestamp=timestamp(meta); e.source_path=file.u8string(); e.source_offset=offset; e.json_pointer=pointer;
-        budget.account(e.timestamp.size());
         e.id=stable_id("event",s.id+"\n"+e.source_path+"\n"+std::to_string(offset)+"\n"+pointer+"\n"+e.role+"\n"+e.call_id);
         e.indexable= !((e.role=="tool" || e.role=="tool_call") && e.text.size()+e.arguments.size()>o.max_tool_index_bytes);
+        budget.account(retained_bytes(e));
         b.events.push_back(std::move(e));
+    }
+    void dsh_call(const J& meta,std::uint64_t offset,const std::string& pointer,const J& call,bool fallback) {
+        const auto id=context_string(call,"callId",context_string(call,"id"));
+        const auto sid=stable_id("session",b.source.id+"\n"+current.native_id+"\n"+current.branch);
+        const auto key=sid+"\n"+id;const auto found=dsh_calls.find(key);
+        if(!id.empty()&&found!=dsh_calls.end()) {
+            auto& prior=b.events.at(found->second);
+            if(fallback||prior.status!="dsh:fallback")return;
+            saved_calls.emplace_back(found->second,prior);
+            budget.decoded-=retained_bytes(prior);--budget.events;
+            emit(meta,offset,pointer,"tool_call",{},id,context_string(call,"name"),str(call,"arguments"),"dsh:call");
+            b.events[found->second]=std::move(b.events.back());b.events.pop_back();
+            return;
+        }
+        emit(meta,offset,pointer,"tool_call",{},id,context_string(call,"name"),str(call,"arguments"),fallback?"dsh:fallback":"dsh:call");
+        if(!id.empty()){dsh_calls[key]=b.events.size()-1;added_calls.push_back(key);}
+    }
+    bool dsh_v4(const J& row,std::uint64_t offset,const std::string& type) {
+        if(type=="session"&&row.value("version",0)==4) {
+            b.source.agent="DeepSeek Harness";
+            current.native_id=context_string(row,"id",current.native_id);
+            current.cwd=context_string(row,"cwd",current.cwd);return true;
+        }
+        if(b.source.agent!="DeepSeek Harness")return false;
+        const auto& data=row.contains("data")?row["data"]:J::object();
+        if(type=="session/title") {
+            current.title=context_string(data,"title",current.title);
+            const auto sid=stable_id("session",b.source.id+"\n"+current.native_id+"\n"+current.branch);
+            if(session_indices.count(sid))session({{"title",current.title}});
+            return true;
+        }
+        if(type=="user/message") {
+            if(!data.is_object())return true;
+            const auto source=data.find("source");
+            if(source!=data.end()&&(!source->is_object()||context_string(*source,"kind")!="user"))return true;
+            if((data.contains("injected")&&data["injected"]==true)||(data.contains("isInjected")&&data["isInjected"]==true)||
+               (row.contains("injected")&&row["injected"]==true))return true;
+            const auto text=text_content(data.value("content",J()));
+            if(source==data.end()&&!text.empty()&&clean_display_text(text,true).empty())return true;
+            emit(row,offset,"/data/content","user",text);return true;
+        }
+        if(type=="assistant/message") {
+            const auto message=data.value("message",J::object());const auto content=message.value("content",J());
+            auto text=text_content(content);
+            if(!text.empty())emit(row,offset,"/data/message/content","assistant",std::move(text));
+            if(content.is_array())for(std::size_t i=0;i<content.size();++i)
+                if(str(content[i],"type")=="tool-call")dsh_call(row,offset,"/data/message/content/"+std::to_string(i),content[i],true);
+            return true;
+        }
+        if(type=="tool/call") {dsh_call(row,offset,"/data",data,false);return true;}
+        if(type=="tool/result") {
+            const auto message=data.value("message",J::object()),meta=data.value("meta",J::object());
+            current.cwd=context_string(meta,"cwd",current.cwd);
+            const auto call=context_string(message,"toolCallId",context_string(message.value("source",J::object()),"callId"));
+            const bool error=(data.contains("error")&&!data["error"].is_null())||
+                (message.contains("isError")&&message["isError"]==true);
+            const auto status=error?"error":(message.contains("isError")&&message["isError"]==false?"dsh:ok":"dsh:unknown");
+            J paths=J::object();
+            for(const auto* key:{"path","operation"})if(meta.contains(key))paths[key]=context_string(meta,key);
+            if(meta.contains("diffs")&&meta["diffs"].is_array())for(const auto& diff:meta["diffs"])
+                if(diff.is_object()&&diff.contains("path"))paths["diffs"].push_back({{"path",context_string(diff,"path")}});
+            auto event_meta=row;event_meta["cwd"]=current.cwd;
+            emit(event_meta,offset,"/data/message","tool",text_content(message.value("content",J())),call,{},paths.empty()?"":paths.dump(),status);
+            return true;
+        }
+        if(type=="deliverables/presented") {
+            const auto files=data.find("files");
+            if(files!=data.end()&&files->is_array())for(std::size_t i=0;i<files->size();++i) {
+                const auto path=context_string((*files)[i],"path");
+                if(!path.empty())emit(row,offset,"/data/files/"+std::to_string(i)+"/path","attachment",path,
+                    context_string(data,"callId"),{},{},"dsh:presented");
+            }
+            return true;
+        }
+        // Harness control and runtime events have no conversational role.
+        for(const auto* ignored:{"session-log-deepseek/delivery-accepted","step/start","step/end","turn/start","turn/end",
+            "job/registered","job/settled","agent/inbox/spliced","workspace/changes","session/end-seed","request/header",
+            "request/context","session/title-llm-request","web/deepseek-search-llm-request","permission/preset","sandbox/mode",
+            "approval/policy","approval/asked","approval/decided","model/selection","command/run","command/done","todo/write","system/message"})
+            if(type==ignored)return true;
+        return false;
     }
     // Antigravity has no native call IDs: only contiguous GENERIC rows are
     // results, in planner order. A running/unsupported call still consumes a slot.
@@ -342,6 +448,7 @@ struct Parser {
            (outer_type=="USER_INPUT"||outer_type=="PLANNER_RESPONSE"||outer_type=="GENERIC"||outer_type=="SYSTEM_MESSAGE")) {
             antigravity(row,offset,outer_type);return;
         }
+        if(dsh_v4(row,offset,outer_type))return;
         J j=row;
         if(b.source.agent==b.source.kind) {
             if(row.contains("providerData"))b.source.agent="CodeBuddy"; // Claude Code writes aiTitle too.
@@ -533,6 +640,7 @@ ImportBatch jsonl(const fs::path& raw,const ReadOptions& o,std::string kind) {
     auto file=allowed(raw,o);ReadOnlyFile input(file,o.allow_unc);file=input.path();
     ImportBatch b;init(b,file,std::move(kind),o);b.expected_checkpoint=o.checkpoint;b.checkpoint_cas=true;
     const auto ident=input.identity();b.assets.push_back({stable_id("asset",ident),file.u8string(),input.size()});std::uint64_t start=0;ParseBudget prior_budget;
+    prior_budget.limit=std::min(o.max_source_decoded_bytes,max_source_decoded_bytes);
     const bool archive=is_zstd_jsonl(file);
     const bool same_source=o.checkpoint&&o.checkpoint->source_id==b.source.id&&
         o.checkpoint->parser_version==source_parser_version&&o.checkpoint->identity==ident;
@@ -574,14 +682,15 @@ ImportBatch jsonl(const fs::path& raw,const ReadOptions& o,std::string kind) {
         const auto context=parser.current;
         const auto agent=b.source.agent;
         const auto budget=parser.budget;
-        parser.saved_session.reset();
+        parser.saved_session.reset();parser.saved_calls.clear();parser.added_calls.clear();
         std::string issue;
         try {
             // Validate against a fresh row budget. A rejected line consumes only
             // its diagnostic, not its discarded strings or tentative emissions.
             ParseBudget row;
             parser.parse(bounded_json(line,row,o.stop_flag,line_limit),line_start);
-            parser.budget.account(row.decoded);
+            // The row DOM dies here. Only emitted records remain in the source
+            // budget; counting row.decoded again penalizes discarded metadata.
             return;
         } catch(const ScanCancelled&){throw;}
           catch(const SourceLimit&){throw;}
@@ -589,9 +698,11 @@ ImportBatch jsonl(const fs::path& raw,const ReadOptions& o,std::string kind) {
           catch(const ParseLimit& e){issue=e.what();}
           catch(const std::exception&){issue="RECORD_INVALID_JSON_OR_SCHEMA";}
         b.events.resize(events);
+        for(auto& entry:parser.saved_calls)if(entry.first<events)b.events[entry.first]=std::move(entry.second);
         if(parser.saved_session)b.sessions.at(parser.session_indices.at(parser.saved_session->id))=std::move(*parser.saved_session);
         while(b.sessions.size()>sessions){parser.session_indices.erase(b.sessions.back().id);b.sessions.pop_back();}
         while(b.projects.size()>projects){parser.project_ids.erase(b.projects.back().id);b.projects.pop_back();}
+        for(const auto& key:parser.added_calls)parser.dsh_calls.erase(key);
         parser.current=context;parser.budget=budget;b.source.agent=agent;
         diagnose(std::move(issue),line_start);
     };
@@ -1098,7 +1209,7 @@ public:
         if(!qoder_files(file,o,nullptr))return false;
         try {
             sqlite_source::Snapshot db(file,o.stop_flag);bool workspaces=false;
-            return qoder_schema(db,workspaces);
+            const bool supported=qoder_schema(db,workspaces);db.verify_consistent();return supported;
         }catch(const ScanCancelled&){throw;}catch(const sqlite_source::Busy&){throw;}
         catch(const std::runtime_error&){return false;}
     }
@@ -1119,6 +1230,7 @@ public:
         sqlite_source::Snapshot db(file,o.stop_flag);bool workspaces=false;
         if(!qoder_schema(db,workspaces))throw std::invalid_argument("SQLITE_SOURCE_UNSUPPORTED");
         qoder_rows(db,parser,workspaces);
+        db.verify_consistent();
         return b;
     }
 };
@@ -1157,6 +1269,7 @@ std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptio
                                              const std::vector<fs::path>& separate_inputs) try {
     check_scan_stop(o.stop_flag);
     const auto root=allowed(raw,o);std::vector<SourceLocation> out;
+    if(skip_agent_runtime_path(root))return out;
     const auto unsupported_compression = [&](const fs::path& path) {
         auto ext=path.extension().u8string();
         for(auto& c:ext)if(c>='A'&&c<='Z')c+='a'-'A';
@@ -1193,6 +1306,7 @@ std::vector<SourceLocation> discover_sources(const fs::path& raw,const ReadOptio
     if(desktop(root))return out;
     walk_directory(root,[&](const fs::path& raw_path,fs::file_status status,unsigned){
         // Reject noise by name before validating junctions or opening runtime trees.
+        if(skip_agent_runtime_path(raw_path))return false;
         const bool orca_root_entry=is_orca_sessions(raw_path.parent_path());
         if((orca_root_entry||!fs::is_regular_file(status))&&skip_agent_directory(raw_path))return false;
         try {

@@ -148,7 +148,24 @@ const char* agent_only_child(const fs::path& directory) {
     return is_orca_sessions(directory.parent_path()) || leaf(directory) == "antigravity" ? "brain" : nullptr;
 }
 
+bool skip_agent_runtime_path(const fs::path& path) {
+    bool buddy=false,codex=false;
+    std::vector<std::string> descendants;
+    for(auto parent=path;!parent.empty();) {
+        const auto name=leaf(parent);
+        if(name==".workbuddy"||name=="workbuddy-home")buddy=true;
+        if(name==".codex"||name=="codex-home")codex=true;
+        for(const auto& child:descendants) {
+            if(buddy&&(child=="logs"||child=="audit-log"||child=="traces"))return true;
+            if(codex&&(child=="node_repl"||child=="session_index.jsonl"||child=="transcription-history.jsonl"))return true;
+        }
+        descendants.push_back(name);
+        const auto next=parent.parent_path();if(next==parent)break;parent=next;
+    }
+    return false;
+}
 bool skip_agent_directory(const fs::path& path) {
+    if(skip_agent_runtime_path(path))return true;
     // Do not suppress legitimate directories named e.g. conversations or log in
     // unrelated CLI histories. Profile siblings are excluded by agent_only_child.
     static const std::set<std::string> runtime = {

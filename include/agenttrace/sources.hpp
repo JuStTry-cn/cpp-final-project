@@ -19,6 +19,7 @@ struct ReadOptions {
     std::vector<std::filesystem::path> workspace_roots;
     std::size_t block_bytes = 64 * 1024;
     std::size_t max_record_bytes = 4 * 1024 * 1024;
+    std::size_t max_source_decoded_bytes = 256 * 1024 * 1024; // may only lower the retained-byte hard cap
     std::size_t max_tool_index_bytes = 64 * 1024;
     std::optional<StreamCheckpoint> checkpoint;
     std::vector<SessionRecord> prior_sessions; // Streaming context; never inferred from unrelated logs.

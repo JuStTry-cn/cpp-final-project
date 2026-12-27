@@ -1,4 +1,5 @@
 #include "agenttrace/directory_walk.hpp"
+#include "../src/sources/sqlite_source.hpp"
 #include "test_junction.hpp"
 #include "unit_test_framework.hpp"
 #include "../apps/gui/real_backend.hpp"
@@ -93,6 +94,9 @@ public:
 protected:
     void run() override {
         test("Qoder SQLite snapshots, busy database and evidence",&AdapterUnitTest::qoder_snapshots);
+        test("DeepSeek Harness v4 native events",&AdapterUnitTest::dsh_v4);
+        test("large streaming JSONL retained byte budgets",&AdapterUnitTest::large_jsonl);
+        test("profile scoped WorkBuddy and Codex noise",&AdapterUnitTest::profile_noise);
         test("Qoder bad rows do not block the rest",&AdapterUnitTest::qoder_bad_rows);
         test("late titles, mirrored replies and import exit codes",&AdapterUnitTest::late_metadata);
         test("malformed records and one transcript read by two adapters",&AdapterUnitTest::malformed_and_shared_sources);
@@ -112,6 +116,9 @@ protected:
 private:
     void qoder_snapshots();
     void qoder_bad_rows();
+    void dsh_v4();
+    void large_jsonl();
+    void profile_noise();
     void late_metadata();
     void malformed_and_shared_sources();
     void agent_families();
@@ -727,6 +734,33 @@ void AdapterUnitTest::qoder_snapshots() {
     REQUIRE(run_cli({"scan",root.u8string(),"--db",second.u8string()})==0);
     {Store check(second);REQUIRE(check.stats().turns==2&&query(check,u8"增量追加").size()==1);}
     REQUIRE(source_snapshot(root)==appended);
+    // A clean WAL shutdown removes both sidecars but leaves the WAL header.
+    writer.reset();handle=nullptr;
+    REQUIRE(!fs::exists(wal)&&!fs::exists(root/"main.sqlite-shm"));
+    const auto header=read(file).substr(0,100);
+    REQUIRE(header.size()==100&&header[18]==2&&header[19]==2);
+    const auto closed=source_snapshot(root);
+    REQUIRE(discover_sources(root,o,&issues).size()==1&&issues.empty());
+    Store offline(workspace/"offline/index.sqlite3");
+    const auto off=import_source(offline,file,"auto",o);
+    REQUIRE(off.diagnostics.empty()&&off.turns==2&&off.evidence>0&&native(offline,"alive").agent=="Qoder");
+    REQUIRE(query(offline,u8"增量追加").size()==1&&import_source(offline,file,"auto",o).unchanged);
+    const auto offline_cli=workspace/"offline-cli/index.sqlite3";
+    REQUIRE(run_cli({"scan",root.u8string(),"--db",offline_cli.u8string()})==0);
+    {Store cli(offline_cli);REQUIRE(cli.stats().turns==2&&cli.stats().events==offline.stats().events&&cli.trace("C:/synthetic/report.md").size()==1);}
+    REQUIRE(source_snapshot(root)==closed);
+    for(const auto* suffix:{"-wal","-shm"}) {
+        const auto sidecar=fs::u8path(file.u8string()+suffix);
+        {sqlite_source::Snapshot snapshot(file,nullptr);snapshot.verify_consistent();write(sidecar,"synthetic concurrent producer");
+         bool busy=false;try{snapshot.verify_consistent();}catch(const sqlite_source::Busy& e){busy=std::string(e.what())=="SQLITE_SOURCE_BUSY";}REQUIRE(busy);}
+        fs::remove(sidecar);
+    }
+    const auto size=fs::file_size(file);
+    {sqlite_source::Snapshot snapshot(file,nullptr);write(file,"x",true);
+     bool busy=false;try{snapshot.verify_consistent();}catch(const sqlite_source::Busy&){busy=true;}REQUIRE(busy);}
+    fs::resize_file(file,size);
+    REQUIRE(sqlite3_open(file.u8string().c_str(),&handle)==SQLITE_OK);writer.reset(handle);
+    std::cout<<"PASS Qoder clean closed WAL header=2,2: discovery/import/independent CLI, byte-identical directory, WAL/SHM/main conflicts rejected\n";
     // Mix good rows on both sides of a payload too large even for the old 5 MiB SQLite limit.
     exec(R"sql(
         INSERT INTO chat_sessions VALUES('tools','工具会话',NULL,'w','main',1704067200123,NULL,NULL);
@@ -1545,9 +1579,9 @@ void AdapterUnitTest::adapter_limits() {
 #endif
 
     Store limited(workspace/"limited.sqlite3");const auto limits=source/"limits";fs::create_directory(limits);
-    const auto rejects_limit=[&](const fs::path& file,const std::string& kind,const char* reason) {
+    const auto rejects_limit=[&](const fs::path& file,const std::string& kind,const char* reason,ReadOptions options=ReadOptions{}) {
         bool rejected=false;
-        try{import_source(limited,file,kind);}catch(const std::exception& e){
+        try{import_source(limited,file,kind,options);}catch(const std::exception& e){
             if(std::string(e.what()).find(reason)==std::string::npos)throw;
             rejected=true;
         }
@@ -1598,25 +1632,130 @@ void AdapterUnitTest::adapter_limits() {
     rejects_limit(events,"cli","SOURCE_EVENT_BUDGET");
     const auto bytes=limits/"bytes.jsonl";
     const auto body=J({{"role","tool"},{"content",std::string(1024*1024,'z')}}).dump()+"\n";
-    {std::ofstream out(bytes,std::ios::binary);for(unsigned i=0;i<34;++i)out<<body;REQUIRE(bool(out));}
-    rejects_limit(bytes,"cli","SOURCE_DECODED_BUDGET");
+    {std::ofstream out(bytes,std::ios::binary);for(unsigned i=0;i<10;++i)out<<body;REQUIRE(bool(out));}
+    ReadOptions stream_limit;stream_limit.max_source_decoded_bytes=8*1024*1024;
+    rejects_limit(bytes,"cli","SOURCE_DECODED_BUDGET",stream_limit);
 
     // Committed usage survives across incremental imports. A failed append
     // leaves the previous index and byte checkpoint exactly intact.
     Store incremental(workspace/"incremental-limit.sqlite3");const auto append=limits/"append.jsonl";
     write(append,"{\"role\":\"user\",\"content\":\"committedbudgetneedle\"}\n");
-    {std::ofstream out(append,std::ios::binary|std::ios::app);for(unsigned i=0;i<16;++i)out<<body;REQUIRE(bool(out));}
-    import_source(incremental,append,"cli");const auto previous=incremental.checkpoint(append.u8string());REQUIRE(previous.has_value());
+    {std::ofstream out(append,std::ios::binary|std::ios::app);for(unsigned i=0;i<3;++i)out<<body;REQUIRE(bool(out));}
+    stream_limit.max_source_decoded_bytes=6*1024*1024;
+    import_source(incremental,append,"cli",stream_limit);const auto previous=incremental.checkpoint(append.u8string());REQUIRE(previous.has_value());
     REQUIRE(previous->boundary_fingerprint.rfind("limits-v1:",0)==0);
-    const auto old_stats=incremental.stats();REQUIRE(old_stats.events==17&&query(incremental,"committedbudgetneedle").size()==1);
-    {std::ofstream out(append,std::ios::binary|std::ios::app);for(unsigned i=0;i<17;++i)out<<body;REQUIRE(bool(out));}
-    bool rejected=false;try{import_source(incremental,append,"cli");}catch(const std::exception& e){rejected=std::string(e.what()).find("SOURCE_DECODED_BUDGET")!=std::string::npos;}
+    const auto old_stats=incremental.stats();REQUIRE(old_stats.events==4&&query(incremental,"committedbudgetneedle").size()==1);
+    {std::ofstream out(append,std::ios::binary|std::ios::app);for(unsigned i=0;i<4;++i)out<<body;REQUIRE(bool(out));}
+    bool rejected=false;try{import_source(incremental,append,"cli",stream_limit);}catch(const std::exception& e){rejected=std::string(e.what()).find("SOURCE_DECODED_BUDGET")!=std::string::npos;}
     REQUIRE(rejected);const auto after=incremental.checkpoint(append.u8string());REQUIRE(after.has_value());
     REQUIRE(after->committed_offset==previous->committed_offset&&after->revision==previous->revision&&after->boundary_fingerprint==previous->boundary_fingerprint);
     REQUIRE(incremental.stats().events==old_stats.events&&incremental.stats().turns==old_stats.turns&&incremental.stats().postings==old_stats.postings);
     REQUIRE(query(incremental,"committedbudgetneedle").size()==1);
     std::cout<<"PASS operation/config exclusion, summary-only DSH, bounded SAX and atomic per-source/incremental budgets\n";
 }
+
+void AdapterUnitTest::dsh_v4() {
+    using J=nlohmann::json;
+    const auto root=workspace/"dsh-home/sessions/v4",file=root/"session.v4.jsonl.zstd";
+    std::string text;std::int64_t time=1704067200123LL;
+    const auto row=[&](std::string type,J data){text+=J({{"type",std::move(type)},{"time",time++},{"data",std::move(data)}}).dump()+"\n";};
+    text+=J({{"type","session"},{"version",4},{"id","v4-native"},{"cwd","C:/synthetic"},{"createdAt",time}}).dump()+"\n";
+    row("session/title",{{"title",u8"深度求索中文标题"}});
+    for(const auto* kind:{"runtime-context","agent-instructions","skill-catalog"})
+        row("user/message",{{"content",J::array({{{"type","text"},{"text","injectedneedle"}}})},{"source",{{"kind",kind}}}});
+    row("user/message",{{"id","u1"},{"role","user"},{"content",J::array({{{"type","text"},{"text",u8"请生成中文报告"}},{{"type","image"},{"attachment",{{"name","input.png"}}}}})},{"source",{{"kind","user"}}}});
+    row("assistant/message",{{"message",{{"id","a1"},{"role","assistant"},{"content",J::array({
+        {{"type","reasoning"},{"text","hiddenreasoningneedle"}},{{"type","text"},{"text",u8"正在生成报告"}},
+        {{"type","tool-call"},{"id","c1"},{"name","write_file"},{"arguments","{\"file_path\":\"wrong-fallback.md\"}"}}})}}},
+        {"stream",J::array({"streamneedle"})},{"usage",{{"tokens",1}}}});
+    row("tool/call",{{"callId","c1"},{"name","write_file"},{"arguments",{{"file_path","report.md"}}},{"step",1},{"turn",1}});
+    row("tool/call",{{"callId","c1"},{"name","write_file"},{"arguments",{{"file_path","report.md"}}}});
+    row("tool/result",{{"message",{{"role","tool"},{"toolCallId","c1"},{"isError",false},{"content",J::array({{{"type","text"},{"text","{\"error\":\"quoted output\"}"}}})}}},
+        {"meta",{{"cwd","C:/synthetic"},{"path","report.md"},{"operation","create"},{"diffs",J::array({{{"path","report.md"}},{{"path","extra.md"}}})}}}});
+    row("tool/call",{{"callId","c2"},{"name","edit_file"},{"arguments","{}"}});
+    row("tool/result",{{"message",{{"role","tool"},{"toolCallId","c2"},{"isError",true},{"content",J::array({{{"type","text"},{"text","success"}}})}}},
+        {"meta",{{"cwd","C:/synthetic/sub"},{"path","failed.cpp"},{"operation","update"}}}});
+    row("tool/call",{{"callId","c3"},{"name","write_file"},{"arguments",{{"file_path","error.md"}}}});
+    row("tool/result",{{"message",{{"role","tool"},{"source",{{"callId","c3"}}},{"isError",false},{"content",J::array()}}},{"error",{{"code","synthetic"}}}});
+    row("tool/call",{{"callId","c4"},{"name","read_file"},{"arguments","{}"}});
+    row("tool/result",{{"message",{{"role","tool"},{"toolCallId","c4"},{"isError",false},{"content",J::array({{{"type","text"},{"text","read done"}}})}}},
+        {"meta",{{"path","read.txt"},{"operation","read"}}}});
+    row("assistant/message",{{"message",{{"role","assistant"},{"content",J::array({{{"type","tool-call"},{"id","only-fallback"},{"name","read_file"},{"arguments",{{"path","fallback.txt"}}}}})}}}});
+    row("tool/result",{{"message",{{"role","tool"},{"toolCallId","only-fallback"},{"isError",false},{"content",J::array()}}}});
+    row("deliverables/presented",{{"callId","deliver"},{"turn",1},{"files",J::array({{{"path","C:/synthetic/final.pdf"},{"description","final"}},{{"path","relative.zip"}},{{"path",""}}})}});
+    for(const auto* type:{"session-log-deepseek/delivery-accepted","step/start","step/end","turn/start","turn/end","job/registered","job/settled",
+        "agent/inbox/spliced","workspace/changes","session/end-seed","request/header","request/context","session/title-llm-request",
+        "web/deepseek-search-llm-request","permission/preset","sandbox/mode","approval/policy","approval/asked","approval/decided",
+        "model/selection","command/run","command/done","todo/write","system/message"})row(type,{{"role","user"},{"content","controlneedle"}});
+    row("session/title",{{"title",u8"中文报告最终标题"}});
+    write(file,raw_frame(text));const auto before=source_snapshot(root);
+    const auto& adapter=AdapterRegistry::instance().get("cli_jsonl");
+    auto batch=adapter.read(file);REQUIRE(batch.diagnostics.empty()&&batch.sessions.size()==1&&batch.source.agent=="DeepSeek Harness");
+    REQUIRE(std::count_if(batch.events.begin(),batch.events.end(),[](const auto& e){return e.role=="user";})==1);
+    REQUIRE(std::count_if(batch.events.begin(),batch.events.end(),[](const auto& e){return e.role=="tool_call"&&e.call_id=="c1";})==1);
+    REQUIRE(batch.events.front().timestamp=="2024-01-01T00:00:00.127Z");
+    REQUIRE(std::none_of(batch.events.begin(),batch.events.end(),[](const auto& e){return e.text.find("hiddenreasoningneedle")!=std::string::npos||e.text.find("streamneedle")!=std::string::npos;}));
+    // Replace a historical zero-turn checkpoint even when compressed EOF is unchanged.
+    auto legacy=batch;legacy.events.clear();legacy.sessions.clear();legacy.projects.clear();
+    legacy.source.parser_version=legacy.checkpoint.parser_version="agenttrace-parser-v10";
+    Store store(workspace/"state/v4.sqlite3");store.ingest(std::move(legacy));REQUIRE(store.stats().turns==0);
+    const auto report=import_source(store,file);REQUIRE(report.rebuilt&&report.turns==1&&report.diagnostics.empty());
+    const auto s=native(store,"v4-native");REQUIRE(s.agent=="DeepSeek Harness"&&s.title==u8"中文报告最终标题");
+    REQUIRE(store.list_agents().size()==1&&store.list_agents().front().agent_name=="DeepSeek Harness");
+    REQUIRE(query(store,u8"中文报告").size()==1&&query(store,"injectedneedle").empty()&&query(store,"controlneedle").empty());
+    const auto evidence=[&](const char* path,EvidenceState state,bool candidate=false){
+        const auto matches=store.trace(path);REQUIRE(matches.size()==1&&matches.front().state==state&&matches.front().candidate_deliverable==candidate);
+    };
+    evidence("C:/synthetic/report.md",EvidenceState::WriteSucceeded);
+    evidence("C:/synthetic/extra.md",EvidenceState::WriteSucceeded);
+    evidence("C:/synthetic/sub/failed.cpp",EvidenceState::WriteFailed);
+    evidence("C:/synthetic/sub/error.md",EvidenceState::WriteFailed);
+    evidence("C:/synthetic/sub/read.txt",EvidenceState::Read);
+    evidence("C:/synthetic/sub/fallback.txt",EvidenceState::Read);
+    evidence("C:/synthetic/final.pdf",EvidenceState::Mentioned,true);
+    evidence("C:/synthetic/sub/relative.zip",EvidenceState::Mentioned,true);
+    REQUIRE(store.trace("C:/synthetic/wrong-fallback.md").empty());
+    REQUIRE(import_source(store,file).unchanged&&source_snapshot(root)==before);
+    REQUIRE(store.checkpoint(file.u8string())->parser_version=="parser-v8");
+    std::cout<<"PASS DSH v4: 1 real turn, injected/control rows silent, title+Chinese search, calls deduplicated, authoritative meta paths, success/failure/read/deliverables, parser rebuild and unchanged rescan\n";
+}
+void AdapterUnitTest::large_jsonl() {
+    using J=nlohmann::json;
+    const auto root=workspace/"claude-home/projects/large",file=root/"large.jsonl";fs::create_directories(root);
+    const auto padding=std::string(1024*1024,'z'),progress=std::string(256*1024,'p');
+    const std::string user=J({{"type","user"},{"sessionId","large-claude"},{"message",{{"role","user"},{"content",u8"中文大日志问题"}}}}).dump()+"\n";
+    const std::string assistant=J({{"type","assistant"},{"sessionId","large-claude"},{"message",{{"role","assistant"},{"content",J::array({{{"type","thinking"},{"thinking",padding},{"signature","discarded"}},{{"type","text"},{"text",u8"大日志有效回复"}}})}}}}).dump()+"\n";
+    const std::string ignored=J({{"type","progress"},{"stream",progress}}).dump()+"\n";
+    {std::ofstream out(file,std::ios::binary);for(unsigned i=0;i<96;++i)out<<user<<assistant<<ignored;REQUIRE(bool(out));}
+    REQUIRE(fs::file_size(file)>120*1024*1024);
+    const auto before=source_snapshot(root);auto batch=AdapterRegistry::instance().get("cli_jsonl").read(file);
+    REQUIRE(batch.events.size()==192&&batch.sessions.size()==1&&batch.diagnostics.empty());
+    const auto cp=batch.checkpoint.boundary_fingerprint;const auto first=cp.find(':',10),last=cp.find(':',first+1);
+    const auto decoded=std::stoull(cp.substr(first+1,last-first-1));REQUIRE(decoded<20*1024*1024);
+    Store store(workspace/"state/large.sqlite3");const auto result=store.ingest(std::move(batch));
+    REQUIRE(result.turns==96&&store.stats().events==192&&store.sessions().front().agent=="Claude Code");
+    REQUIRE(query(store,u8"大日志有效回复").size()==96&&import_source(store,file).unchanged&&source_snapshot(root)==before);
+    std::cout<<"PASS large Claude JSONL: source_bytes="<<fs::file_size(file)<<", retained_bytes="<<decoded<<", turns=96, events=192, diagnostics=0, unchanged=1\n";
+}
+void AdapterUnitTest::profile_noise() {
+    const auto root=workspace/"profiles";
+    const std::string valid="{\"role\":\"user\",\"content\":\"validsynthetic\"}\n";
+    for(const auto* path:{"workbuddy-home/logs/perf/worker-startup.jsonl","workbuddy-home/logs/startup/a.jsonl",
+        "workbuddy-home/audit-log/2026-11-01.jsonl","workbuddy-home/traces/123/trace.jsonl","codex-home/node_repl/events.jsonl",
+        "codex-home/session_index.jsonl","codex-home/transcription-history.jsonl",".workbuddy/logs/a.jsonl",".codex/node_repl/a.jsonl"})write(root/path,"malformed noise\n");
+    for(const auto* path:{"workbuddy-home/history/good.jsonl","codex-home/sessions/rollout.jsonl","workspace/logs/sample.jsonl"})write(root/path,valid);
+    const auto before=source_snapshot(root);std::vector<Diagnostic> issues;
+    const auto sources=discover_sources(root,{},&issues);REQUIRE(sources.size()==3&&issues.empty());
+    REQUIRE(discover_sources(root/"codex-home/session_index.jsonl",{},&issues).empty()&&issues.empty());
+    REQUIRE(discover_sources(root/"workbuddy-home/logs",{},&issues).empty()&&issues.empty());
+    Store store(workspace/"state/noise.sqlite3");
+    for(const auto& source:sources)REQUIRE(import_source(store,source.path,source.kind).diagnostics.empty());
+    REQUIRE(store.stats().sessions==3&&store.stats().turns==3&&source_snapshot(root)==before);
+    const auto cli=workspace/"cli/noise.sqlite3";REQUIRE(run_cli({"scan",root.u8string(),"--db",cli.u8string()})==0);
+    REQUIRE(Store(cli).stats().turns==3);
+    std::cout<<"PASS profile noise: 9 malformed runtime/index files silently excluded, 3 conversations including ordinary workspace/logs, independent CLI errors=0\n";
+}
+
 void PersistenceUnitTest::foreign_databases() {
     const auto db=workspace/"state/new.sqlite3";const auto source=workspace/"sources";
     write(source/"log.jsonl","{\"role\":\"user\",\"content\":\"synthetic\"}\n");

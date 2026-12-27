@@ -1,6 +1,8 @@
 #pragma once
 #include "agenttrace/scan_control.hpp"
+#include "agenttrace/models.hpp"
 #include <sqlite3.h>
+#include <algorithm>
 #include <filesystem>
 #include <memory>
 #include <new>
@@ -101,6 +103,14 @@ inline std::string source_uri(const std::filesystem::path& path) {
     return uri+"?mode=ro&readonly_shm=1&vfs=agenttrace-source-ro";
 }
 class Snapshot {
+    std::unique_ptr<ReadOnlyFile> immutable_main_;
+    static bool sidecar_exists(const std::filesystem::path& path,const char* suffix) {
+        const auto sidecar=std::filesystem::u8path(path.u8string()+suffix);
+        validate_no_links(sidecar,true);
+        std::error_code ec;const auto status=std::filesystem::symlink_status(sidecar,ec);
+        if(ec&&ec!=std::errc::no_such_file_or_directory)throw Busy();
+        return std::filesystem::exists(status);
+    }
 #ifdef _WIN32
     // The Win32 VFS uses OPEN_ALWAYS for -shm even for a read-only handle.
     // Pin the existing file without delete sharing until the reader closes.
@@ -110,6 +120,13 @@ class Snapshot {
 public:
     Snapshot(const std::filesystem::path& path,const std::atomic<bool>* stop) {
         check_scan_stop(stop);
+        auto main=std::make_unique<ReadOnlyFile>(path);
+        const auto header=main->read(0,static_cast<std::size_t>(std::min<std::uint64_t>(100,main->size())));
+        const bool wal_header=header.size()==100&&header.compare(0,16,std::string("SQLite format 3\0",16))==0&&
+            header[18]==2&&header[19]==2;
+        if(wal_header&&!sidecar_exists(path,"-wal")&&!sidecar_exists(path,"-shm")) {
+            main->verify_unchanged();immutable_main_=std::move(main);
+        }
 #ifdef _WIN32
         const auto wal=path.wstring()+L"-wal";
         if(GetFileAttributesW(wal.c_str())!=INVALID_FILE_ATTRIBUTES) {
@@ -127,8 +144,9 @@ public:
         install_readonly_vfs();
         sqlite3* handle=nullptr;
         auto uri=source_uri(path);
+        if(immutable_main_)uri+="&immutable=1";
 #ifdef _WIN32
-        if(!shm_)uri+="&no_shm=1";
+        if(!shm_&&!immutable_main_)uri+="&no_shm=1";
 #endif
         const auto rc=sqlite3_open_v2(uri.c_str(),&handle,SQLITE_OPEN_READONLY|SQLITE_OPEN_URI,nullptr);
         db_.reset(handle);check(rc);
@@ -146,6 +164,19 @@ public:
     ~Snapshot() {
         sqlite3_progress_handler(db_.get(),0,nullptr,nullptr);
         sqlite3_exec(db_.get(),"ROLLBACK",nullptr,nullptr,nullptr);
+    }
+    void verify_consistent() const {
+        if(!immutable_main_)return;
+        try {
+            immutable_main_->verify_unchanged();
+            // Reopen the validated path as well: an old handle alone cannot
+            // detect a same-sized replacement of the directory entry on Windows.
+            ReadOnlyFile current(immutable_main_->path());
+            if(current.identity()!=immutable_main_->identity()||current.size()!=immutable_main_->size()||
+               current.modification_stamp()!=immutable_main_->modification_stamp()||
+               sidecar_exists(current.path(),"-wal")||sidecar_exists(current.path(),"-shm"))throw Busy();
+            current.verify_unchanged();
+        } catch(const std::exception&) {throw Busy();}
     }
     sqlite3* get()const{return db_.get();}
 };

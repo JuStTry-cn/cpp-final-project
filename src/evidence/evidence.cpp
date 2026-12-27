@@ -261,11 +261,13 @@ int result_status(const EventRecord& e) {
         return names.count(s)!=0;
     };
     if(failed(status))return -1;
+    if(status=="dsh:ok")return 1;
+    if(status=="dsh:unknown")return 0;
     if(status=="anthropic:ok")return 1;
     try {
         auto j=tool_json(e.text);
         if(j.is_object()) {
-            if(j.value("is_error",false))return -1;
+            if(j.value("is_error",false)||j.value("isError",false))return -1;
             if(j.contains("error")&&!j["error"].is_null()&&j["error"]!=false&&j["error"]!="")return -1;
             bool success=false;
             for(auto k:{"success","ok"})if(j.contains(k)&&j[k].is_boolean()){if(j[k]==false)return -1;success=true;}
@@ -476,7 +478,7 @@ void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes,co
             v.id=stable_id("evidence",e.id+"\n"+f.key+"\n"+to_string(state));
             if(evidence_ids.insert(v.id).second) {
                 evidence_bytes+=f.normalized_path.size()+e.source_path.size()+e.call_id.size()+e.branch.size()+e.json_pointer.size();
-                if(evidence_bytes>64*1024*1024||b.evidence.size()>=200000)throw std::runtime_error("SOURCE_EVIDENCE_BUDGET_EXCEEDED");
+                if(evidence_bytes>128*1024*1024||b.evidence.size()>=200000)throw std::runtime_error("SOURCE_EVIDENCE_BUDGET_EXCEEDED");
                 b.evidence.push_back(std::move(v));
             }
         }catch(const std::invalid_argument&) {}
@@ -485,7 +487,9 @@ void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes,co
         check_scan_stop(stop_flag);
         const auto& e=b.events[i];
         if(e.role=="tool_call") {
-            const bool view=view_command(e),write=!view&&write_tool(e.tool_name),read=view||read_tool(e.tool_name);
+            const bool view=view_command(e);
+            bool write=!view&&write_tool(e.tool_name),read=view||read_tool(e.tool_name);
+            const EventRecord* matched=nullptr;
             const bool present=b.source.kind=="qoder_sqlite"&&basename_tool(e.tool_name)=="present_files";
             bool delivered=false;
             EvidenceState state=EvidenceState::UnknownResult;
@@ -494,7 +498,14 @@ void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes,co
             auto result=returns.find(key);
             if(!e.call_id.empty()&&calls[key].size()==1&&result!=returns.end()&&result->second.size()==1&&result->second.front()>&e&&
                (result->second.front()->tool_name.empty()||basename_tool(result->second.front()->tool_name)==basename_tool(e.tool_name))) {
-                const auto outcome=result_status(*result->second.front());
+                matched=result->second.front();
+                if(b.source.agent=="DeepSeek Harness") {
+                    const auto meta=tool_json(matched->arguments);
+                    const auto operation=meta.is_object()?meta.value("operation",std::string()):std::string();
+                    if(operation=="create"||operation=="update"||operation=="write"||operation=="edit"||operation=="delete")write=true;
+                    if(operation=="read"||operation=="view")read=true;
+                }
+                const auto outcome=result_status(*matched);
                 delivered=present&&outcome>0;
                 if(write&&outcome>0){state=EvidenceState::WriteSucceeded;reason=u8"已按会话、分支和调用 ID 匹配写入成功的返回";}
                 else if(write&&outcome<0){state=EvidenceState::WriteFailed;reason=u8"已匹配失败的写入返回";}
@@ -502,7 +513,22 @@ void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes,co
                 else reason="Matched return does not confirm a successful supported file operation";
             }
             if(write||read) {
-                for(const auto& p:call_paths(e))add(e,p,state,false,reason);
+                std::set<std::string> seen;
+                const auto target=[&](const EventRecord& origin,const std::string& path) {
+                    try {
+                        const auto file=describe_file(uri_path(path),origin.cwd.empty()?bases[origin.session_id]:fs::u8path(origin.cwd));
+                        if(seen.insert(file.key).second)add(origin,path,state,false,reason);
+                    } catch(const std::invalid_argument&) {}
+                };
+                for(const auto& p:call_paths(e))target(e,p);
+                if(matched&&b.source.agent=="DeepSeek Harness") {
+                    const auto meta=tool_json(matched->arguments);
+                    if(meta.is_object()) {
+                        if(meta.contains("path")&&meta["path"].is_string())target(*matched,meta["path"].get<std::string>());
+                        if(meta.contains("diffs")&&meta["diffs"].is_array())for(const auto& diff:meta["diffs"])
+                            if(diff.is_object()&&diff.contains("path")&&diff["path"].is_string())target(*matched,diff["path"].get<std::string>());
+                    }
+                }
             } else if(present) {
                 for(const auto& p:presented_files(e))add(e,p,EvidenceState::Mentioned,delivered,
                     delivered?u8"助手展示的候选交付文件，未确认写入":u8"工具参数提及，未确认交付");
@@ -512,8 +538,9 @@ void build_turns_and_evidence(ImportBatch& b,std::size_t max_tool_index_bytes,co
             }
         } else if(e.role=="attachment") {
             const auto path=uri_path(e.text);
-            if(drive_path(path)||(path.size()>1&&path[0]=='/'&&path[1]!='/'))
-                add(e,path,EvidenceState::Mentioned,false,u8"用户附件",false);
+            const bool presented=e.status=="dsh:presented"&&b.source.agent=="DeepSeek Harness";
+            if(presented||drive_path(path)||(path.size()>1&&path[0]=='/'&&path[1]!='/'))
+                add(e,path,EvidenceState::Mentioned,presented,presented?u8"助手展示的候选交付文件，未确认写入":u8"用户附件",false);
         } else if(e.role=="user"||e.role=="assistant"||e.role=="tool") {
             const bool final=e.role=="assistant"&&!e.turn_id.empty()&&last_assistant[e.turn_id]==i;
             for(const auto& p:mentions(e.role=="user"?clean_display_text(e.text,true):e.text,e.role=="tool"))

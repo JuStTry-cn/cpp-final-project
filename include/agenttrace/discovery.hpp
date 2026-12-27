@@ -24,5 +24,6 @@ std::vector<AgentDirectory> discover_local_agents(const std::filesystem::path& c
 bool is_zstd_jsonl(const std::filesystem::path& path);
 bool is_orca_sessions(const std::filesystem::path& path);
 const char* agent_only_child(const std::filesystem::path& directory);
+bool skip_agent_runtime_path(const std::filesystem::path&);
 bool skip_agent_directory(const std::filesystem::path& path);
 }

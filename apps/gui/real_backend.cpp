@@ -24,6 +24,13 @@ std::string error_text(const std::exception& e) {
     return agenttrace::redact(e.what());
 }
 std::string diagnostic_label(const std::string& code) {
+    if(code=="SOURCE_DECODED_BUDGET_EXCEEDED")return u8"单文件超过解码上限";
+    if(code=="SOURCE_EVENT_BUDGET_EXCEEDED")return u8"单文件事件数超上限";
+    if(code=="SQLITE_SOURCE_BUSY")return u8"数据库正忙或被锁定";
+    if(code=="SQLITE_SOURCE_RECORD_TOO_LARGE")return u8"已跳过超大数据库记录";
+    if(code=="NO_READABLE_CONVERSATION")return u8"无可读对话记录";
+    if(code=="RECORD_INVALID_JSON_OR_SCHEMA")return u8"已跳过非对话或损坏日志行";
+
     if(code=="SCAN_ENTRY_BUDGET_REACHED")return u8"已达到扫描上限";
     if(code=="COMPRESSED_ZSTD_UNSUPPORTED")return u8"已跳过 Zstd 压缩日志";
     if(code=="ZSTD_DECODE_FAILED")return u8"Zstd 日志损坏、截断或格式不支持";

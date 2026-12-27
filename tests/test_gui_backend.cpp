@@ -1219,7 +1219,9 @@ void GuiBackendUnitTest::agent_probe() {
         const auto again=backend.probe_agent_directories();
         check(std::none_of(again.begin(),again.end(),[](const auto& c){return c.selected;}),"reprobe resets all selections");
         const auto unsupported=backend.scan_agent_candidates({"qoder"});
-        check(unsupported.ok&&unsupported.message.find("NO_READABLE_CONVERSATION")!=std::string::npos,"opaque Qoder is a clear zero-session result");
+        check(unsupported.ok&&unsupported.message.find(u8"无可读对话记录")!=std::string::npos,"opaque Qoder has a localized zero-session summary");
+        check(std::any_of(unsupported.details.begin(),unsupported.details.end(),[](const auto& d){return d.code=="NO_READABLE_CONVERSATION";}),
+              "localized summary retains the structured diagnostic code");
         check(backend.list_sources().size()==2,"opaque stores create no fake conversation");
     }
     {
